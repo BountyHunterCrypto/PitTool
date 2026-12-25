@@ -869,6 +869,11 @@ SCHEMA_SQL = """
                 name TEXT,
                 updated_at INTEGER
             );
+            CREATE TABLE IF NOT EXISTS lb_cache (
+                key TEXT PRIMARY KEY,
+                ts INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
 """
 
 
@@ -1224,43 +1229,58 @@ def get_cached_player(conn, ident: str):
 # leaderboards, global positions, scammer flags, random players)
 # ---------------------------------------------------------------------------
 
+_PP_COOLDOWN_UNTIL = 0
+
+
 def pitpanda_get(path: str, ttl_ms: int = _PP_TTL_MS):
+    global _PP_COOLDOWN_UNTIL
     now = int(time.time() * 1000)
     hit = _PP_CACHE.get(path)
     if hit and now - hit[0] < ttl_ms:
         return hit[1]
+    if now < _PP_COOLDOWN_UNTIL:
+        if hit:
+            return hit[1]  # stale copy is better than an error
+        wait_s = max(1, int((_PP_COOLDOWN_UNTIL - now) / 1000) + 1)
+        raise RuntimeError(f"PitPanda rate limit cooldown — retry in about {wait_s}s.")
     req = urllib.request.Request(
         PITPANDA_BASE + path,
         headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
     )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        if exc.code == 429:
-            if hit:
-                return hit[1]  # a stale cached copy is better than an error
-            time.sleep(1.5)
-            try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
-                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                if len(_PP_CACHE) > 400:
-                    _PP_CACHE.clear()
-                _PP_CACHE[path] = (now, data)
-                return data
-            except Exception:
-                pass
-            raise RuntimeError("PitPanda rate limit reached (429) — wait a few seconds and try again.")
+    last_exc = None
+    for attempt in range(3):
         try:
-            msg = json.loads(body).get("error") or body
-        except Exception:
-            msg = body
-        raise RuntimeError(f"PitPanda API error {exc.code}: {str(msg)[:160]}")
-    if len(_PP_CACHE) > 400:
-        _PP_CACHE.clear()
-    _PP_CACHE[path] = (now, data)
-    return data
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            if len(_PP_CACHE) > 400:
+                _PP_CACHE.clear()
+            _PP_CACHE[path] = (now, data)
+            return data
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 429:
+                last_exc = exc
+                if hit:
+                    _PP_COOLDOWN_UNTIL = now + 15000
+                    return hit[1]  # serve stale cache immediately instead of retrying
+                time.sleep(1.2 + attempt * 1.8)
+                continue
+            try:
+                msg = json.loads(body).get("error") or body
+            except Exception:
+                msg = body
+            raise RuntimeError(f"PitPanda API error {exc.code}: {str(msg)[:160]}")
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                time.sleep(0.8)
+                continue
+            raise
+    # all attempts were rate-limited
+    _PP_COOLDOWN_UNTIL = int(time.time() * 1000) + 20000
+    if hit:
+        return hit[1]
+    raise RuntimeError("PitPanda rate limit reached (429) — showing cached leaderboard pages when available; retry in a few seconds.")
 
 
 def roman_to_int(s: str) -> int:
@@ -4495,30 +4515,79 @@ def api_leaderboard(stat: str, page: int = 1, per_page: int = 25, scope: str = "
     per_page = max(1, min(100, int(per_page)))
 
     if scope == "global":
-        # PitPanda's public leaderboard is paginated 100 rows per page via ?page=N
-        # (page 0 = ranks 1-100, page 1 = 101-200, ... deep pages work: page 2000+ = 200k+ players).
+        # PitPanda's public leaderboard is paginated 100 rows per page via ?page=N (page 0 = ranks 1-100,
+        # page 1 = 101-200, ... deep pages work). Every PitPanda page is cached in SQLite (lb_cache) for 6 hours,
+        # stale copies (up to 14 days) are served when PitPanda rate-limits (429), and top-100 pages fall back
+        # to PitPal's leaderboard for the 5 stats it supports. PitPanda itself builds its leaderboards from its
+        # own Hypixel-API indexer (Redis sorted sets) — there is no public third-party deep leaderboard besides it.
         pp_stat = stat if stat in PITPANDA_LB_STATS else "kills"
         offset = (page - 1) * per_page
         pp_page = offset // 100
         in_page = offset % 100
         pages_needed = (in_page + per_page + 99) // 100
+        now = int(time.time() * 1000)
+        fresh_ms = 6 * 3600 * 1000
+        stale_ms = 14 * 24 * 3600 * 1000
         rows = []
         last_full = False
+        stale_used = False
+        cached_at = None
+        fallback = None
         try:
-            for k in range(pages_needed):
-                resp = pitpanda_get(f"/api/leaderboard/{pp_stat}?page={pp_page + k}", ttl_ms=10 * 60 * 1000)
-                batch = resp.get("leaderboard") or []
-                last_full = len(batch) >= 100
-                for i, r in enumerate(batch):
-                    rows.append({
-                        "rank": (pp_page + k) * 100 + i + 1,
-                        "uuid": dash_uuid(str(r.get("uuid") or "")),
-                        "name": strip_mc(r.get("name") or ""),
-                        "formattedName": r.get("name") or "",
-                        "value": r.get("score"),
-                    })
-                if not last_full:
-                    break
+            with db_connect() as conn:
+                for k in range(pages_needed):
+                    pg = pp_page + k
+                    key = f"{pp_stat}:{pg}"
+                    row = conn.execute("SELECT ts, data FROM lb_cache WHERE key = ?", (key,)).fetchone()
+                    batch = None
+                    if row and now - int(row["ts"]) < fresh_ms:
+                        try:
+                            batch = json.loads(row["data"])
+                            cached_at = int(row["ts"])
+                        except Exception:
+                            batch = None
+                    if batch is None:
+                        err = None
+                        try:
+                            batch = _pp_lb_page(pp_stat, pg)
+                            conn.execute(
+                                "INSERT INTO lb_cache (key, ts, data) VALUES (?, ?, ?) "
+                                "ON CONFLICT(key) DO UPDATE SET ts = excluded.ts, data = excluded.data",
+                                (key, now, json.dumps(batch)),
+                            )
+                            conn.commit()
+                            cached_at = now
+                        except Exception as exc:
+                            err = exc
+                            if row and now - int(row["ts"]) < stale_ms:
+                                try:
+                                    batch = json.loads(row["data"])
+                                    stale_used = True
+                                    cached_at = int(row["ts"])
+                                except Exception:
+                                    batch = None
+                            if batch is None and pg == 0 and stat in PITPAL_LB_FALLBACK:
+                                fb = _pitpal_lb_rows(stat)
+                                if fb:
+                                    batch = fb
+                                    fallback = "pitpal.rocks"
+                            if batch is None:
+                                return {
+                                    "success": False,
+                                    "error": str(err) if err else "Leaderboard source unavailable.",
+                                    "retryAfter": 6,
+                                }
+                    last_full = len(batch) >= 100
+                    for i, r in enumerate(batch):
+                        rows.append({
+                            "rank": pg * 100 + i + 1,
+                            "uuid": dash_uuid(str(r.get("uuid") or "")),
+                            "name": strip_mc(r.get("name") or ""),
+                            "formattedName": r.get("name") or "",
+                            "value": r.get("score"),
+                        })
+                    if not last_full:
+                        break
         except Exception as exc:
             return {"success": False, "error": str(exc)}
         sliced = rows[in_page:in_page + per_page]
@@ -4528,12 +4597,15 @@ def api_leaderboard(stat: str, page: int = 1, per_page: int = 25, scope: str = "
             "stat": pp_stat,
             "requestedStat": stat,
             "scope": "global",
-            "source": "pitpanda",
+            "source": fallback or "pitpanda",
             "total": None,
             "page": page,
             "perPage": per_page,
             "startRank": offset + 1,
             "hasMore": has_more,
+            "stale": stale_used,
+            "cachedAt": cached_at,
+            "fallback": fallback,
             "rows": sliced,
         }
 
@@ -4616,6 +4688,26 @@ PITPAL_POSITION_LABELS = {
     "profile_views_total": "Profile Views (total)", "playtime_weekly": "Playtime (weekly)",
     "playtime_weekly_prestige5": "Playtime (weekly, pres 5+)",
 }
+
+
+PITPAL_LB_FALLBACK = {"kills": "kills", "deaths": "deaths", "assists": "assists", "xp": "xp", "playtime": "playtime"}
+
+
+def _pitpal_lb_rows(stat: str) -> list:
+    """Top-100 fallback rows from PitPal for the few stats its public leaderboard really supports."""
+    pp = PITPAL_LB_FALLBACK.get(stat)
+    if not pp:
+        return []
+    try:
+        d = _pitpal_get("/api/ign/leaderboard/" + pp, timeout=12)
+        out = []
+        for r in d.get("data") or []:
+            if not isinstance(r, dict):
+                continue
+            out.append({"name": r.get("name") or r.get("ign"), "uuid": r.get("uuid"), "score": r.get("value")})
+        return out
+    except Exception:
+        return []
 
 
 def _pp_lb_page(pp_stat: str, page: int) -> list:

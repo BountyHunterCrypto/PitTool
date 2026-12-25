@@ -205,6 +205,18 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 
 ---
 
+## Leaderboards, rate limits & where the data really comes from
+
+- **Where PitPanda's data comes from:** PitPanda is open source (`PitPanda/PitPandaProduction`). Its backend keeps a MongoDB of players indexed from the **Hypixel API** (their `indexer/` polls `/v2/player` for tracked players, respecting Hypixel's rate limits) and stores every leaderboard as **Redis sorted sets** (`apiTools/leaderboardGrabber.js` reads `ZRANGE`). So the original source is the official Hypixel API, but the *leaderboard* is PitPanda's own aggregated index — Hypixel's `/v2/leaderboards` needs an API key and does not expose deep Pit stat leaderboards. There is no free public API other than PitPanda that serves ranks beyond the top 100.
+- **How PitTool avoids 429s:**
+  - **Python server:** every PitPanda leaderboard page (`<stat>:<page>`, 100 rows) is cached in SQLite `lb_cache` for **6 hours**; stale copies (up to 14 days) are served instantly when PitPanda returns 429; a 20 s cooldown stops hammering; requests retry up to 3× with backoff. If a top-100 page can't be fetched at all, the server falls back to **PitPal's leaderboard** for the 5 stats it really supports (kills, deaths, assists, xp, playtime).
+  - **Cloudflare Worker:** same logic with D1 `lb_cache` + Cloudflare edge cache (30 min) for PitPanda leaderboard URLs + PitPal fallback.
+  - **GitHub Pages:** leaderboard pages are cached in `localStorage` (`pt_lb_v1_<stat>_<page>`, 6 h fresh / 14 days stale, respects the privacy opt-out) so repeat views never hit PitPanda.
+  - **Rank lookup** (`/api/leaderboard/player`) uses PitPal `leaderboard-positions` first (one request) and only binary-searches PitPanda pages for stats PitPal doesn't index.
+- **Advice:** normal browsing (Next / Jump to page / switching stats) stays well under PitPanda's limits; if you script bulk crawling of thousands of pages, slow it down — or run your own indexer with a Hypixel API key (not included; Hypixel policy forbids proxying/continuous polling at scale).
+
+---
+
 ## Storage, scaling & backups
 
 | Store | Free limit | Good for |

@@ -71,3 +71,11 @@ CREATE TABLE IF NOT EXISTS presence_state (
   last_online_ts INTEGER,
   last_logout_ts INTEGER
 );
+
+-- Cached PitPanda global leaderboard pages (100 rows each), key = "<stat>:<page>".
+-- Fresh for 6 hours; stale copies (up to 14 days) are served if PitPanda rate-limits (429).
+CREATE TABLE IF NOT EXISTS lb_cache (
+  key TEXT PRIMARY KEY,
+  ts INTEGER NOT NULL,
+  data TEXT NOT NULL
+);

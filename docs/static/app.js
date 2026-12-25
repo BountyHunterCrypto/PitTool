@@ -1839,7 +1839,12 @@
           ? '<span class="lb-jump"><input id="lbJumpPage" type="number" min="1" placeholder="page #" data-help="Jump to any leaderboard page (each page = 100 players; e.g. page 50 = ranks 4,901–5,000)."><button class="btn ghost sm" id="lbJumpBtn" type="button" data-help="Load that page of the global leaderboard.">Go</button></span>'
           : '') +
       '</div>';
-    body.innerHTML =
+    const staleNote = isGlobal && (res.stale || res.fallback)
+      ? '<div class="notice" style="margin-bottom:8px">⚠ ' + (res.fallback
+          ? 'PitPanda was rate-limited — showing the top 100 from <b>' + esc(res.fallback) + '</b> instead.'
+          : 'PitPanda rate-limited this request — showing a cached copy' + (res.cachedAt ? ' from ' + timeAgo(res.cachedAt) + ' ago' : '') + '. It refreshes automatically once PitPanda allows requests again.') + '</div>'
+      : '';
+    body.innerHTML = staleNote +
       '<div class="table-wrap"><table class="lb">' +
         '<thead><tr><th>Rank</th><th>Player</th><th class="val">' + esc(STAT_LABELS[stat] || stat) + '</th></tr></thead>' +
         '<tbody>' + rows + '</tbody>' +

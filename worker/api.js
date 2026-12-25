@@ -152,38 +152,74 @@ async function apiLeaderboard(env, qs) {
   let stat = (qs.get('stat') || 'kills').trim();
 
   if (scope === 'global') {
-    // PitPanda leaderboard is paginated 100 rows per page via ?page=N (0 = ranks 1-100, 1 = 101-200, ...).
+    // PitPanda's leaderboard is paginated 100 rows per page via ?page=N. Pages are cached in D1 (lb_cache)
+    // for 6 hours; stale copies (up to 14 days) are served when PitPanda rate-limits (429); top-100 pages
+    // fall back to PitPal for the 5 stats its public leaderboard supports. PitPanda's own leaderboards are
+    // built from its Hypixel-API indexer (Redis sorted sets) — there is no other public deep leaderboard API.
     const offset = (page - 1) * perPage;
     const ppPage = Math.floor(offset / 100);
     const inPage = offset % 100;
     const pagesNeeded = Math.ceil((inPage + perPage) / 100);
+    const now = Date.now();
+    const freshMs = 6 * 3600 * 1000;
+    const staleMs = 14 * 24 * 3600 * 1000;
     const rows = [];
     let lastFull = false;
-    try {
-      for (let k = 0; k < pagesNeeded; k++) {
-        const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + (ppPage + k), 15000);
-        const batch = resp.leaderboard || [];
-        lastFull = batch.length >= 100;
-        for (let i = 0; i < batch.length; i++) {
-          const r = batch[i];
-          rows.push({
-            rank: (ppPage + k) * 100 + i + 1,
-            uuid: dashUuid(String(r.uuid || '')),
-            name: stripMc(r.name || ''),
-            formattedName: r.name || '',
-            value: r.score,
-          });
-        }
-        if (!lastFull) break;
+    let staleUsed = false;
+    let cachedAt = null;
+    let fallback = null;
+    for (let k = 0; k < pagesNeeded; k++) {
+      const pg = ppPage + k;
+      const key = stat + ':' + pg;
+      let batch = null;
+      let row = null;
+      try { row = await env.DB.prepare('SELECT ts, data FROM lb_cache WHERE key = ?').bind(key).first(); } catch (e) { row = null; }
+      if (row && now - Number(row.ts) < freshMs) {
+        try { batch = JSON.parse(row.data); cachedAt = Number(row.ts); } catch (e) { batch = null; }
       }
-    } catch (e) {
-      return { success: false, error: String((e && e.message) || e) };
+      if (batch === null) {
+        let err = null;
+        try {
+          const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + pg, 15000);
+          batch = resp.leaderboard || [];
+          try {
+            await env.DB.prepare(
+              'INSERT INTO lb_cache (key, ts, data) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET ts = excluded.ts, data = excluded.data'
+            ).bind(key, now, JSON.stringify(batch)).run();
+          } catch (e) { /* cache write failures are non-fatal */ }
+          cachedAt = now;
+        } catch (e) {
+          err = e;
+          if (row && now - Number(row.ts) < staleMs) {
+            try { batch = JSON.parse(row.data); staleUsed = true; cachedAt = Number(row.ts); } catch (e2) { batch = null; }
+          }
+          if (batch === null && pg === 0 && PITPAL_LB_FALLBACK[stat]) {
+            const fb = await pitpalLbRows(stat);
+            if (fb.length) { batch = fb; fallback = 'pitpal.rocks'; }
+          }
+          if (batch === null) {
+            return { success: false, error: String((err && err.message) || err || 'Leaderboard source unavailable.'), retryAfter: 6 };
+          }
+        }
+      }
+      lastFull = batch.length >= 100;
+      for (let i = 0; i < batch.length; i++) {
+        const r = batch[i];
+        rows.push({
+          rank: pg * 100 + i + 1,
+          uuid: dashUuid(String(r.uuid || '')),
+          name: stripMc(r.name || ''),
+          formattedName: r.name || '',
+          value: r.score,
+        });
+      }
+      if (!lastFull) break;
     }
     const sliced = rows.slice(inPage, inPage + perPage);
     const hasMore = (rows.length > inPage + perPage) || (rows.length === inPage + perPage && lastFull);
     return {
-      success: true, stat, requestedStat: (qs.get('stat') || 'kills'), scope: 'global', source: 'pitpanda',
-      total: null, page, perPage, startRank: offset + 1, hasMore, rows: sliced,
+      success: true, stat, requestedStat: (qs.get('stat') || 'kills'), scope: 'global', source: fallback || 'pitpanda',
+      total: null, page, perPage, startRank: offset + 1, hasMore, stale: staleUsed, cachedAt, fallback, rows: sliced,
     };
   }
 
@@ -260,6 +296,25 @@ const PITPAL_POSITION_LABELS = {
 async function ppLbPage(ppStat, page) {
   const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(ppStat) + '?page=' + page, 15000);
   return resp.leaderboard || [];
+}
+
+/* Top-100 fallback rows from PitPal for the few stats its public leaderboard really supports. */
+const PITPAL_LB_FALLBACK = { kills: 'kills', deaths: 'deaths', assists: 'assists', xp: 'xp', playtime: 'playtime' };
+
+async function pitpalLbRows(stat) {
+  const pp = PITPAL_LB_FALLBACK[stat];
+  if (!pp) return [];
+  try {
+    const d = await fetchJson('https://pitpal.rocks/api/ign/leaderboard/' + pp, {}, 12000);
+    const out = [];
+    for (const r of d.data || []) {
+      if (!r || typeof r !== 'object') continue;
+      out.push({ name: r.name || r.ign, uuid: r.uuid, score: r.value });
+    }
+    return out;
+  } catch (e) {
+    return [];
+  }
 }
 
 async function pitPandaRankOf(uuid, ppStat, value) {

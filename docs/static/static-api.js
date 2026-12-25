@@ -280,6 +280,23 @@
   }
 
   /* ---------- leaderboards / similar / search / prices / enchants ---------- */
+  /* Leaderboard page cache in localStorage (respects the pt_prefs_enabled opt-out). */
+  function lbCacheGet(key) {
+    try {
+      if (localStorage.getItem('pt_prefs_enabled') === '0') return null;
+      const raw = localStorage.getItem(key);
+      if (!raw) return null;
+      const o = JSON.parse(raw);
+      return (o && typeof o.ts === 'number' && Array.isArray(o.rows)) ? o : null;
+    } catch (e) { return null; }
+  }
+  function lbCacheSet(key, rows) {
+    try {
+      if (localStorage.getItem('pt_prefs_enabled') === '0') return;
+      localStorage.setItem(key, JSON.stringify({ ts: Date.now(), rows: rows }));
+    } catch (e) { /* quota — ignore */ }
+  }
+
   async function staticLeaderboard(params) {
     const scope = params.get('scope') === 'global' ? 'global' : 'local';
     const stat = params.get('stat') || 'kills';
@@ -289,29 +306,49 @@
     if (scope !== 'global') {
       return { success: true, stat: stat, scope: 'local', source: 'local', total: 0, page: page, perPage: perPage, rows: [], static: true };
     }
+    const offset = (page - 1) * perPage;
+    const ppPage = Math.floor(offset / 100);
+    const inPage = offset % 100;
+    const pagesNeeded = Math.ceil((inPage + perPage) / 100);
+    const now = Date.now();
+    const freshMs = 6 * 3600 * 1000;
+    const staleMs = 14 * 24 * 3600 * 1000;
+    const rows = [];
+    let lastFull = false;
+    let staleUsed = false;
+    let cachedAt = null;
+    let lastErr = '';
     try {
-      // PitPanda leaderboard is paginated 100 rows per page via ?page=N (0 = ranks 1-100, ...)
-      const offset = (page - 1) * perPage;
-      const ppPage = Math.floor(offset / 100);
-      const inPage = offset % 100;
-      const pagesNeeded = Math.ceil((inPage + perPage) / 100);
-      const rows = [];
-      let lastFull = false;
       for (let k = 0; k < pagesNeeded; k++) {
-        const resp = await getJSON('https://pitpanda.rocks/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + (ppPage + k));
-        const batch = resp.leaderboard || [];
+        const pg = ppPage + k;
+        const cacheKey = 'pt_lb_v1_' + stat + '_' + pg;
+        const cached = lbCacheGet(cacheKey);
+        let batch = null;
+        if (cached && now - cached.ts < freshMs) { batch = cached.rows; cachedAt = cached.ts; }
+        if (batch === null) {
+          try {
+            const resp = await getJSON('https://pitpanda.rocks/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + pg);
+            batch = resp.leaderboard || [];
+            lbCacheSet(cacheKey, batch);
+            cachedAt = now;
+          } catch (e) {
+            lastErr = e.message || String(e);
+            if (cached && now - cached.ts < staleMs) { batch = cached.rows; staleUsed = true; cachedAt = cached.ts; }
+            else throw e;
+          }
+        }
         lastFull = batch.length >= 100;
         for (let i = 0; i < batch.length; i++) {
           const r = batch[i];
-          rows.push({ rank: (ppPage + k) * 100 + i + 1, uuid: dashUuid(r.uuid), name: stripMc(r.name), formattedName: r.name, value: r.score });
+          rows.push({ rank: pg * 100 + i + 1, uuid: dashUuid(r.uuid), name: stripMc(r.name), formattedName: r.name, value: r.score });
         }
         if (!lastFull) break;
       }
       const sliced = rows.slice(inPage, inPage + perPage);
       const hasMore = (rows.length > inPage + perPage) || (rows.length === inPage + perPage && lastFull);
-      return { success: true, stat: stat, requestedStat: (params.get('stat') || 'kills'), scope: 'global', source: 'pitpanda', total: null, page: page, perPage: perPage, startRank: offset + 1, hasMore: hasMore, rows: sliced };
+      return { success: true, stat: stat, requestedStat: (params.get('stat') || 'kills'), scope: 'global', source: 'pitpanda', total: null, page: page, perPage: perPage, startRank: offset + 1, hasMore: hasMore, stale: staleUsed, cachedAt: cachedAt, rows: sliced };
     } catch (e) {
-      return { success: false, error: 'PitPanda leaderboard failed: ' + e.message };
+      return { success: false, error: 'PitPanda leaderboard failed (' + (lastErr || e.message || e) + '). PitPanda rate-limits bursts — wait a few seconds and press Retry; pages you already viewed are cached in this browser for 6 hours.' };
     }
   }
 
