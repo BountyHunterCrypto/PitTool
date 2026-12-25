@@ -1152,3 +1152,77 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
   padding: 0 5px;
   margin-right: 4px;
 }
+
+/* ---------- Item pricing (tooltip, modal, cards) ---------- */
+.tip-price {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #ffcc66;
+  max-width: 360px;
+}
+.tip-price .pp-ench { color: #e4efe6; }
+.tip-price .muted { color: #8ea595; }
+.ic-price {
+  margin: 6px 0 4px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  background: rgba(255, 204, 102, 0.08);
+  border: 1px solid rgba(255, 204, 102, 0.25);
+  font-size: 12px;
+  line-height: 1.5;
+  color: #ffcc66;
+}
+.ic-price .pp-ench { color: #e4efe6; }
+.ic-price .muted { color: #8ea595; }
+.modal-pricing {
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(255, 204, 102, 0.06);
+  border: 1px solid rgba(255, 204, 102, 0.25);
+}
+.mp-head { font-weight: 800; margin-bottom: 6px; color: #ffcc66; }
+.mp-table { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px; margin-bottom: 8px; }
+.mp-table > div { background: rgba(0, 0, 0, 0.25); border-radius: 7px; padding: 5px 8px; font-size: 12px; }
+.mp-table span { display: block; color: #8ea595; font-size: 11px; }
+.mp-table b { color: #e4efe6; font-size: 12.5px; }
+.mp-entry { padding: 7px 0; border-top: 1px dashed rgba(255, 255, 255, 0.1); }
+.mp-entry:first-of-type { border-top: none; }
+.mp-name { font-size: 12.5px; font-weight: 700; margin-bottom: 2px; }
+.mp-price { font-size: 14px; font-weight: 800; color: #ffcc66; margin-bottom: 2px; }
+
+/* ---------- Players hub + Year in the Pit ---------- */
+.hub-page { display: flex; flex-direction: column; gap: 16px; }
+.hub-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.hub-card {
+  position: relative;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 12px;
+  transition: border-color 0.15s ease, transform 0.15s ease, background 0.15s ease;
+}
+.hub-card:hover { border-color: rgba(111, 224, 125, 0.45); background: rgba(111, 224, 125, 0.05); transform: translateY(-2px); }
+.hub-link { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 14px 10px 10px; text-decoration: none; color: inherit; }
+.hub-link .avatar { width: 56px; height: 56px; }
+.hub-name { font-weight: 700; font-size: 13px; text-align: center; line-height: 1.3; word-break: break-word; }
+.hub-level { font-size: 11.5px; color: #8ea595; text-align: center; }
+.hub-chips { justify-content: center; }
+.hub-chips .chip { font-size: 10.5px; }
+.hub-fav {
+  position: absolute; top: 6px; right: 6px; z-index: 2;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #8ea595; border-radius: 999px; width: 28px; height: 28px; cursor: pointer; font-size: 15px; line-height: 1;
+}
+.hub-fav:hover { color: #ffcc66; border-color: rgba(255, 204, 102, 0.5); }
+.hub-fav.on { color: #ffcc66; border-color: rgba(255, 204, 102, 0.55); background: rgba(255, 204, 102, 0.12); }
+.wrapped-head { display: flex; align-items: center; gap: 14px; flex-wrap: wrap; }
+.wrapped-title { font-size: 22px; font-weight: 800; letter-spacing: 0.3px; }
+.wrapped-title .muted { color: #8ea595; font-weight: 600; }
+.wrapped-name { font-size: 16px; font-weight: 700; margin: 2px 0; }
+.wrapped-ranks { margin-top: 14px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 204, 102, 0.06); border: 1px solid rgba(255, 204, 102, 0.22); }
+.wrapped-rank { display: flex; align-items: baseline; gap: 10px; padding: 4px 0; flex-wrap: wrap; }
+.wrapped-rank b { color: #ffcc66; font-size: 16px; }
+.wrapped-ench { margin-top: 14px; }

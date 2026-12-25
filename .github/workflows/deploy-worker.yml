@@ -1,0 +1,74 @@
+name: Deploy Cloudflare Worker (PitTool)
+
+# Deploys the full PitTool backend + static frontend to Cloudflare Workers + D1 on every push.
+# One-time setup (free, no credit card):
+#   1. Create a Cloudflare account → Workers & Pages.
+#   2. Create an API token: My Profile → API Tokens → Create Token → template "Edit Cloudflare Workers"
+#      and add the permission "Account → D1 → Edit" (or use a custom token with Workers Scripts:Edit + D1:Edit).
+#   3. Copy your Account ID from the Workers & Pages overview page.
+#   4. GitHub repo → Settings → Secrets and variables → Actions:
+#        CLOUDFLARE_API_TOKEN  = the token
+#        CLOUDFLARE_ACCOUNT_ID = the account id
+#      (optional: Variables → D1_DATABASE_ID if you created the D1 database manually)
+#   5. Push to main (or run this workflow manually). The first run creates the D1 database
+#      "pittool-db", applies worker/schema.sql and deploys the Worker.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'worker/**'
+      - 'static/**'
+      - 'build_worker_site.py'
+      - 'wrangler.toml'
+      - 'server.py'
+      - 'package.json'
+      - 'package-lock.json'
+      - '.github/workflows/deploy-worker.yml'
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check Cloudflare credentials
+        id: creds
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [ -n "$CF_TOKEN" ] && [ -n "$CF_ACCOUNT" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Cloudflare secrets are not set yet — skipping deploy. Add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID in Settings → Secrets and variables → Actions (see README)."
+          fi
+
+      - uses: actions/setup-node@v4
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        if: steps.creds.outputs.ok == 'true'
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies
+        if: steps.creds.outputs.ok == 'true'
+        run: npm ci
+
+      - name: Build static site + bundled data
+        if: steps.creds.outputs.ok == 'true'
+        run: python build_worker_site.py
+
+      - name: Deploy Worker + D1 schema
+        if: steps.creds.outputs.ok == 'true'
+        run: node worker/deploy.mjs
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          D1_DATABASE_ID: ${{ vars.D1_DATABASE_ID }}

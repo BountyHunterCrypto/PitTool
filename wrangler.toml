@@ -1,0 +1,27 @@
+# Cloudflare Worker + D1 deployment for PitTool (free plan, no card needed).
+# The GitHub Action (.github/workflows/deploy-worker.yml) creates the D1 database on first
+# deploy and substitutes the real database_id automatically — don't edit database_id by hand.
+
+name = "pittool"
+main = "worker/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+# Static frontend (built by build_worker_site.py into ./site).
+# /api/* goes to the Worker; everything else is served straight from Cloudflare's static asset CDN
+# (free, unlimited, doesn't count against the 100k Workers requests/day limit).
+[assets]
+directory = "./site"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+# Presence poller: checks online status of recently tracked players every 5 minutes.
+[triggers]
+crons = ["*/5 * * * *"]
+
+# D1 (serverless SQLite) — stores players, tracked items, item events, snapshots, presence.
+# database_id is a placeholder for local dev; the deploy script fills in the real id.
+[[d1_databases]]
+binding = "DB"
+database_name = "pittool-db"
+database_id = "00000000-0000-0000-0000-000000000000"

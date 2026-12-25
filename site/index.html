@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PitPanda Local</title>
+  <link rel="stylesheet" href="static/style.css">
+  <link rel="stylesheet" href="static/itemStyles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐼</text></svg>">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="logo" href="#/"><span class="logo-icon">🐼</span> PitPanda <span class="logo-tag">Local</span></a>
+      <nav class="nav">
+        <a href="#/" data-nav="/" data-help="Home: search players and see recent lookups, top killers and recent item activity.">Home</a>
+        <a href="#/players" data-nav="/players" data-help="Players hub: search players, local Favorites &amp; Recent searches, Active Players (PitPal), and Year in the Pit.">Players</a>
+        <a href="#/leaderboard" data-nav="/leaderboard" data-help="Leaderboards: local cache rankings or global top-100 stats from PitPanda.">Leaderboards</a>
+        <a href="#/items" data-nav="/items" data-help="Item Search: search cached items by enchant, name, nonce or owner.">Item Search</a>
+        <a href="#/tracking" data-nav="/tracking" data-help="Item Tracking: recent first sightings, ownership changes and item modifications.">Item Tracking</a>
+        <a href="#/prices" data-nav="/prices" data-help="Price Check & Pit Slang: community item prices with sources, dates and links; currency comparison table; glossary for water, pure, tokens, gemmed and more.">Price Check</a>
+        <a href="#/enchants" data-nav="/enchants" data-help="Enchant Guide: every Pit enchant with what each tier does, tokens & enchanting rules, and the possible enchants for each item type.">Enchant Guide</a>
+        <a href="#/tools" data-nav="/tools" data-help="Seed Tools: launch every Chunkbase app with your seed, backup seed tools, and an offline slime chunk finder.">Seed Tools</a>
+        <a href="#/settings" data-nav="/settings" data-help="Settings: save your Hypixel API key, manage browser-stored preferences and see which data sources are active.">Settings</a>
+      </nav>
+      <span class="mode-label" data-help="Display mode controls how player names, skins/faces and nonce codes are shown across the page.">Display:</span>
+      <div class="mode-switch" id="modeSwitch">
+        <button type="button" data-mode="names" data-help="Show player names, skin faces and nonce codes (default).">Names</button>
+        <button type="button" data-mode="tags" data-help="Show short UUID tags (#xxxxxxxx) instead of names; hides faces, skins and nonces.">Tags</button>
+        <button type="button" data-mode="obf" data-help="Cover player names, skins, faces and nonce codes with blocks.">Obscure</button>
+      </div>
+      <form id="searchForm" class="topsearch" autocomplete="off">
+        <input id="searchInput" type="text" placeholder="Search anything: players, items, enchants…  ( / )" aria-label="Global search: players, items, enchants, leaderboards" data-help="Global search: type anything — a player name/UUID, an item name (e.g. bread), an enchant (e.g. exe, tier 3 exe) or a feature. Press / to focus this box.">
+        <button type="submit" data-help="Search everything: players, items in inventories, enchants, leaderboards and pages.">🔍</button>
+        <div id="acList" class="ac-list"></div>
+      </form>
+    </div>
+  </header>
+  <div id="modeBar" class="mode-bar"></div>
+  <main id="app" class="container">
+    <div class="spinner">Loading…</div>
+  </main>
+  <div id="tooltip" class="tooltip" style="display:none"></div>
+  <div id="modalRoot"></div>
+  <footer class="footer">Local remake · stats from the Hypixel API · not affiliated with Hypixel or the original PitPanda<br>
+    Preferences (display mode, seed tools) are saved in <b>this browser only</b> — <a href="#/settings">manage or remove them in Settings</a>.</footer>
+  <script src="static/app.js"></script>
+</body>
+</html>

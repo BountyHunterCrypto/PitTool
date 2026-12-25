@@ -1,0 +1,17 @@
+{
+  "name": "pittool",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "PitTool - Hypixel Pit stats, item tracking, price check, enchant guide. Local Python server + Cloudflare Worker backend + GitHub Pages static build.",
+  "scripts": {
+    "build:worker-site": "python build_worker_site.py",
+    "worker:dev": "wrangler dev --port 8788",
+    "worker:deploy": "node worker/deploy.mjs",
+    "worker:db:local": "wrangler d1 execute pittool-db --local --file=worker/schema.sql",
+    "pages:build": "python build_pages.py"
+  },
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
+}

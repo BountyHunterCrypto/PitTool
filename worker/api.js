@@ -1,0 +1,908 @@
+/* PitTool Cloudflare Worker API router — full backend on Workers + D1. */
+import { json, stripMc, dashUuid, escapeXml, fmtInt, fmtPlaytime, PITPANDA_BASE } from './util.js';
+import { ENCHANTS, PRICES, enchantIndex, parseEnchantsFromLore } from './data.js';
+import { fetchJson, ppGet, buildPlayerFromPitPanda, fetchPitPalListings, resolveNames } from './pitpanda.js';
+import * as DB from './db.js';
+import { handleImage, handleSkinInfo, handleSkinHistory } from './images.js';
+
+const ITEM_TYPE_MAP = {
+  sword: [276, 267, 272, 268, 283],
+  bow: [261],
+  pants: [300],
+};
+
+const STAT_LABELS = {
+  kills: 'Kills', assists: 'Assists', deaths: 'Deaths', kdr: 'K/D Ratio', kadr: 'K+A/D Ratio',
+  highestStreak: 'Highest Streak', damageDealt: 'Damage Dealt', damageReceived: 'Damage Received',
+  damageRatio: 'Damage Ratio', xp: 'XP', gold: 'Gold', lifetimeGold: 'Lifetime Gold',
+  playtime: 'Playtime', contracts: 'Contracts Completed', gapples: 'Golden Apples Eaten',
+  gheads: 'Gheads Eaten', soups: 'Soups Drank', tierThrees: 'Tier III Mystics',
+  darkPants: 'Dark Pants Created', leftClicks: 'Left Clicks', chatMessages: 'Chat Messages',
+  wheatFarmed: 'Wheat Farmed', fishedAnything: 'Things Fished', blocksBroken: 'Blocks Broken',
+  blocksPlaced: 'Blocks Placed', kingsQuests: 'Kings Quests', sewerTreasures: 'Sewer Treasures',
+  nightQuests: 'Night Quests', renown: 'Renown', lifetimeRenown: 'Lifetime Renown',
+  arrowShots: 'Arrows Fired', arrowHits: 'Arrow Hits', swordHits: 'Sword Hits',
+  bountiesClaimed: 'Bounties Claimed', joins: 'Joins', enderchestOpened: 'Ender Chests Opened',
+  diamondItemsPurchased: 'Diamond Items Purchased', fishingRodCasts: 'Fishing Rod Casts',
+  vampireHealedHp: 'Vampire HP Healed', obsidianBroken: 'Obsidian Broken', ingotsPickedUp: 'Ingots Picked Up',
+  level: 'Level', prestige: 'Prestige', bounty: 'Bounty', tierOnes: 'Tier I Mystics', tierTwos: 'Tier II Mystics',
+};
+
+const SEARCH_PAGES = [
+  { title: 'Home', href: '#/', desc: 'Search players, recent lookups, top killers and item activity.' },
+  { title: 'Leaderboards', href: '#/leaderboard', desc: 'Local-cache and global top-100 leaderboards across 47 stats.' },
+  { title: 'Item Search', href: '#/items', desc: 'Search cached mystic items by enchant, name, nonce or owner.' },
+  { title: 'Item Tracking', href: '#/tracking', desc: 'First sightings, ownership changes and item modifications.' },
+  { title: 'Price Check & Pit Slang', href: '#/prices', desc: 'Community item prices with sources, dates and links; slang glossary (water, pure, tokens, gemmed...).' },
+  { title: 'Enchant Guide', href: '#/enchants', desc: 'Every Pit enchant with what each tier does, tokens, Mystic Well costs and gemming rules.' },
+  { title: 'Seed Tools (Chunkbase)', href: '#/tools', desc: 'Launch all 39 Chunkbase apps with your seed, backups, offline slime finder.' },
+  { title: 'Compare Players', href: '#/compare', desc: 'Head-to-head comparison across 25 stats.' },
+  { title: 'Settings & Privacy', href: '#/settings', desc: 'Hypixel API key, browser-storage preferences and data sources.' },
+];
+
+const SEARCH_TEXT_STOPWORDS = new Set([
+  'diamond', 'gold', 'iron', 'wood', 'wooden', 'stone', 'leather', 'chainmail', 'netherite',
+  'emerald', 'red', 'green', 'blue', 'yellow', 'orange', 'aqua', 'dark', 'fresh', 'sword',
+  'bow', 'pants', 'helmet', 'chestplate', 'leggings', 'boots', 'tier', 'item', 'items',
+  'bread', 'vile', 'cactus', 'feather', 'feathers', 'gem', 'gems', 'potion', 'apple',
+]);
+
+function intParam(qs, name, def = 0) {
+  const v = parseInt(qs.get(name) || '', 10);
+  return isFinite(v) ? v : def;
+}
+
+/* ---------------- /api/info ---------------- */
+
+async function apiInfo(env) {
+  let players = 0;
+  let items = 0;
+  try {
+    const p = await env.DB.prepare('SELECT COUNT(*) AS c FROM players').first();
+    const i = await env.DB.prepare('SELECT COUNT(*) AS c FROM items').first();
+    players = Number((p && p.c) || 0);
+    items = Number((i && i.c) || 0);
+  } catch (e) { /* DB not ready yet */ }
+  return {
+    success: true,
+    hasKey: false,
+    demo: false,
+    demoPlayers: 0,
+    cachedPlayers: players,
+    itemCount: items,
+    static: false,
+    serverless: true,
+    runtime: 'cloudflare-worker',
+    sources: { hypixel: false, pitpanda: true, mojang: true, skins: true },
+    avatarProviders: [],
+    skinProviders: ['pitpal.rocks', 'mc-heads.net', 'minotar.net', 'crafatar.com', 'crafty.gg', 'mineskin.eu', 'minecraftapi.net', 'mcprofiles.me', 'names.amplitudes.me', 'mojang'],
+  };
+}
+
+/* ---------------- /api/player/<ident> ---------------- */
+
+async function apiPlayer(env, ident) {
+  const db = env.DB;
+  let data = null;
+  let fetchErr = null;
+  try {
+    data = await buildPlayerFromPitPanda(ident);
+  } catch (e) {
+    fetchErr = e;
+  }
+  if (data) {
+    const now = Date.now();
+    try {
+      await DB.savePlayer(db, data);
+      await DB.saveSnapshot(db, data, now);
+      await DB.recordPresence(db, data.uuid, !!data.online, now, 'pitpanda', data.lastLogout);
+      await DB.importPitpalHistory(db, data.uuid, data.name);
+    } catch (e) { /* keep the lookup working even if a D1 write fails */ }
+    let history = [];
+    let itemHistory = {};
+    let positions = {};
+    let presence = null;
+    try {
+      [history, itemHistory, positions, presence] = await Promise.all([
+        DB.getHistory(db, data.uuid), DB.playerItemHistory(db, data),
+        DB.computePositions(db, data), DB.getPresence(db, data.uuid),
+      ]);
+    } catch (e) { /* ignore */ }
+    return {
+      success: true, data, history, positions, itemHistory,
+      presence: presence || { online: !!data.online, tracked: false, sessions: [], sessionCount: 0, totalTrackedMs: 0 },
+    };
+  }
+  // fall back to the D1 cache when PitPanda is unreachable / missing the player
+  let cached = null;
+  try { cached = await DB.getCachedPlayer(db, ident); } catch (e) { cached = null; }
+  if (cached) {
+    let d = null;
+    try { d = JSON.parse(cached.data); } catch (e) { d = null; }
+    if (d) {
+      let history = [];
+      let itemHistory = {};
+      let positions = {};
+      let presence = null;
+      try {
+        [history, itemHistory, positions, presence] = await Promise.all([
+          DB.getHistory(db, d.uuid), DB.playerItemHistory(db, d), DB.computePositions(db, d), DB.getPresence(db, d.uuid),
+        ]);
+      } catch (e) { /* ignore */ }
+      return {
+        success: true, data: d, history, positions, itemHistory,
+        presence: presence || { online: false, tracked: false, sessions: [], sessionCount: 0, totalTrackedMs: 0 },
+        stale: true, warning: fetchErr ? String(fetchErr.message || fetchErr) : null,
+      };
+    }
+  }
+  return {
+    success: false,
+    error: (fetchErr && fetchErr.message) ? fetchErr.message
+      : "Player '" + ident + "' was not found in PitPanda's public cache.",
+  };
+}
+
+/* ---------------- leaderboards ---------------- */
+
+async function apiLeaderboard(env, qs) {
+  const scope = (qs.get('scope') || 'local').trim().toLowerCase();
+  const page = Math.max(1, intParam(qs, 'page', 1) || 1);
+  const perPage = Math.max(1, Math.min(100, intParam(qs, 'per_page', 25) || 25));
+  let stat = (qs.get('stat') || 'kills').trim();
+
+  if (scope === 'global') {
+    try {
+      const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(stat), 15000);
+      const rows = (resp.leaderboard || []).map((r) => ({
+        uuid: dashUuid(String(r.uuid || '')),
+        name: stripMc(r.name || ''),
+        formattedName: r.name || '',
+        value: r.score,
+      }));
+      const start = (page - 1) * perPage;
+      return { success: true, stat, scope: 'global', source: 'pitpanda', total: rows.length, page, perPage, rows: rows.slice(start, start + perPage) };
+    } catch (e) {
+      return { success: false, error: String(e.message || e) };
+    }
+  }
+
+  if (!STAT_LABELS[stat]) stat = 'kills';
+  let res;
+  try {
+    res = await env.DB.prepare('SELECT uuid, name, data FROM players LIMIT 5000').all();
+  } catch (e) {
+    return { success: false, error: String(e.message || e) };
+  }
+  const rows = [];
+  for (const r of res.results || []) {
+    let d;
+    try { d = JSON.parse(r.data); } catch (e) { continue; }
+    let val;
+    if (stat === 'level' || stat === 'prestige' || stat === 'bounty') val = d[stat];
+    else val = (d.stats || {})[stat];
+    if (typeof val !== 'number' || !isFinite(val)) continue;
+    rows.push({ uuid: r.uuid, name: r.name, formattedName: d.formattedName || r.name, value: val });
+  }
+  rows.sort((a, b) => b.value - a.value);
+  const start = (page - 1) * perPage;
+  return { success: true, stat, scope: 'local', source: 'local', total: rows.length, page, perPage, rows: rows.slice(start, start + perPage) };
+}
+
+/* ---------------- items / search / tracking ---------------- */
+
+async function apiItems(env, qs) {
+  const q = (qs.get('q') || '').trim();
+  const limit = Math.max(1, Math.min(200, intParam(qs, 'limit', 60) || 60));
+  const itemType = (qs.get('type') || '').trim().toLowerCase();
+  const tier = intParam(qs, 'tier', 0);
+  let rows;
+  try {
+    rows = await env.DB.prepare(
+      `SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, item_key, updated_at FROM items ORDER BY updated_at DESC`
+    ).all();
+  } catch (e) {
+    return { success: false, error: String(e.message || e), query: q, count: 0, items: [] };
+  }
+  const ql = q.toLowerCase();
+  const out = [];
+  for (const r of rows.results || []) {
+    const it = DB.itemRowToDict(r);
+    if (ql) {
+      const hay = ((it.name || '') + ' ' + (it.lore || []).join(' ') + ' ' + JSON.stringify(it.enchants || []) + ' ' + (it.player || '') + ' ' + (it.nonce || '')).toLowerCase();
+      if (!hay.includes(ql)) continue;
+    }
+    if (itemType) {
+      const ids = ITEM_TYPE_MAP[itemType];
+      if (itemType === 'other') {
+        if (Object.values(ITEM_TYPE_MAP).some((v) => v.includes(Number(it.itemId)))) continue;
+      } else if (ids && !ids.includes(Number(it.itemId))) continue;
+    }
+    if (tier) {
+      const ench = it.enchants || [];
+      if (!ench.some((e) => e && Number(e.tier) >= tier)) continue;
+    }
+    out.push(it);
+    if (out.length >= limit) break;
+  }
+  return { success: true, query: q, type: itemType, tier, count: out.length, items: out };
+}
+
+async function apiSearchPlayers(env, qs) {
+  const q = (qs.get('q') || '').trim().toLowerCase();
+  if (!q) return { success: true, players: [] };
+  const limit = Math.max(1, Math.min(20, intParam(qs, 'limit', 8) || 8));
+  let rows;
+  try {
+    rows = await env.DB.prepare('SELECT uuid, name, data FROM players WHERE name_lower LIKE ? ORDER BY name_lower LIMIT ?').bind(q + '%', limit).all();
+  } catch (e) {
+    return { success: true, players: [] };
+  }
+  const players = [];
+  for (const r of rows.results || []) {
+    let d = {};
+    try { d = JSON.parse(r.data); } catch (e) { d = {}; }
+    players.push({ uuid: r.uuid, name: r.name, formattedName: d.formattedName, isDemo: false });
+  }
+  return { success: true, players };
+}
+
+async function apiItemHistory(env, key) {
+  key = String(key || '').trim();
+  if (!key) return { success: false, error: 'No nonce given.' };
+  let rows;
+  let holders;
+  try {
+    rows = (await env.DB.prepare('SELECT * FROM item_events WHERE nonce = ? ORDER BY id ASC').bind(key).all()).results || [];
+    holders = (await env.DB.prepare('SELECT DISTINCT uuid, player_name FROM items WHERE item_key = ? OR nonce = ?').bind(key, key).all()).results || [];
+  } catch (e) {
+    return { success: false, error: String(e.message || e) };
+  }
+  if (!rows.length) {
+    return { success: false, error: `No item history recorded for ${key}. Look up a player holding it first.` };
+  }
+  const events = rows.map(DB.eventRowToDict);
+  const owners = [];
+  const ownerMap = {};
+  const latest = events[events.length - 1];
+  for (const ev of events) {
+    const u = ev.uuid;
+    if (!ownerMap[u]) {
+      ownerMap[u] = { uuid: u, name: ev.playerName, firstSeen: ev.ts, lastSeen: ev.lastSeenTs, events: 0 };
+      owners.push(ownerMap[u]);
+    }
+    const o = ownerMap[u];
+    o.events += 1;
+    o.lastSeen = Math.max(o.lastSeen, ev.lastSeenTs);
+    o.name = ev.playerName || o.name;
+  }
+  for (const o of owners) o.current = (o.uuid === latest.uuid);
+  return {
+    success: true, nonce: key,
+    kind: key.startsWith('p:') ? 'plain' : 'mystic',
+    firstSeen: events[0].ts,
+    lastSeen: Math.max(...events.map((ev) => ev.lastSeenTs)),
+    current: latest, owners,
+    holders: holders.map((h) => ({ uuid: h.uuid, name: h.player_name })),
+    events,
+  };
+}
+
+async function apiTracking(env, qs) {
+  const type = (qs.get('type') || '').trim().toLowerCase();
+  const limit = Math.max(1, Math.min(200, intParam(qs, 'limit', 50) || 50));
+  let rows;
+  try {
+    if (['first_seen', 'owner_change', 'state_change'].includes(type)) {
+      rows = (await env.DB.prepare('SELECT * FROM item_events WHERE event = ? ORDER BY ts DESC, id DESC LIMIT ?').bind(type, limit).all()).results || [];
+    } else {
+      rows = (await env.DB.prepare('SELECT * FROM item_events ORDER BY ts DESC, id DESC LIMIT ?').bind(limit).all()).results || [];
+    }
+  } catch (e) {
+    return { success: false, error: String(e.message || e), type, count: 0, events: [] };
+  }
+  const events = rows.map(DB.eventRowToDict);
+  return { success: true, type, count: events.length, events };
+}
+
+async function apiRecent(env, qs) {
+  const limit = Math.max(1, Math.min(50, intParam(qs, 'limit', 12) || 12));
+  let rows;
+  try {
+    rows = (await env.DB.prepare('SELECT uuid, name, data FROM players ORDER BY updated_at DESC LIMIT ?').bind(limit).all()).results || [];
+  } catch (e) {
+    return { success: true, players: [] };
+  }
+  const out = [];
+  for (const r of rows) {
+    let d;
+    try { d = JSON.parse(r.data); } catch (e) { continue; }
+    out.push({
+      uuid: r.uuid, name: r.name, formattedName: d.formattedName, formattedLevel: d.formattedLevel,
+      gold: d.gold, playtime: d.playtime, prestige: d.prestige, level: d.level, isDemo: false,
+    });
+  }
+  return { success: true, players: out };
+}
+
+async function apiRandom(env) {
+  try {
+    const row = await env.DB.prepare('SELECT uuid, name FROM players ORDER BY RANDOM() LIMIT 1').first();
+    if (row) return { success: true, uuid: row.uuid, name: row.name, source: 'local' };
+  } catch (e) { /* fall through */ }
+  try {
+    const resp = await ppGet('/api/randomplayers', 12000);
+    const players = resp.players || [];
+    if (players.length) {
+      const p = players[Math.floor(Math.random() * players.length)];
+      return { success: true, uuid: dashUuid(String(p.uuid || '')), name: stripMc(p.name || ''), source: 'pitpanda' };
+    }
+  } catch (e) { /* ignore */ }
+  return { success: false, error: 'No cached players yet.' };
+}
+
+/* ---------------- PitPal public API proxy (players hub) ---------------- */
+
+async function apiPitpal(kind, qs) {
+  const base = 'https://pitpal.rocks';
+  try {
+    if (kind === 'active') {
+      const limit = Math.max(1, Math.min(24, intParam(qs, 'limit', 8) || 8));
+      const j = await fetchJson(base + '/api/ign/random-high-xp?limit=' + limit, {}, 15000);
+      const players = [];
+      for (const p of j.data || []) {
+        if (!p || typeof p !== 'object') continue;
+        players.push({
+          uuid: dashUuid(String(p.uuid || '')),
+          ign: p.ign || stripMc(p.name || ''),
+          name: p.name || p.ign || '?',
+          level: p.level || '',
+          feathers: Number(p.feathers) || 0, cactus: Number(p.cactus) || 0,
+          vile: Number(p.vile) || 0, gems: Number(p.gems) || 0,
+        });
+      }
+      return { success: true, source: 'pitpal.rocks', players };
+    }
+    if (kind === 'autocomplete') {
+      const q = (qs.get('q') || '').trim();
+      if (!q) return { success: true, source: 'pitpal.rocks', players: [] };
+      const limit = Math.max(1, Math.min(20, intParam(qs, 'limit', 8) || 8));
+      const j = await fetchJson(base + '/api/ign/autocomplete?q=' + encodeURIComponent(q) + '&limit=' + limit + '&searchBy=player', {}, 12000);
+      const players = [];
+      for (const p of j.data || []) {
+        if (!p || typeof p !== 'object') continue;
+        players.push({
+          uuid: dashUuid(String(p.uuid || '')),
+          ign: p.ign || stripMc(p.name || ''),
+          name: p.name || p.ign || '?',
+          level: p.level || '',
+          xp: Number(p.xp) || 0,
+        });
+      }
+      return { success: true, source: 'pitpal.rocks', players };
+    }
+    if (kind === 'wrapped-stats') {
+      const j = await fetchJson(base + '/api/ign/wrapped-stats', {}, 15000);
+      return { success: true, source: 'pitpal.rocks', stats: j.data || {} };
+    }
+    if (kind === 'latest-wipe') {
+      const j = await fetchJson(base + '/api/ign/latest-wipe', {}, 15000);
+      return { success: true, source: 'pitpal.rocks', wipe: j.data || {} };
+    }
+    if (kind === 'wrapped') {
+      const ident = (qs.get('uuid') || '').trim();
+      if (!ident) return { success: false, error: 'No player given.' };
+      const j = await fetchJson(base + '/api/ign/wrapped-year-positions/' + encodeURIComponent(ident), {}, 20000);
+      return { success: true, source: 'pitpal.rocks', positions: j.data || null };
+    }
+    return { success: false, error: 'Unknown pitpal endpoint: ' + kind };
+  } catch (e) {
+    return { success: false, error: String((e && e.message) || e) };
+  }
+}
+
+/* ---------------- similar items ---------------- */
+
+function parseEnchantParam(value) {
+  const out = [];
+  for (const part of String(value || '').split(',')) {
+    const p = part.trim();
+    if (!p || p.indexOf(':') === -1) continue;
+    const i = p.lastIndexOf(':');
+    const key = p.slice(0, i);
+    const tier = parseInt(p.slice(i + 1), 10);
+    if (key && isFinite(tier)) out.push({ key, tier });
+  }
+  return out;
+}
+
+async function cachedNameMap(env, uuids) {
+  const map = {};
+  try {
+    const res = await env.DB.prepare('SELECT uuid, name FROM players LIMIT 5000').all();
+    for (const r of res.results || []) map[r.uuid] = r.name;
+  } catch (e) { /* ignore */ }
+  const missing = [];
+  for (const u of new Set(uuids.filter(Boolean))) if (!map[u] && missing.length < 12) missing.push(u);
+  if (missing.length) {
+    const resolved = await resolveNames(missing, 12);
+    Object.assign(map, resolved);
+  }
+  return map;
+}
+
+async function mapPitPandaItems(resp, target, nameMap) {
+  const out = [];
+  for (const raw of resp.items || []) {
+    const it = raw.item || {};
+    const nonce = String(raw.nonce || it.nonce || '');
+    const ownerUuid = dashUuid(String(raw.owner || ''));
+    const lore = (it.desc || []).map(String);
+    let ench = parseEnchantsFromLore(lore);
+    if (!ench.length) ench = target || [];
+    const lastSeen = raw.lastseen;
+    out.push({
+      uuid: ownerUuid,
+      player: (nameMap && nameMap[ownerUuid]) || (ownerUuid ? ownerUuid.slice(0, 8) : 'unknown'),
+      location: null, itemId: it.id, damage: it.meta, name: it.name || 'Mystic item', lore, enchants: ench,
+      nonce, key: nonce,
+      lastSeen: typeof lastSeen === 'number' ? lastSeen * 1000 : null,
+      source: 'pitpanda',
+    });
+  }
+  return out;
+}
+
+async function apiSimilar(env, qs) {
+  const target = parseEnchantParam(qs.get('e') || '');
+  if (!target.length) return { success: false, error: 'No enchants given.' };
+  const limit = Math.max(1, Math.min(100, intParam(qs, 'limit', 40) || 40));
+  const excludeNonce = (qs.get('nonce') || '').trim();
+  const targetSet = new Set(target.map((e) => e.key + ':' + e.tier));
+  const targetSig = Array.from(targetSet).sort().join(',');
+  const targetKeys = new Set(target.map((e) => e.key));
+  // PitPanda's itemsearch uses "<key><tier>" pairs (e.g. "regularity2,billy2")
+  const externalQuery = target.slice()
+    .sort((a, b) => (a.key === b.key ? a.tier - b.tier : (a.key < b.key ? -1 : 1)))
+    .map((e) => e.key + e.tier).join(',');
+
+  const local = [];
+  const close = [];
+  let all = [];
+  try { all = await DB.queryAllItems(env.DB); } catch (e) { all = []; }
+  for (const it of all) {
+    const pairs = (it.enchants || []).filter((e) => e && e.key).map((e) => [String(e.key), Number(e.tier) || 0]);
+    if (!pairs.length) continue;
+    if (excludeNonce && String(it.nonce || '') === excludeNonce) continue;
+    const sig = pairs.map((p) => p[0] + ':' + p[1]).sort().join(',');
+    if (sig === targetSig) {
+      local.push(it);
+    } else {
+      const keySet = new Set(pairs.map((p) => p[0]));
+      if (keySet.size === targetKeys.size && Array.from(keySet).every((k) => targetKeys.has(k))) {
+        it.matchNote = 'same enchants, different tiers';
+        close.push(it);
+      }
+    }
+  }
+
+  let external = [];
+  let externalError = null;
+  try {
+    const resp = await ppGet('/api/itemsearch/' + encodeURIComponent(externalQuery).replace(/%2C/g, ','), 15000);
+    let items = await mapPitPandaItems(resp, target, {});
+    if (excludeNonce) items = items.filter((x) => x.nonce !== excludeNonce);
+    items = items.slice(0, limit);
+    const names = await cachedNameMap(env, items.map((x) => x.uuid));
+    for (const e of items) if (names[e.uuid]) e.player = names[e.uuid];
+    external = items;
+  } catch (e) {
+    externalError = String(e.message || e);
+  }
+
+  return {
+    success: true, enchants: target, query: externalQuery,
+    local: local.slice(0, limit), close: close.slice(0, limit), external, externalError,
+  };
+}
+
+/* ---------------- global search ---------------- */
+
+function parseTierToken(tok) {
+  tok = String(tok || '').trim().toLowerCase();
+  if (/^[123]$/.test(tok)) return Number(tok);
+  return { i: 1, ii: 2, iii: 3 }[tok] || 0;
+}
+
+function matchEnchantToken(token) {
+  const idx = enchantIndex();
+  const t = String(token || '').trim().toLowerCase();
+  if (!t || SEARCH_TEXT_STOPWORDS.has(t)) return [];
+  const mapped = idx.slang[t] || t;
+  const hits = [];
+  for (const name of Object.keys(idx.byName)) {
+    if (name.startsWith(mapped)) {
+      const key = idx.byName[name];
+      const info = idx.byKey[key] || {};
+      hits.push({ key, name: info.name || name, type: info.type, rare: !!info.rare });
+    }
+  }
+  return hits;
+}
+
+function enrichItem(it, rareKeys) {
+  const ench = (it.enchants || []).filter((e) => e && typeof e === 'object');
+  it.enchCount = ench.length;
+  it.tokens = ench.reduce((s, e) => s + (Number(e.tier) || 0), 0);
+  it.rare = ench.some((e) => rareKeys.has(String(e.key)));
+  return it;
+}
+
+async function apiGlobalSearch(env, qs) {
+  const q = (qs.get('q') || '').trim();
+  const player = (qs.get('player') || '').trim();
+  let parsedTier = intParam(qs, 'tier', 0);
+  let minEnch = intParam(qs, 'min_ench', 0);
+  let maxEnch = intParam(qs, 'max_ench', 0);
+  const itemType = (qs.get('type') || '').trim().toLowerCase();
+  const rare = intParam(qs, 'rare', 0);
+  let minTokens = intParam(qs, 'min_tokens', 0);
+  let maxTokens = intParam(qs, 'max_tokens', 0);
+  const limit = Math.max(1, Math.min(100, intParam(qs, 'limit', 40) || 40));
+
+  const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+  const textTokens = [];
+  const matched = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const tok = tokens[i];
+    if ((tok === 'tier' || tok === 't') && i + 1 < tokens.length) {
+      const tv = parseTierToken(tokens[i + 1]);
+      if (tv) { parsedTier = tv; i += 2; continue; }
+    }
+    if (/^t[123]$/.test(tok)) { parsedTier = Number(tok[1]); i += 1; continue; }
+    if ((tok === 'tokens' || tok === 'token') && i + 1 < tokens.length && /^\d+$/.test(tokens[i + 1])) {
+      minTokens = Math.max(minTokens, Number(tokens[i + 1]));
+      i += 2;
+      continue;
+    }
+    const hits = matchEnchantToken(tok);
+    if (hits.length) { matched.push(...hits); i += 1; continue; }
+    textTokens.push(tok);
+    i += 1;
+  }
+  const matchedKeys = [];
+  for (const h of matched) if (!matchedKeys.includes(h.key)) matchedKeys.push(h.key);
+
+  const rareKeys = enchantIndex().rareKeys;
+  const playerLower = player.toLowerCase();
+  const playerUndashed = playerLower.replace(/-/g, '');
+
+  const passes = (it) => {
+    const pairs = (it.enchants || []).filter((e) => e && e.key).map((e) => [String(e.key), Number(e.tier) || 0]);
+    const hay = ((it.name || '') + ' ' + (it.lore || []).join(' ') + ' ' + String(it.nonce == null ? '' : it.nonce) + ' ' + String(it.key == null ? '' : it.key)).toLowerCase();
+    if (playerLower) {
+      const inName = String(it.player || '').toLowerCase().includes(playerLower);
+      const inUuid = String(it.uuid || '').replace(/-/g, '').toLowerCase().includes(playerUndashed);
+      if (!inName && !inUuid) return false;
+    }
+    if (textTokens.length && !textTokens.every((t) => hay.includes(t))) return false;
+    if (matchedKeys.length) {
+      for (const k of matchedKeys) {
+        const tiers = pairs.filter((p) => p[0] === k).map((p) => p[1]);
+        if (!tiers.length) return false;
+        if (parsedTier && !tiers.includes(parsedTier)) return false;
+      }
+    } else if (parsedTier) {
+      if (!pairs.some((p) => p[1] === parsedTier)) return false;
+    }
+    if (itemType) {
+      const ids = ITEM_TYPE_MAP[itemType];
+      if (itemType === 'other') {
+        if (Object.values(ITEM_TYPE_MAP).some((v) => v.includes(Number(it.itemId)))) return false;
+      } else if (ids && !ids.includes(Number(it.itemId))) return false;
+    }
+    if (minEnch && it.enchCount < minEnch) return false;
+    if (maxEnch && it.enchCount > maxEnch) return false;
+    if (minTokens && it.tokens < minTokens) return false;
+    if (maxTokens && it.tokens > maxTokens) return false;
+    if (rare && !it.rare) return false;
+    return true;
+  };
+
+  let all = [];
+  try { all = await DB.queryAllItems(env.DB); } catch (e) { all = []; }
+  const localMatched = [];
+  for (const it of all) {
+    enrichItem(it, rareKeys);
+    if (passes(it)) localMatched.push(it);
+  }
+  let total = localMatched.length;
+  const items = localMatched.slice(0, limit);
+
+  // Also search PitPanda's global item index when enchants were recognised.
+  if (matchedKeys.length && items.length < limit) {
+    const extQuery = matched.map((m) => m.key + (parsedTier || '')).join(',');
+    try {
+      const resp = await ppGet('/api/itemsearch/' + encodeURIComponent(extQuery).replace(/%2C/g, ','), 15000);
+      const seenKeys = new Set(items.map((x) => x.key || x.nonce).filter(Boolean));
+      let ext = await mapPitPandaItems(resp, matched.map((m) => ({ key: m.key, tier: parsedTier || 0 })), {});
+      ext = ext.map((x) => enrichItem(x, rareKeys));
+      const names = await cachedNameMap(env, ext.map((x) => x.uuid));
+      for (const x of ext) {
+        if (names[x.uuid]) x.player = names[x.uuid];
+        if (seenKeys.has(x.key)) continue;
+        if (!passes(x)) continue;
+        seenKeys.add(x.key);
+        total += 1;
+        if (items.length < limit) items.push(x);
+      }
+    } catch (e) { /* external index unavailable — local results still shown */ }
+  }
+
+  let playersOut = [];
+  if (q) {
+    try {
+      const res = await env.DB.prepare('SELECT uuid, name, data FROM players WHERE name_lower LIKE ? ORDER BY name_lower LIMIT 6').bind('%' + q.toLowerCase() + '%').all();
+      for (const r of res.results || []) {
+        let d = {};
+        try { d = JSON.parse(r.data); } catch (e) { d = {}; }
+        playersOut.push({ uuid: r.uuid, name: r.name, formattedName: d.formattedName, level: d.level, prestige: d.prestige, isDemo: false });
+      }
+    } catch (e) { playersOut = []; }
+  }
+
+  const enchantSuggestions = [];
+  const seenKeys = new Set();
+  for (const tok of tokens.concat([q])) {
+    for (const h of matchEnchantToken(tok)) {
+      if (!seenKeys.has(h.key)) { seenKeys.add(h.key); enchantSuggestions.push(h); }
+    }
+  }
+
+  const statsOut = [];
+  const ql = q.toLowerCase();
+  if (ql) {
+    for (const k of Object.keys(STAT_LABELS)) {
+      if (k.toLowerCase().includes(ql) || STAT_LABELS[k].toLowerCase().includes(ql)) statsOut.push({ key: k, label: STAT_LABELS[k] });
+      if (statsOut.length >= 8) break;
+    }
+  }
+
+  const pagesOut = [];
+  if (ql) {
+    for (const pg of SEARCH_PAGES) {
+      const hay = (pg.title + ' ' + pg.desc).toLowerCase();
+      if (hay.includes(ql) || textTokens.some((t) => hay.includes(t))) pagesOut.push(pg);
+    }
+    if (tokens.some((t) => ['skin', 'skins', 'history', 'name'].includes(t))) {
+      pagesOut.push({ title: 'Skin History (open any player → Skin History tab)', href: '#/', desc: 'Search a player, then open the Skin History tab.' });
+    }
+  }
+
+  const pm = globalPriceMatches(q);
+
+  return {
+    success: true, query: q,
+    parsed: {
+      tier: parsedTier || null, enchants: matched, text: textTokens, player: player || null,
+      minEnch, maxEnch, minTokens, maxTokens, rare: !!rare, type: itemType || null,
+    },
+    items, itemCount: total, players: playersOut,
+    enchantSuggestions: enchantSuggestions.slice(0, 10), stats: statsOut, pages: pagesOut,
+    prices: pm.prices, glossary: pm.glossary, currencies: pm.currencies,
+  };
+}
+
+/* ---------------- prices ---------------- */
+
+function priceTokens(q) {
+  return String(q || '').toLowerCase().split(/\s+/).filter((t) => t.length >= 3 && !['the', 'and', 'for', 'with', 'stack', 'price', 'prices'].includes(t));
+}
+
+function priceItemHay(it) {
+  return ((it.name || '') + ' ' + (it.aliases || []).join(' ') + ' ' + (it.category || '')).toLowerCase();
+}
+
+function priceItemQuoteMatch(it, q, toks) {
+  return (it.quotes || []).some((qt) => {
+    const qh = ((qt.price || '') + ' ' + (qt.source || '') + ' ' + (qt.speaker || '') + ' ' + (qt.note || '')).toLowerCase();
+    return qh.includes(q) || toks.some((t) => qh.includes(t));
+  });
+}
+
+/* Name/alias/category matches win (exact phrase first, then any token); quote text is only
+   searched when no item name matched — so searching "vile" shows the Vile entry, not everything. */
+function priceFilterItems(q, toks) {
+  const all = PRICES.items || [];
+  const exact = all.filter((it) => priceItemHay(it).includes(q));
+  if (exact.length) return exact;
+  const named = all.filter((it) => toks.some((t) => priceItemHay(it).includes(t)));
+  if (named.length) return named;
+  return all.filter((it) => priceItemQuoteMatch(it, q, toks));
+}
+
+function priceGlossaryMatch(glossary, q, toks) {
+  const exact = glossary.filter((g) => String(g.term || '').toLowerCase().includes(q));
+  if (exact.length) return exact;
+  const named = glossary.filter((g) => toks.some((t) => String(g.term || '').toLowerCase().includes(t)));
+  if (named.length) return named;
+  return glossary.filter((g) => (g.term + ' ' + g.meaning + ' ' + (g.note || '')).toLowerCase().includes(q)
+    || toks.some((t) => (g.term + ' ' + g.meaning).toLowerCase().includes(t)));
+}
+
+function priceLatestQuote(it) {
+  const qs = (it.quotes || []).slice();
+  if (!qs.length) return null;
+  const marked = qs.find((x) => x.latest);
+  if (marked) return marked;
+  qs.sort((a, b) => (b.dateKey || 0) - (a.dateKey || 0));
+  return qs[0];
+}
+
+function priceSummaryEntry(it) {
+  const qt = priceLatestQuote(it) || {};
+  return {
+    name: it.name, category: it.category || '', aliases: it.aliases || [],
+    price: qt.price || '', source: qt.source || '', speaker: qt.speaker || '',
+    date: qt.date || '', url: qt.url || '', note: qt.note || '',
+    quoteCount: (it.quotes || []).length, query: it.name,
+  };
+}
+
+function globalPriceMatches(q, limit = 6) {
+  const out = { prices: [], glossary: [], currencies: [] };
+  q = String(q || '').trim().toLowerCase();
+  if (!q) return out;
+  const toks = priceTokens(q);
+  out.prices = priceFilterItems(q, toks).slice(0, limit).map(priceSummaryEntry);
+  out.glossary = priceGlossaryMatch(PRICES.glossary || [], q, toks).slice(0, limit)
+    .map((g) => ({ term: g.term, meaning: g.meaning, note: g.note || '' }));
+  const cur = [];
+  for (const c of PRICES.currencies || []) {
+    const hay = (c.name + ' ' + (c.kind || '')).toLowerCase();
+    if (hay.includes(q) || toks.some((t) => hay.includes(t))) cur.push(c);
+  }
+  out.currencies = cur.slice(0, limit);
+  return out;
+}
+
+async function apiPrices(env, qs) {
+  const q = (qs.get('q') || '').trim().toLowerCase();
+  const toks = priceTokens(q);
+  let items = PRICES.items || [];
+  let glossary = PRICES.glossary || [];
+  let listings = [];
+  try { listings = await fetchPitPalListings(40); } catch (e) { listings = PRICES.listings || []; }
+
+  if (q) {
+    items = priceFilterItems(q, toks);
+    glossary = priceGlossaryMatch(glossary, q, toks);
+    listings = listings.filter((l) => {
+      const hay = (l.has || []).map((it) => (it.name || '') + ' ' + (it.enchants || []).map((e) => e.key || '').join(' ')).join(' ').toLowerCase();
+      return hay.includes(q) || (l.description || '').toLowerCase().includes(q) || (l.user || '').toLowerCase().includes(q);
+    });
+  }
+  let totalQuotes = 0;
+  for (const it of items) totalQuotes += (it.quotes || []).length;
+
+  return Object.assign({}, PRICES, {
+    success: true, query: q, items, itemCount: items.length, quoteCount: totalQuotes,
+    glossary, listings: listings.slice(0, 20),
+  });
+}
+
+/* ---------------- stat card SVG ---------------- */
+
+function buildCardSvg(d) {
+  const st = d.stats || {};
+  const name = escapeXml(stripMc(d.formattedName || d.name || '?'));
+  const level = escapeXml(stripMc(d.formattedLevel || ''));
+  const boxes = [
+    ['Kills', fmtInt(st.kills || 0)],
+    ['K/D', (Number(st.kdr) || 0).toFixed(2)],
+    ['Best Streak', fmtInt(st.highestStreak || 0)],
+    ['Lifetime Gold', fmtInt(st.lifetimeGold || 0) + 'g'],
+    ['Playtime', fmtPlaytime(d.playtime)],
+    ['Bounty', fmtInt(d.bounty || 0) + 'g'],
+  ];
+  const out = [
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" width="900" height="430" font-family="Segoe UI, Arial, sans-serif">',
+    '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#16251a"/><stop offset="1" stop-color="#0b100c"/></linearGradient></defs>',
+    '<rect x="0" y="0" width="900" height="430" rx="26" fill="url(#bg)"/>',
+    '<rect x="1" y="1" width="898" height="428" rx="25" fill="none" stroke="#2f4a38" stroke-width="2"/>',
+    '<text x="42" y="92" font-size="58">\u{1F43C}</text>',
+    '<text x="122" y="74" font-size="34" font-weight="700" fill="#e4efe6">' + name + '</text>',
+    '<text x="122" y="108" font-size="20" fill="#6fe07d">' + level + '</text>',
+  ];
+  const coords = [[44, 150], [330, 150], [616, 150], [44, 258], [330, 258], [616, 258]];
+  boxes.forEach(([label, value], idx) => {
+    const [x, y] = coords[idx];
+    out.push('<rect x="' + x + '" y="' + y + '" width="240" height="90" rx="16" fill="#16201a" stroke="#26382c" stroke-width="1.5"/>');
+    out.push('<text x="' + (x + 20) + '" y="' + (y + 32) + '" font-size="13" fill="#8ea595" letter-spacing="1">' + escapeXml(label.toUpperCase()) + '</text>');
+    out.push('<text x="' + (x + 20) + '" y="' + (y + 70) + '" font-size="29" font-weight="700" fill="#ffcc66">' + escapeXml(value) + '</text>');
+  });
+  out.push('<text x="44" y="398" font-size="13" fill="#5f7466">PitTool \u00b7 Hypixel Pit stats</text>');
+  out.push('<text x="856" y="398" font-size="13" fill="#5f7466" text-anchor="end">cloudflare worker + d1</text>');
+  out.push('</svg>');
+  return out.join('\n');
+}
+
+async function handleCard(env, ident) {
+  let data = null;
+  try { data = await buildPlayerFromPitPanda(ident); } catch (e) { data = null; }
+  if (!data) {
+    try {
+      const row = await DB.getCachedPlayer(env.DB, ident);
+      if (row) data = JSON.parse(row.data);
+    } catch (e) { /* ignore */ }
+  }
+  if (!data) return json({ success: false, error: 'Player not found.' });
+  return new Response(buildCardSvg(data), {
+    status: 200,
+    headers: { 'Content-Type': 'image/svg+xml; charset=utf-8', 'Cache-Control': 'no-store' },
+  });
+}
+
+/* ---------------- router ---------------- */
+
+export async function handleApi(request, env, url) {
+  const path = url.pathname;
+  const qs = url.searchParams;
+
+  if (request.method === 'POST') {
+    if (path === '/api/config') {
+      return json({
+        success: false,
+        error: "This Cloudflare Worker version gets live player data from PitPanda's public API, so a Hypixel API key isn't needed or stored here. (Direct Hypixel lookups are supported by the local Python server.)",
+      });
+    }
+    return json({ success: false, error: 'Not found' }, 404);
+  }
+
+  if (path === '/api/info') return json(await apiInfo(env));
+
+  if (path.startsWith('/api/player/')) {
+    const ident = decodeURIComponent(path.slice('/api/player/'.length)).trim();
+    return json(await apiPlayer(env, ident));
+  }
+
+  if (path === '/api/leaderboard') return json(await apiLeaderboard(env, qs));
+  if (path === '/api/items') return json(await apiItems(env, qs));
+  if (path === '/api/search/global') return json(await apiGlobalSearch(env, qs));
+  if (path === '/api/search') return json(await apiSearchPlayers(env, qs));
+  if (path.startsWith('/api/item/')) {
+    const key = decodeURIComponent(path.slice('/api/item/'.length)).trim();
+    return json(await apiItemHistory(env, key));
+  }
+  if (path === '/api/tracking') return json(await apiTracking(env, qs));
+  if (path === '/api/recent') return json(await apiRecent(env, qs));
+  if (path === '/api/random') return json(await apiRandom(env));
+  if (path.startsWith('/api/pitpal/')) return json(await apiPitpal(path.slice('/api/pitpal/'.length), qs));
+
+  if (path.startsWith('/api/face/')) return handleImage(path.slice('/api/face/'.length), 'face');
+  if (path.startsWith('/api/body/')) return handleImage(path.slice('/api/body/'.length), 'body');
+  if (path.startsWith('/api/skin/')) return handleImage(path.slice('/api/skin/'.length), 'skin');
+  if (path.startsWith('/api/skininfo/')) return handleSkinInfo(path.slice('/api/skininfo/'.length));
+  if (path.startsWith('/api/skinhistory/')) {
+    try {
+      return await handleSkinHistory(path.slice('/api/skinhistory/'.length));
+    } catch (e) {
+      return json({ success: false, error: String((e && e.message) || e) });
+    }
+  }
+  if (path.startsWith('/api/skinhash/') || path.startsWith('/api/facehash/') || path.startsWith('/api/bodyhash/')) {
+    return json({ success: false, error: 'Unknown skin hash' }, 404);
+  }
+
+  if (path.startsWith('/api/card/') && path.endsWith('.svg')) {
+    const ident = decodeURIComponent(path.slice('/api/card/'.length, -4)).trim();
+    return handleCard(env, ident);
+  }
+
+  if (path === '/api/similar') return json(await apiSimilar(env, qs));
+  if (path === '/api/prices') return json(await apiPrices(env, qs));
+  if (path === '/api/enchants') return json(ENCHANTS);
+
+  return json({ success: false, error: 'Not found' }, 404);
+}

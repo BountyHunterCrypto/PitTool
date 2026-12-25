@@ -1,0 +1,501 @@
+/* PitTool static (GitHub Pages) data layer.
+ * Intercepts /api/* fetch calls and serves them from bundled JSON + public CORS-enabled APIs
+ * (PitPanda public API, Crafty.gg). Local-only features (item tracking DB, Hypixel key, skin
+ * provider chain) need the Python server. */
+(function () {
+  'use strict';
+  if (!window.PITTOOL_STATIC) return;
+
+  const origFetch = window.fetch.bind(window);
+  const cache = {};
+  const now = () => Date.now();
+
+  async function getJSON(url) {
+    const r = await origFetch(url, { headers: { 'Accept': 'application/json' } });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    return r.json();
+  }
+  async function staticJson(name) {
+    if (!cache[name]) cache[name] = await getJSON('static/' + name);
+    return cache[name];
+  }
+
+  const stripMc = (s) => String(s || '').replace(/\u00a7./g, '');
+  const dashUuid = (u) => {
+    u = String(u || '').replace(/-/g, '').toLowerCase();
+    if (u.length !== 32) return u;
+    return u.slice(0, 8) + '-' + u.slice(8, 12) + '-' + u.slice(12, 16) + '-' + u.slice(16, 20) + '-' + u.slice(20);
+  };
+  const ROMAN = { I: 1, II: 2, III: 3, IV: 4, V: 5 };
+  const ENCHANT_SLANG = { exe: 'executioner', perun: "perun's wrath", cf: 'critically funky', moct: 'moctezuma', rgm: 'retro-gravity microcosm', dag: 'david and goliath', mlb: 'mega longbow', pcts: 'punisher', pct: 'punisher', ls: 'lifesteal', gboost: 'gold boost', gbump: 'gold bump', booboo: 'boo-boo', sweat: 'sweaty' };
+  const STOPWORDS = { diamond: 1, gold: 1, iron: 1, wood: 1, wooden: 1, stone: 1, leather: 1, chainmail: 1, emerald: 1, red: 1, green: 1, blue: 1, yellow: 1, orange: 1, aqua: 1, dark: 1, fresh: 1, sword: 1, bow: 1, pants: 1, helmet: 1, chestplate: 1, leggings: 1, boots: 1, tier: 1, bread: 1, vile: 1, cactus: 1, feather: 1, feathers: 1, gem: 1, gems: 1, potion: 1, apple: 1 };
+
+  let enchantData = null;
+  async function enchantInfo() {
+    if (!enchantData) {
+      const d = await staticJson('enchants.json');
+      const byKey = {}; const byName = {};
+      (d.enchants || []).forEach((e) => {
+        byKey[e.key] = e;
+        byName[e.name.toLowerCase()] = e.key;
+      });
+      enchantData = { raw: d, byKey: byKey, byName: byName };
+    }
+    return enchantData;
+  }
+
+  async function parseEnchantsFromLore(lore) {
+    const info = await enchantInfo();
+    const found = []; const seen = {};
+    (lore || []).forEach((raw) => {
+      const plain = stripMc(raw).trim();
+      const m = plain.match(/^(.*?)\s+(III|II|IV|V|I)$/);
+      if (!m) return;
+      let name = m[1].replace(/RARE!\s*/i, '').replace(/!/g, '').trim().toLowerCase().replace(/\s+/g, ' ');
+      let key = info.byName[name];
+      if (!key && name.indexOf(' ') !== -1) {
+        const words = name.split(' ');
+        for (let cut = words.length - 1; cut > 0 && !key; cut--) {
+          const cand = words.slice(0, cut).join(' ');
+          if (info.byName[cand]) key = info.byName[cand];
+        }
+      }
+      const tier = ROMAN[m[2]];
+      if (key && tier && !seen[key + ':' + tier]) { seen[key + ':' + tier] = 1; found.push({ key: key, tier: tier }); }
+    });
+    return found;
+  }
+
+  async function ppItemToOurs(it, slot, location) {
+    if (!it || !it.name || !it.id) return null;
+    const lore = (it.desc || []).map(String);
+    let enchants = (it.mysticEnchants || []).map((e) => ({ key: String(e.key), tier: e.tier }));
+    if (!enchants.length) enchants = await parseEnchantsFromLore(lore);
+    const out = { slot: slot, location: location, id: it.id, count: it.count || 1, damage: it.meta != null ? it.meta : 0, name: String(it.name), lore: lore, enchants: enchants, vanilla_enchants: (it.vanillaEnchants || []).map(String), nonce: it.nonce != null ? it.nonce : null };
+    const hay = (out.name + ' ' + lore.join(' ')).toLowerCase();
+    out.mystic = !!enchants.length || out.nonce != null || hay.indexOf('mystic') !== -1;
+    return out;
+  }
+
+  function itemKeyFor(it) {
+    if (it.nonce !== null && it.nonce !== undefined && it.nonce !== '') return String(it.nonce);
+    const id = it.id != null ? it.id : (it.itemId != null ? it.itemId : 0);
+    const meta = it.damage != null ? it.damage : (it.meta != null ? it.meta : 0);
+    return 'p:' + id + ':' + meta + ':' + stripMc(it.name).trim().toLowerCase();
+  }
+
+  async function buildStaticPlayer(ident) {
+    let bot = null, ct = null;
+    const enc = encodeURIComponent(ident);
+    try { const r = await getJSON('https://pitpanda.rocks/api/bot/profile/' + enc); if (r && r.success) bot = r.data; } catch (e) { /* ignore */ }
+    try { const r = await getJSON('https://pitpanda.rocks/api/chattriggers/' + enc); if (r && r.success) ct = r.data; } catch (e) { /* ignore */ }
+    const doc = (bot && bot.doc) || (ct && ct.doc);
+    if (!doc) {
+      return { success: false, error: 'Player not found in PitPanda\'s public cache. The GitHub Pages version only has PitPanda data — run the local Python server for live Hypixel lookups.' };
+    }
+    const n = (k) => { const x = Number(doc[k]); return isFinite(x) ? x : 0; };
+    const kills = n('kills'), deaths = n('deaths'), assists = n('assists');
+    const damageDealt = n('damageDealt'), damageReceived = n('damageReceived');
+    const meleeDealt = n('meleeDamageDealt'), meleeRecv = n('meleeDamageReceived');
+    const bowDealt = n('bowDamageDealt'), bowRecv = n('bowDamageReceived');
+    const arrowsFired = n('arrowShots'), arrowHits = n('arrowHits');
+    const playtime = n('playtime'), lifetimeGold = n('lifetimeGold'), hours = Math.max(playtime / 60, 1e-9);
+    const darkPants = n('darkPants'), renown = n('renown');
+    const stats = {
+      kills: kills, assists: assists, deaths: deaths,
+      kdr: Math.round((doc.kdr != null ? Number(doc.kdr) : kills / Math.max(deaths, 1)) * 1000) / 1000,
+      kadr: Math.round((doc.kadr != null ? Number(doc.kadr) : (kills + assists) / Math.max(deaths, 1)) * 1000) / 1000,
+      damageDealt: damageDealt, damageReceived: damageReceived,
+      damageRatio: Math.round((doc.damageRatio != null ? Number(doc.damageRatio) : damageDealt / Math.max(damageReceived, 1)) * 1000) / 1000,
+      highestStreak: n('highestStreak'), xp: n('xp'), gold: Math.round(n('gold') * 100) / 100, lifetimeGold: Math.round(lifetimeGold * 100) / 100,
+      playtime: playtime, contracts: n('contracts'), contractsStarted: n('contractsStarted'),
+      contractsRatio: Math.round((doc.contractsRatio != null ? Number(doc.contractsRatio) : n('contracts') / Math.max(n('contractsStarted'), 1)) * 1000) / 1000,
+      gapples: n('gapples'), gheads: n('gheads'), lavaBuckets: n('lavaBuckets'), soups: n('soups'),
+      tierOnes: n('tierOnes'), tierTwos: n('tierTwos'), tierThrees: n('tierThrees'),
+      darkPants: darkPants, darkPantsT2: n('darkPantsT2'), leftClicks: n('leftClicks'), chatMessages: n('chatMessages'),
+      wheatFarmed: n('wheatFarmed'), fishedAnything: n('fishedAnything'), fishedFish: n('fishedFish'),
+      blocksBroken: n('blocksBroken'), blocksPlaced: n('blocksPlaced'), kingsQuests: n('kingsQuests'),
+      sewerTreasures: n('sewerTreasures'), nightQuests: n('nightQuests'), renown: renown,
+      lifetimeRenown: n('lifetimeRenown') || (renown + 2 * darkPants),
+      arrowShots: arrowsFired, arrowHits: arrowHits,
+      bowAccuracy: Math.round((doc.bowAccuracy != null ? Number(doc.bowAccuracy) : arrowHits / Math.max(arrowsFired, 1)) * 1000) / 1000,
+      swordHits: n('swordHits'), meleeDamageDealt: meleeDealt, meleeDamageReceived: meleeRecv,
+      meleeDamageRatio: Math.round((doc.meleeDamageRatio != null ? Number(doc.meleeDamageRatio) : meleeDealt / Math.max(meleeRecv, 1)) * 1000) / 1000,
+      bowDamageDealt: bowDealt, bowDamageReceived: bowRecv,
+      bowDamageRatio: Math.round((doc.bowDamageRatio != null ? Number(doc.bowDamageRatio) : bowDealt / Math.max(bowRecv, 1)) * 1000) / 1000,
+      jumpsIntoPit: n('jumpsIntoPit'), launcherLaunches: n('launcherLaunches'),
+      totalJumps: n('totalJumps') || (n('jumpsIntoPit') + n('launcherLaunches')),
+      joins: n('joins'), enderchestOpened: n('enderchestOpened'), diamondItemsPurchased: n('diamondItemsPurchased'),
+      hiddenJewelsTriggered: n('hiddenJewelsTriggered'), fishingRodCasts: n('fishingRodCasts'), bountiesClaimed: n('bountiesClaimed'),
+      ragePotatoesEaten: n('ragePotatoesEaten'), obsidianBroken: n('obsidianBroken'), ingotsPickedUp: n('ingotsPickedUp'),
+      ingotsGold: Math.round(n('ingotsGold') * 100) / 100, vampireHealedHp: n('vampireHealedHp'), genesisPoints: n('genesisPoints'),
+      xpHourly: Math.round((doc.xpHourly != null ? Number(doc.xpHourly) : n('xp') / hours) * 10) / 10,
+      goldHourly: Math.round((doc.goldHourly != null ? Number(doc.goldHourly) : lifetimeGold / hours) * 10) / 10,
+      killsHourly: Math.round((doc.killsHourly != null ? Number(doc.killsHourly) : kills / hours) * 10) / 10,
+      killAssistHourly: Math.round((doc.killAssistHourly != null ? Number(doc.killAssistHourly) : (kills + assists) / hours) * 10) / 10,
+    };
+
+    const fl = stripMc((ct && ct.formattedLevel) || doc.formattedLevel || '');
+    let prestige = 0, level = 0;
+    let m = fl.match(/\[([IVXLCDM]+)-(\d+)\]/);
+    if (m) {
+      const rv = { I: 1, V: 5, X: 10, L: 50, C: 100, D: 500, M: 1000 };
+      let tot = 0, prev = 0;
+      for (let i = m[1].length - 1; i >= 0; i--) { const v = rv[m[1][i]] || 0; if (v < prev) tot -= v; else { tot += v; prev = v; } }
+      prestige = tot; level = Number(m[2]);
+    } else {
+      m = fl.match(/\[(\d+)\]/);
+      if (m) level = Number(m[1]);
+      else if (ct && ct.prestige != null) prestige = ct.prestige;
+      if (ct && ct.level != null) level = ct.level;
+    }
+    const formattedRank = doc.formattedRank || '\u00a77';
+    const colouredName = doc.colouredName || ('\u00a7a' + (doc.name || '?'));
+    const formattedName = (ct && ct.formattedName) || ((doc.rank && doc.rank !== 'NON') ? formattedRank + ' ' + colouredName : colouredName);
+
+    const inv = (bot && bot.inventories) || {};
+    const conv = async (items, loc) => { const out = []; for (let i = 0; i < (items || []).length; i++) out.push(await ppItemToOurs(items[i], i, loc)); return out; };
+    const inventories = {
+      main: await conv(inv.main, 'main'), armor: await conv(inv.armor, 'armor'),
+      enderchest: await conv(inv.enderchest, 'enderchest'), stash: await conv(inv.stash, 'stash'), well: await conv(inv.well, 'well'),
+    };
+    const mystics = [];
+    Object.keys(inventories).forEach((loc) => inventories[loc].forEach((it) => { if (it && it.mystic) mystics.push(it); }));
+
+    const built = (items) => (items || []).filter((x) => x && x.name).map((x) => ({ key: '', name: stripMc(x.name), description: (x.desc || []).map(String) }));
+    const killstreaks = (inv.killstreaks || []).filter((x) => x && x.name).map((x) => {
+      const desc = (x.desc || []).map(String); let interval = null;
+      desc.forEach((l) => { const p = stripMc(l); if (p.indexOf('Triggers on:') !== -1) { const mm = p.match(/(\d+)\s*kills/); if (mm) interval = Number(mm[1]); } });
+      return { key: '', name: stripMc(x.name), description: desc, interval: interval };
+    });
+    const renownUnlocks = (inv.renownShop || []).filter((x) => x && x.name && (x.count || 0) > 0).map((x) => ({ key: null, name: stripMc(x.name).trim(), tier: null, acquireDate: null }));
+    const prestigeHistory = ((ct && ct.prestiges) || []).map((p, i) => ({ prestige: i, timestamp: p.timestamp || null, gold: Number(p.gold || 0), unlocks: (p.unlocks || []).map((u) => ({ key: u.key, name: u.displayName || u.key, tier: u.tier, acquireDate: u.timestamp, type: u.type })) }));
+
+    const prog = (p, fb) => (p && p.displayGoal) ? { value: p.displayCurrent || 0, max: p.displayGoal || 1 } : fb;
+    const xpProgress = prog(bot && bot.xpProgress, { value: 0, max: 1 });
+    const goldProgress = prog(bot && bot.goldProgress, { value: 0, max: 1 });
+    const renownProgress = prog(bot && bot.renownProgress, null);
+    const globalPositions = {};
+    Object.keys((bot && bot.rankings) || {}).forEach((k) => { if (typeof bot.rankings[k] === 'number') globalPositions[k] = bot.rankings[k]; });
+    let flag = null;
+    ((ct && ct.displays) || []).forEach((d) => { if (d && d.display_type === 'flag' && !flag) flag = { type: d.type, notes: d.notes }; });
+    if (!flag && doc.flag) flag = { type: doc.flag.type, notes: doc.flag.notes };
+
+    const uuid = dashUuid(doc._id || (bot && bot.uuid) || (ct && ct.uuid) || '');
+    const ts = now();
+    const itemHistory = {};
+    const seenKeys = {};
+    Object.keys(inventories).forEach((loc) => inventories[loc].forEach((it) => {
+      if (!it) return;
+      const k = itemKeyFor(it);
+      if (seenKeys[k]) return;
+      seenKeys[k] = 1;
+      itemHistory[k] = {
+        plain: k.indexOf('p:') === 0, firstSeen: ts, lastSeen: ts,
+        owners: [{ uuid: uuid, name: doc.name || '?', firstSeen: ts, lastSeen: ts, events: 1, current: true }],
+        ownerHistory: [{ uuid: uuid, name: doc.name || '?', firstSeen: ts, lastSeen: ts, events: 1, current: true }],
+        ownersCount: 1, events: 1, traded: false, changed: false, previousOwners: [],
+      };
+    }));
+
+    const data = {
+      uuid: uuid, name: doc.name || '?', rank: doc.rank || 'NON', prefix: formattedRank,
+      formattedName: formattedName, level: level, prestige: prestige,
+      formattedLevel: (ct && ct.formattedLevel) || doc.formattedLevel || '',
+      xp: n('xp'), gold: stats.gold, playtime: playtime, bounty: n('bounty'), renown: renown, bounties: [],
+      xpProgress: xpProgress, goldProgress: goldProgress, renownProgress: renownProgress,
+      online: !!(bot && bot.online), gameType: null,
+      lastLogin: null, lastLogout: (ct && ct.lastLogout) || null,
+      lastSave: (bot && bot.lastSave) || (ct && ct.lastSave) || null,
+      discord: doc.discord || null, flag: flag, allegiance: doc.allegiance || null,
+      stats: stats, inventories: inventories, mystics: mystics,
+      perks: built(inv.perks), killstreaks: killstreaks, upgrades: built(inv.upgrades), renownUnlocks: renownUnlocks,
+      prestigeHistory: prestigeHistory, globalPositions: globalPositions,
+      source: 'pitpanda', sources: ['pitpanda'], updatedAt: ts,
+    };
+    return {
+      success: true, data: data, history: [], positions: {}, itemHistory: itemHistory,
+      presence: { online: data.online, tracked: false, lastChecked: null, lastOnline: null, lastLogout: data.lastLogout, sessions: [], sessionCount: 0, totalTrackedMs: 0 },
+    };
+  }
+
+  /* ---------- skin history via Crafty.gg (CORS-enabled) with canvas face/body renders ---------- */
+  function drawFace(img) {
+    const c = document.createElement('canvas'); c.width = 64; c.height = 64;
+    const x = c.getContext('2d'); x.imageSmoothingEnabled = false;
+    x.drawImage(img, 8, 8, 8, 8, 0, 0, 64, 64);
+    if (img.width >= 64 && img.height >= 64) x.drawImage(img, 40, 8, 8, 8, 0, 0, 64, 64);
+    return c.toDataURL('image/png');
+  }
+  function drawBody(img) {
+    const S = 6, c = document.createElement('canvas'); c.width = 16 * S; c.height = 32 * S;
+    const x = c.getContext('2d'); x.imageSmoothingEnabled = false;
+    const legacy = img.height < 64;
+    const part = (base, over, dx, dy) => {
+      x.drawImage(img, base[0], base[1], base[2], base[3], dx * S, dy * S, base[2] * S, base[3] * S);
+      if (!legacy && over) x.drawImage(img, over[0], over[1], over[2], over[3], dx * S, dy * S, over[2] * S, over[3] * S);
+    };
+    part([8, 8, 8, 8], [40, 8, 8, 8], 4, 0);
+    part([20, 20, 8, 12], [20, 36, 8, 12], 4, 8);
+    part([44, 20, 4, 12], [44, 36, 4, 12], 0, 8);
+    if (legacy) { x.save(); x.translate(16 * S, 0); x.scale(-1, 1); part([44, 20, 4, 12], null, 0, 8); x.restore(); }
+    else part([36, 52, 4, 12], [52, 52, 4, 12], 12, 8);
+    part([4, 20, 4, 12], [4, 36, 4, 12], 4, 20);
+    if (legacy) { x.save(); x.translate(16 * S, 0); x.scale(-1, 1); part([4, 20, 4, 12], null, 0, 20); x.restore(); }
+    else part([20, 52, 4, 12], [4, 52, 4, 12], 8, 20);
+    return c.toDataURL('image/png');
+  }
+  function skinImages(dataUrl) {
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => { try { resolve({ face: drawFace(img), body: drawBody(img) }); } catch (e) { resolve({ face: dataUrl, body: dataUrl }); } };
+      img.onerror = () => resolve({ face: dataUrl, body: dataUrl });
+      img.src = dataUrl;
+    });
+  }
+  async function staticSkinHistory(uuid) {
+    let cj;
+    try { cj = await getJSON('https://api.crafty.gg/api/v2/players/' + encodeURIComponent(uuid)); }
+    catch (e) { return { success: false, error: 'Could not reach Crafty.gg from this static page (' + e.message + ').' }; }
+    const d = (cj && cj.data) || {};
+    const skins = [];
+    for (const sk of (d.skins || [])) {
+      if (!sk.texture) continue;
+      const dataUrl = 'data:image/png;base64,' + sk.texture;
+      const imgs = await skinImages(dataUrl);
+      skins.push({
+        hash: sk.hash || ('skin' + skins.length), textureId: sk.hash || null,
+        model: sk.slim ? 'slim' : 'classic',
+        firstSeen: sk.created_at ? Date.parse(sk.created_at) : null,
+        changedAt: sk.changed_at ? Date.parse(sk.changed_at) : null,
+        lastSeen: null, active: false, sources: ['crafty.gg'],
+        skinUrl: dataUrl, faceUrl: imgs.face, bodyUrl: imgs.body,
+      });
+    }
+    skins.sort((a, b) => (b.firstSeen || b.changedAt || 0) - (a.firstSeen || a.changedAt || 0));
+    if (skins.length) skins[0].active = true;
+    const names = (d.usernames || []).map((u) => ({ name: u.username, changedAt: u.changed_at ? Date.parse(u.changed_at) : null, sources: ['crafty.gg'] }))
+      .sort((a, b) => (a.changedAt || 0) - (b.changedAt || 0));
+    return { success: true, uuid: uuid, currentHash: null, skins: skins, names: names, providers: { used: ['crafty.gg'], failed: [] }, refreshed: true };
+  }
+
+  /* ---------- leaderboards / similar / search / prices / enchants ---------- */
+  async function staticLeaderboard(params) {
+    const scope = params.get('scope') === 'global' ? 'global' : 'local';
+    const stat = params.get('stat') || 'kills';
+    const page = Math.max(1, parseInt(params.get('page') || '1', 10) || 1);
+    let perPage = parseInt(params.get('per_page') || '25', 10) || 25;
+    if ([25, 50, 100].indexOf(perPage) === -1) perPage = 25;
+    if (scope !== 'global') {
+      return { success: true, stat: stat, scope: 'local', source: 'local', total: 0, page: page, perPage: perPage, rows: [], static: true };
+    }
+    try {
+      const resp = await getJSON('https://pitpanda.rocks/api/leaderboard/' + encodeURIComponent(stat));
+      const rows = (resp.leaderboard || []).map((r) => ({ uuid: dashUuid(r.uuid), name: stripMc(r.name), formattedName: r.name, value: r.score }));
+      const start = (page - 1) * perPage;
+      return { success: true, stat: stat, scope: 'global', source: 'pitpanda', total: rows.length, page: page, perPage: perPage, rows: rows.slice(start, start + perPage) };
+    } catch (e) {
+      return { success: false, error: 'PitPanda leaderboard failed: ' + e.message };
+    }
+  }
+
+  async function mapPitPandaItems(resp, target) {
+    const out = [];
+    for (const raw of (resp.items || [])) {
+      const it = raw.item || {};
+      const lore = (it.desc || []).map(String);
+      const ench = await parseEnchantsFromLore(lore);
+      const lastSeen = raw.lastseen;
+      out.push({
+        uuid: dashUuid(String(raw.owner || '')), player: dashUuid(String(raw.owner || '')).slice(0, 8),
+        location: null, itemId: it.id, damage: it.meta, name: it.name || 'Mystic item', lore: lore,
+        enchants: ench.length ? ench : (target || []), nonce: String(raw.nonce || ''),
+        key: String(raw.nonce || ''),
+        lastSeen: typeof lastSeen === 'number' ? lastSeen * 1000 : null, source: 'pitpanda',
+        tokens: ench.reduce((s, e) => s + (Number(e.tier) || 0), 0), enchCount: ench.length,
+        rare: false,
+      });
+    }
+    return out;
+  }
+
+  async function staticSimilar(params) {
+    const e = params.get('e') || '';
+    const nonce = params.get('nonce') || '';
+    const target = e.split(',').map((s) => s.trim()).filter(Boolean).map((s) => { const i = s.lastIndexOf(':'); return i > 0 ? { key: s.slice(0, i), tier: Number(s.slice(i + 1)) } : null; }).filter(Boolean);
+    if (!target.length) return { success: false, error: 'No enchants given.' };
+    const query = target.map((x) => x.key + x.tier).join(',');
+    try {
+      const resp = await getJSON('https://pitpanda.rocks/api/itemsearch/' + encodeURIComponent(query));
+      let ext = await mapPitPandaItems(resp, target);
+      if (nonce) ext = ext.filter((x) => x.nonce !== String(nonce));
+      return { success: true, enchants: target, query: query, local: [], close: [], external: ext, externalError: null };
+    } catch (err) {
+      return { success: true, enchants: target, query: query, local: [], close: [], external: [], externalError: err.message };
+    }
+  }
+
+  async function staticGlobalSearch(params) {
+    const q = (params.get('q') || '').trim();
+    const tokens = q.toLowerCase().split(/\s+/).filter(Boolean);
+    let tier = parseInt(params.get('tier') || '0', 10) || 0;
+    const text = []; const matched = [];
+    const info = await enchantInfo();
+    let i = 0;
+    while (i < tokens.length) {
+      const tok = tokens[i];
+      if ((tok === 'tier' || tok === 't') && i + 1 < tokens.length) {
+        const tv = /^[123]$/.test(tokens[i + 1]) ? Number(tokens[i + 1]) : ({ i: 1, ii: 2, iii: 3 })[tokens[i + 1]];
+        if (tv) { tier = tv; i += 2; continue; }
+      }
+      if (/^t[123]$/.test(tok)) { tier = Number(tok[1]); i++; continue; }
+      if (STOPWORDS[tok]) { text.push(tok); i++; continue; }
+      const t = ENCHANT_SLANG[tok] || tok;
+      const hits = Object.keys(info.byName).filter((nm) => nm.indexOf(t) === 0 || nm === t);
+      if (hits.length) { hits.forEach((nm) => { const key = info.byName[nm]; if (!matched.some((x) => x.key === key)) matched.push({ key: key, name: nm.replace(/\b\w/g, (c) => c.toUpperCase()), rare: false }); }); i++; continue; }
+      text.push(tok); i++;
+    }
+    let items = []; let itemCount = 0; let externalError = null;
+    if (matched.length) {
+      const query = matched.map((m) => m.key + (tier || '')).join(',');
+      try {
+        const resp = await getJSON('https://pitpanda.rocks/api/itemsearch/' + encodeURIComponent(query));
+        items = await mapPitPandaItems(resp, matched.map((m) => ({ key: m.key, tier: tier || 0 })));
+        itemCount = items.length;
+      } catch (e) { externalError = e.message; }
+    }
+    let players = [];
+    if (q && !matched.length) {
+      try {
+        const r = await getJSON('https://pitpanda.rocks/api/playerDoc/' + encodeURIComponent(q));
+        const d = r && r.Doc;
+        if (d) players.push({ uuid: dashUuid(d._id), name: d.name, formattedName: (d.formattedRank || '') + ' ' + (d.colouredName || d.name), level: 0, prestige: 0 });
+      } catch (e) { /* ignore */ }
+    }
+    const pages = [
+      { title: 'Leaderboards (global)', href: '#/leaderboard?scope=global', desc: 'Global top-100 leaderboards via PitPanda.' },
+      { title: 'Price Check & Currency table', href: '#/prices', desc: 'Community prices, currency comparison, slang glossary.' },
+      { title: 'Enchant Guide', href: '#/enchants', desc: 'Every enchant, tier descriptions, tokens, enchanting rules.' },
+      { title: 'Seed Tools', href: '#/tools', desc: 'Chunkbase launcher, backups, offline slime finder.' },
+    ].filter((p) => !q || (p.title + ' ' + p.desc).toLowerCase().indexOf(q.toLowerCase()) !== -1);
+    let pm = { prices: [], glossary: [], currencies: [] };
+    try { pm = priceSummary(await staticJson('prices.json'), q); } catch (e) { /* ignore */ }
+    return {
+      success: true, query: q,
+      parsed: { tier: tier || null, enchants: matched, text: text, player: params.get('player') || null, rare: false, minEnch: 0, maxEnch: 0, minTokens: 0, maxTokens: 0 },
+      items: items, itemCount: itemCount, players: players,
+      enchantSuggestions: matched.map((m) => ({ key: m.key, name: m.name, rare: false, type: 'any' })),
+      stats: [], pages: pages, externalError: externalError,
+      prices: pm.prices, glossary: pm.glossary, currencies: pm.currencies,
+    };
+  }
+
+  /* Name-first price filtering: "vile" -> the Vile entry, not every item whose quotes mention vile. */
+  function priceToks(q) {
+    return String(q || '').toLowerCase().split(/\s+/).filter((t) => t.length >= 3 && ['the', 'and', 'for', 'with', 'stack', 'price', 'prices'].indexOf(t) === -1);
+  }
+  function priceHay(it) {
+    return (it.name + ' ' + (it.aliases || []).join(' ') + ' ' + (it.category || '')).toLowerCase();
+  }
+  function priceFilterItems(data, q, toks) {
+    const all = data.items || [];
+    const exact = all.filter((it) => priceHay(it).indexOf(q) !== -1);
+    if (exact.length) return exact;
+    const named = all.filter((it) => toks.some((t) => priceHay(it).indexOf(t) !== -1));
+    if (named.length) return named;
+    return all.filter((it) => (it.quotes || []).some((x) => ((x.price || '') + ' ' + (x.source || '') + ' ' + (x.speaker || '') + ' ' + (x.note || '')).toLowerCase().indexOf(q) !== -1
+      || toks.some((t) => ((x.price || '') + ' ' + (x.source || '') + ' ' + (x.speaker || '') + ' ' + (x.note || '')).toLowerCase().indexOf(t) !== -1)));
+  }
+  function priceGlossary(data, q, toks) {
+    const all = data.glossary || [];
+    const exact = all.filter((g) => String(g.term || '').toLowerCase().indexOf(q) !== -1);
+    if (exact.length) return exact;
+    const named = all.filter((g) => toks.some((t) => String(g.term || '').toLowerCase().indexOf(t) !== -1));
+    if (named.length) return named;
+    return all.filter((g) => (g.term + ' ' + g.meaning + ' ' + (g.note || '')).toLowerCase().indexOf(q) !== -1
+      || toks.some((t) => (g.term + ' ' + g.meaning).toLowerCase().indexOf(t) !== -1));
+  }
+  function priceSummary(data, q) {
+    q = String(q || '').trim().toLowerCase();
+    if (!q) return { prices: [], glossary: [], currencies: [] };
+    const toks = priceToks(q);
+    const items = priceFilterItems(data, q, toks).slice(0, 6).map((it) => {
+      const qs = (it.quotes || []).slice();
+      const qt = qs.find((x) => x.latest) || qs.sort((a, b) => (b.dateKey || 0) - (a.dateKey || 0))[0] || {};
+      return {
+        name: it.name, category: it.category || '', aliases: it.aliases || [],
+        price: qt.price || '', source: qt.source || '', speaker: qt.speaker || '',
+        date: qt.date || '', url: qt.url || '', note: qt.note || '',
+        quoteCount: (it.quotes || []).length, query: it.name,
+      };
+    });
+    const glossary = priceGlossary(data, q, toks).slice(0, 6).map((g) => ({ term: g.term, meaning: g.meaning, note: g.note || '' }));
+    const currencies = (data.currencies || []).filter((c) => {
+      const hay = (c.name + ' ' + (c.kind || '')).toLowerCase();
+      return hay.indexOf(q) !== -1 || toks.some((t) => hay.indexOf(t) !== -1);
+    }).slice(0, 6);
+    return { prices: items, glossary: glossary, currencies: currencies };
+  }
+
+  async function staticPrices(params) {
+    const data = await staticJson('prices.json');
+    const q = (params.get('q') || '').trim().toLowerCase();
+    if (!q) return Object.assign({}, data, { listings: [] });
+    const toks = priceToks(q);
+    const items = priceFilterItems(data, q, toks);
+    const glossary = priceGlossary(data, q, toks);
+    return Object.assign({}, data, {
+      query: q, items: items, itemCount: items.length,
+      quoteCount: items.reduce((s, it) => s + (it.quotes || []).length, 0),
+      glossary: glossary, listings: [],
+    });
+  }
+
+  async function staticApi(pathAndQuery) {
+    const u = new URL(pathAndQuery, location.origin);
+    const path = u.pathname;
+    const params = u.searchParams;
+    try {
+      if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, sources: { hypixel: false, pitpanda: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
+      if (path === '/api/enchants') return await staticJson('enchants.json');
+      if (path === '/api/prices') return await staticPrices(params);
+      if (path === '/api/leaderboard') return await staticLeaderboard(params);
+      if (path === '/api/random') {
+        try {
+          const r = await getJSON('https://pitpanda.rocks/api/randomplayers');
+          const ps = r.players || [];
+          if (ps.length) { const p = ps[Math.floor(Math.random() * ps.length)]; return { success: true, uuid: dashUuid(p.uuid), name: stripMc(p.name), source: 'pitpanda' }; }
+        } catch (e) { /* ignore */ }
+        return { success: false, error: 'Could not fetch a random player.' };
+      }
+      if (path.indexOf('/api/player/') === 0) return await buildStaticPlayer(decodeURIComponent(path.slice('/api/player/'.length)));
+      if (path.indexOf('/api/skinhistory/') === 0) return await staticSkinHistory(decodeURIComponent(path.slice('/api/skinhistory/'.length)));
+      if (path === '/api/similar') return await staticSimilar(params);
+      if (path === '/api/search/global') return await staticGlobalSearch(params);
+      if (path === '/api/recent') return { success: true, players: [] };
+      if (path.indexOf('/api/pitpal/') === 0) {
+        return {
+          success: false,
+          error: "Active players, autocomplete and Year in the Pit come from PitPal's public API, which blocks cross-origin browser requests. Open the full site (Render / Cloudflare Worker / local server) for those — on this static page, recently looked-up players are shown instead.",
+        };
+      }
+      if (path === '/api/tracking') return { success: true, count: 0, events: [] };
+      if (path === '/api/search') return { success: true, players: [] };
+      if (path === '/api/items') return { success: true, count: 0, items: [], query: params.get('q') || '' };
+      if (path.indexOf('/api/item/') === 0) return { success: false, error: 'Item tracking history needs the local Python server. The GitHub Pages version only has live PitPanda data.' };
+      if (path === '/api/config') return { success: false, error: 'Saving a Hypixel API key needs the local Python server.' };
+      if (path.indexOf('/api/face') === 0 || path.indexOf('/api/body') === 0 || path.indexOf('/api/skin') === 0) return { success: false, error: 'Not available in static mode.' };
+      return { success: false, error: 'This feature needs the local Python server (static GitHub Pages mode).' };
+    } catch (err) {
+      return { success: false, error: String(err && err.message ? err.message : err) };
+    }
+  }
+
+  window.fetch = function (input, init) {
+    let url = typeof input === 'string' ? input : ((input && input.url) || '');
+    if (url.indexOf('/api/') === 0 || url.indexOf('api/') === 0) {
+      return staticApi(url).then((data) => new Response(JSON.stringify(data), { status: 200, headers: { 'Content-Type': 'application/json' } }));
+    }
+    return origFetch(input, init);
+  };
+})();

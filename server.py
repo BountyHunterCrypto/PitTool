@@ -3764,6 +3764,8 @@ def api_global_search(q: str, player: str = "", tier: int = 0, min_ench: int = 0
         if any(t in ("skin", "skins", "history", "name") for t in tokens):
             pages_out.append({"title": "Skin History (open any player → Skin History tab)", "href": "#/", "desc": "Search a player, then open the Skin History tab."})
 
+    price_matches = _global_price_matches(q)
+
     return {
         "success": True,
         "query": q,
@@ -3782,6 +3784,9 @@ def api_global_search(q: str, player: str = "", tier: int = 0, min_ench: int = 0
         "enchantSuggestions": enchant_suggestions,
         "stats": stats_out,
         "pages": pages_out,
+        "prices": price_matches["prices"],
+        "glossary": price_matches["glossary"],
+        "currencies": price_matches["currencies"],
     }
 
 
@@ -4146,24 +4151,98 @@ def _price_date_key(date_str: str) -> str:
     return max(dates) if dates else "0000-00-00"
 
 
+def _price_tokens(q: str) -> list:
+    return [t for t in (q or "").lower().split()
+            if len(t) >= 3 and t not in ("the", "and", "for", "with", "stack", "price", "prices")]
+
+
+def _price_item_hay(it: dict) -> str:
+    return (it["name"] + " " + " ".join(it.get("aliases") or []) + " " + it.get("category", "")).lower()
+
+
+def _price_item_quote_match(it: dict, q: str, toks: list) -> bool:
+    for qt in it.get("quotes", []):
+        qh = (qt.get("price", "") + " " + qt.get("source", "") + " " + qt.get("speaker", "") + " " + qt.get("note", "")).lower()
+        if q in qh or any(tok in qh for tok in toks):
+            return True
+    return False
+
+
+def _glossary_hay(g: dict) -> str:
+    return (g["term"] + " " + g["meaning"] + " " + g.get("note", "")).lower()
+
+
+def _price_glossary_match(glossary: list, q: str, toks: list) -> list:
+    """Term-first glossary matching: 'vile' returns the Vile term, not every term whose text mentions vile."""
+    exact = [g for g in glossary if q in g["term"].lower()]
+    if exact:
+        return exact
+    named = [g for g in glossary if any(tok in g["term"].lower() for tok in toks)]
+    if named:
+        return named
+    return [g for g in glossary if q in _glossary_hay(g) or any(tok in (g["term"] + " " + g["meaning"]).lower() for tok in toks)]
+
+
+def _price_filter_items(q: str, toks: list) -> list:
+    """Name/alias/category matches win (exact phrase first, then any token); quote text is only
+    searched when no item name matched — so searching 'vile' shows the Vile entry, not all 28 items."""
+    exact = [it for it in PRICE_ITEMS if q in _price_item_hay(it)]
+    if exact:
+        return exact
+    named = [it for it in PRICE_ITEMS if any(tok in _price_item_hay(it) for tok in toks)]
+    if named:
+        return named
+    return [it for it in PRICE_ITEMS if _price_item_quote_match(it, q, toks)]
+
+
+def _price_latest_quote(it: dict) -> dict | None:
+    qs = list(it.get("quotes") or [])
+    if not qs:
+        return None
+    qs.sort(key=lambda x: _price_date_key(x.get("date", "")), reverse=True)
+    return qs[0]
+
+
+def _price_summary_entry(it: dict) -> dict:
+    qt = _price_latest_quote(it) or {}
+    return {
+        "name": it["name"], "category": it.get("category", ""), "aliases": it.get("aliases") or [],
+        "price": qt.get("price", ""), "source": qt.get("source", ""), "speaker": qt.get("speaker", ""),
+        "date": qt.get("date", ""), "url": qt.get("url", ""), "note": qt.get("note", ""),
+        "quoteCount": len(it.get("quotes") or []), "query": it["name"],
+    }
+
+
+def _global_price_matches(q: str, limit: int = 6) -> dict:
+    """Price entries, glossary terms and currency rows matching a global-search query."""
+    q = (q or "").strip().lower()
+    out = {"prices": [], "glossary": [], "currencies": []}
+    if not q:
+        return out
+    toks = _price_tokens(q)
+    items = _price_filter_items(q, toks)
+    out["prices"] = [_price_summary_entry(it) for it in items[:limit]]
+    out["glossary"] = [
+        {"term": g["term"], "meaning": g["meaning"], "note": g.get("note", "")}
+        for g in _price_glossary_match(GLOSSARY, q, toks)
+    ][:limit]
+    cur = []
+    for c in CURRENCY_ROWS:
+        hay = (c["name"] + " " + c.get("kind", "")).lower()
+        if q in hay or any(tok in hay for tok in toks):
+            cur.append(c)
+    out["currencies"] = cur[:limit]
+    return out
+
+
 def api_prices(q: str = "") -> dict:
     q = (q or "").strip().lower()
-    price_tokens = [t for t in q.split() if len(t) >= 3 and t not in ("the", "and", "for", "with", "stack", "price", "prices")]
+    price_tokens = _price_tokens(q)
     items = PRICE_ITEMS
     glossary = GLOSSARY
     if q:
-        def match_item(it):
-            hay = (it["name"] + " " + " ".join(it.get("aliases") or []) + " " + it.get("category", "")).lower()
-            if q in hay or any(tok in hay for tok in price_tokens):
-                return True
-            for qt in it.get("quotes", []):
-                qh = (qt.get("price", "") + " " + qt.get("source", "") + " " + qt.get("speaker", "") + " " + qt.get("note", "")).lower()
-                if q in qh or any(tok in qh for tok in price_tokens):
-                    return True
-            return False
-        items = [it for it in items if match_item(it)]
-        glossary = [g for g in glossary if q in (g["term"] + " " + g["meaning"] + " " + g.get("note", "")).lower()
-                    or any(tok in (g["term"] + " " + g["meaning"]).lower() for tok in price_tokens)]
+        items = _price_filter_items(q, price_tokens)
+        glossary = _price_glossary_match(glossary, q, price_tokens)
 
     out_items = []
     total_quotes = 0
@@ -4615,6 +4694,79 @@ def api_random() -> dict:
     return {"success": False, "error": "No cached players yet."}
 
 
+# ---------------------------------------------------------------------------
+# PitPal public API proxy (players hub: active players, autocomplete, wrapped, wipes)
+# PitPal only allows CORS from its own origins, so the browser talks to our backend instead.
+# ---------------------------------------------------------------------------
+
+PITPAL_BASE = "https://pitpal.rocks"
+
+
+def _pitpal_get(path: str, timeout: int = 20):
+    req = urllib.request.Request(PITPAL_BASE + path, headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "replace"))
+
+
+def api_pitpal(kind: str, qs: dict) -> dict:
+    try:
+        if kind == "active":
+            try:
+                limit = max(1, min(24, int(qs.get("limit", ["8"])[0] or 8)))
+            except Exception:
+                limit = 8
+            data = (_pitpal_get(f"/api/ign/random-high-xp?limit={limit}").get("data") or [])
+            players = []
+            for p in data:
+                if not isinstance(p, dict):
+                    continue
+                players.append({
+                    "uuid": dash_uuid(str(p.get("uuid") or "")),
+                    "ign": p.get("ign") or strip_mc(p.get("name") or ""),
+                    "name": p.get("name") or p.get("ign") or "?",
+                    "level": p.get("level") or "",
+                    "feathers": int(p.get("feathers") or 0), "cactus": int(p.get("cactus") or 0),
+                    "vile": int(p.get("vile") or 0), "gems": int(p.get("gems") or 0),
+                })
+            return {"success": True, "source": "pitpal.rocks", "players": players}
+        if kind == "autocomplete":
+            q = (qs.get("q", [""])[0] or "").strip()
+            if not q:
+                return {"success": True, "source": "pitpal.rocks", "players": []}
+            try:
+                limit = max(1, min(20, int(qs.get("limit", ["8"])[0] or 8)))
+            except Exception:
+                limit = 8
+            data = (_pitpal_get("/api/ign/autocomplete?q=" + urllib.parse.quote(q) + f"&limit={limit}&searchBy=player").get("data") or [])
+            players = []
+            for p in data:
+                if not isinstance(p, dict):
+                    continue
+                players.append({
+                    "uuid": dash_uuid(str(p.get("uuid") or "")),
+                    "ign": p.get("ign") or strip_mc(p.get("name") or ""),
+                    "name": p.get("name") or p.get("ign") or "?",
+                    "level": p.get("level") or "",
+                    "xp": int(p.get("xp") or 0),
+                })
+            return {"success": True, "source": "pitpal.rocks", "players": players}
+        if kind == "wrapped-stats":
+            d = _pitpal_get("/api/ign/wrapped-stats").get("data") or {}
+            return {"success": True, "source": "pitpal.rocks", "stats": d}
+        if kind == "latest-wipe":
+            d = _pitpal_get("/api/ign/latest-wipe").get("data") or {}
+            return {"success": True, "source": "pitpal.rocks", "wipe": d}
+        if kind == "wrapped":
+            ident = (qs.get("uuid", [""])[0] or "").strip()
+            if not ident:
+                return {"success": False, "error": "No player given."}
+            d = _pitpal_get("/api/ign/wrapped-year-positions/" + urllib.parse.quote(ident), timeout=25).get("data")
+            return {"success": True, "source": "pitpal.rocks", "positions": d}
+        return {"success": False, "error": "Unknown pitpal endpoint: " + kind}
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "PitPandaLocal/1.0"
 
@@ -4818,6 +4970,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_recent(limit))
             elif path == "/api/random":
                 self._json(200, api_random())
+            elif path.startswith("/api/pitpal/"):
+                self._json(200, api_pitpal(path[len("/api/pitpal/"):], qs))
             else:
                 self._json(404, {"success": False, "error": "Not found"})
         except Exception as exc:

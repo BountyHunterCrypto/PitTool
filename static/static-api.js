@@ -378,25 +378,72 @@
       { title: 'Enchant Guide', href: '#/enchants', desc: 'Every enchant, tier descriptions, tokens, enchanting rules.' },
       { title: 'Seed Tools', href: '#/tools', desc: 'Chunkbase launcher, backups, offline slime finder.' },
     ].filter((p) => !q || (p.title + ' ' + p.desc).toLowerCase().indexOf(q.toLowerCase()) !== -1);
+    let pm = { prices: [], glossary: [], currencies: [] };
+    try { pm = priceSummary(await staticJson('prices.json'), q); } catch (e) { /* ignore */ }
     return {
       success: true, query: q,
       parsed: { tier: tier || null, enchants: matched, text: text, player: params.get('player') || null, rare: false, minEnch: 0, maxEnch: 0, minTokens: 0, maxTokens: 0 },
       items: items, itemCount: itemCount, players: players,
       enchantSuggestions: matched.map((m) => ({ key: m.key, name: m.name, rare: false, type: 'any' })),
       stats: [], pages: pages, externalError: externalError,
+      prices: pm.prices, glossary: pm.glossary, currencies: pm.currencies,
     };
+  }
+
+  /* Name-first price filtering: "vile" -> the Vile entry, not every item whose quotes mention vile. */
+  function priceToks(q) {
+    return String(q || '').toLowerCase().split(/\s+/).filter((t) => t.length >= 3 && ['the', 'and', 'for', 'with', 'stack', 'price', 'prices'].indexOf(t) === -1);
+  }
+  function priceHay(it) {
+    return (it.name + ' ' + (it.aliases || []).join(' ') + ' ' + (it.category || '')).toLowerCase();
+  }
+  function priceFilterItems(data, q, toks) {
+    const all = data.items || [];
+    const exact = all.filter((it) => priceHay(it).indexOf(q) !== -1);
+    if (exact.length) return exact;
+    const named = all.filter((it) => toks.some((t) => priceHay(it).indexOf(t) !== -1));
+    if (named.length) return named;
+    return all.filter((it) => (it.quotes || []).some((x) => ((x.price || '') + ' ' + (x.source || '') + ' ' + (x.speaker || '') + ' ' + (x.note || '')).toLowerCase().indexOf(q) !== -1
+      || toks.some((t) => ((x.price || '') + ' ' + (x.source || '') + ' ' + (x.speaker || '') + ' ' + (x.note || '')).toLowerCase().indexOf(t) !== -1)));
+  }
+  function priceGlossary(data, q, toks) {
+    const all = data.glossary || [];
+    const exact = all.filter((g) => String(g.term || '').toLowerCase().indexOf(q) !== -1);
+    if (exact.length) return exact;
+    const named = all.filter((g) => toks.some((t) => String(g.term || '').toLowerCase().indexOf(t) !== -1));
+    if (named.length) return named;
+    return all.filter((g) => (g.term + ' ' + g.meaning + ' ' + (g.note || '')).toLowerCase().indexOf(q) !== -1
+      || toks.some((t) => (g.term + ' ' + g.meaning).toLowerCase().indexOf(t) !== -1));
+  }
+  function priceSummary(data, q) {
+    q = String(q || '').trim().toLowerCase();
+    if (!q) return { prices: [], glossary: [], currencies: [] };
+    const toks = priceToks(q);
+    const items = priceFilterItems(data, q, toks).slice(0, 6).map((it) => {
+      const qs = (it.quotes || []).slice();
+      const qt = qs.find((x) => x.latest) || qs.sort((a, b) => (b.dateKey || 0) - (a.dateKey || 0))[0] || {};
+      return {
+        name: it.name, category: it.category || '', aliases: it.aliases || [],
+        price: qt.price || '', source: qt.source || '', speaker: qt.speaker || '',
+        date: qt.date || '', url: qt.url || '', note: qt.note || '',
+        quoteCount: (it.quotes || []).length, query: it.name,
+      };
+    });
+    const glossary = priceGlossary(data, q, toks).slice(0, 6).map((g) => ({ term: g.term, meaning: g.meaning, note: g.note || '' }));
+    const currencies = (data.currencies || []).filter((c) => {
+      const hay = (c.name + ' ' + (c.kind || '')).toLowerCase();
+      return hay.indexOf(q) !== -1 || toks.some((t) => hay.indexOf(t) !== -1);
+    }).slice(0, 6);
+    return { prices: items, glossary: glossary, currencies: currencies };
   }
 
   async function staticPrices(params) {
     const data = await staticJson('prices.json');
     const q = (params.get('q') || '').trim().toLowerCase();
     if (!q) return Object.assign({}, data, { listings: [] });
-    const toks = q.split(/\s+/).filter((t) => t.length >= 3 && ['the', 'and', 'for', 'with', 'stack'].indexOf(t) === -1);
-    const items = (data.items || []).filter((it) => {
-      const hay = (it.name + ' ' + (it.aliases || []).join(' ') + ' ' + it.category + ' ' + (it.quotes || []).map((x) => x.price + ' ' + x.source + ' ' + x.speaker).join(' ')).toLowerCase();
-      return hay.indexOf(q) !== -1 || toks.some((t) => hay.indexOf(t) !== -1);
-    });
-    const glossary = (data.glossary || []).filter((g) => (g.term + ' ' + g.meaning + ' ' + (g.note || '')).toLowerCase().indexOf(q) !== -1 || toks.some((t) => (g.term + ' ' + g.meaning).toLowerCase().indexOf(t) !== -1));
+    const toks = priceToks(q);
+    const items = priceFilterItems(data, q, toks);
+    const glossary = priceGlossary(data, q, toks);
     return Object.assign({}, data, {
       query: q, items: items, itemCount: items.length,
       quoteCount: items.reduce((s, it) => s + (it.quotes || []).length, 0),
@@ -426,6 +473,12 @@
       if (path === '/api/similar') return await staticSimilar(params);
       if (path === '/api/search/global') return await staticGlobalSearch(params);
       if (path === '/api/recent') return { success: true, players: [] };
+      if (path.indexOf('/api/pitpal/') === 0) {
+        return {
+          success: false,
+          error: "Active players, autocomplete and Year in the Pit come from PitPal's public API, which blocks cross-origin browser requests. Open the full site (Render / Cloudflare Worker / local server) for those — on this static page, recently looked-up players are shown instead.",
+        };
+      }
       if (path === '/api/tracking') return { success: true, count: 0, events: [] };
       if (path === '/api/search') return { success: true, players: [] };
       if (path === '/api/items') return { success: true, count: 0, items: [], query: params.get('q') || '' };
