@@ -6,6 +6,7 @@
 - **Cloudflare Worker + D1 (full JS backend, always on, no sleep — optional deploy):** `https://pittool.<your-subdomain>.workers.dev`
 - **📦 Repo:** https://github.com/BountyHunterCrypto/PitTool
 - **🔐 Security & privacy guide:** [SECURITY.md](SECURITY.md) — token hygiene/rotation, locking `POST /api/config`, GitHub OAuth allowlist for admin, Cloudflare Zero Trust Access, what's public vs private.
+- **⚡ Want your own copy of this whole stack in one click?** Use **[Stackflow](https://github.com/BountyHunterCrypto/Stackflow)** — it creates a new repo from this one, generates strong secrets, enables Pages, creates the Render service + keep-alive cron and deploys the Worker, all from one form or one GitHub Actions run.
 
 A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site — plus skin/name history, item tracking for **all** items, item passports, similar-item search, price check with sources, currency comparison + calculator, enchant guide, Players hub, Year in the Pit recap, and Chunkbase seed tools.
 
