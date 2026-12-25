@@ -3899,7 +3899,7 @@
       '<div class="setup-page">' +
         '<div class="card">' +
           '<h2>🚀 Stackflow Setup <span class="muted small">— automate the whole stack</span></h2>' +
-          '<p class="muted small">Fill in the fields below and this page configures the entire stack for you using each provider’s own API from your browser: enables <b>GitHub Pages</b>, saves <b>GitHub Actions secrets/variables</b> (Render deploy hook, Cloudflare token + account, optional Hypixel key), forks the repo if you want your own copy, and triggers the <b>Render</b> and <b>Cloudflare Worker + D1</b> deploy workflows. No command line needed — just fill in the fields and press <b>Run full setup</b>.</p>' +
+          '<p class="muted small"><b>Fill in the fields → press “Run full setup” → you get your own free stack.</b> This page automates the entire process: <b>forks the repo</b> to your account if needed, enables <b>GitHub Pages</b>, saves <b>GitHub Actions secrets</b> (Render API key / deploy hook, Cloudflare token + account, cron-job.org API key, optional Hypixel key), <b>creates your free Render web service</b>, <b>creates the Cloudflare Worker + D1 database</b>, and <b>creates the keep-alive cron job</b> — via workflows that run inside your own GitHub repo. No command line, no manual dashboard clicking (beyond creating the free accounts/tokens).</p>' +
           '<div class="notice">🔐 <b>Secrets stay in this page’s memory only.</b> Tokens typed here are <b>never saved</b> to localStorage, never sent to this site’s server, and only sent to <code>api.github.com</code> / <code>api.cloudflare.com</code> when you click a button. Reload the page and they are gone. You can use a temporary token and revoke it after setup.</div>' +
 
           '<h3>1 · GitHub repository</h3>' +
@@ -3917,10 +3917,17 @@
           '</div>' +
 
           '<h3>2 · Render — full Python backend (free, optional)</h3>' +
-          '<p class="muted small">First time only: create the Render service from this repo (<a href="https://dashboard.render.com/blueprints" target="_blank" rel="noopener">dashboard.render.com → New → Blueprint → pick the repo → Apply</a>). After that, copy its <b>Deploy Hook</b> (Render → your service → <b>Settings → Deploy</b> → Deploy Hook → copy) and paste it here — this page saves it as the <code>RENDER_DEPLOY_HOOK</code> secret so every push auto-deploys Render.</p>' +
+          '<p class="muted small"><b>Fully automatic:</b> paste a Render <b>API key</b> (Render → Account Settings → API Keys → Create API Key). This page saves it as the <code>RENDER_API_KEY</code> secret and the <code>Stackflow Setup</code> workflow <b>creates your free Render web service</b> from your repo (Docker, plan free, auto-deploy on commit, health check /). Just make sure Render is connected to GitHub (Render → Account Settings → GitHub → add your account) so it can read your repo. <b>Already have a service?</b> Paste its <b>Deploy Hook</b> and/or URL instead — no Render API key needed.</p>' +
           '<div class="setup-grid">' +
-            '<label class="calc-field" style="grid-column:1/-1"><span>Render Deploy Hook URL</span><input id="setupHook" type="password" autocomplete="off" placeholder="https://api.render.com/deploy/srv-…?key=…" data-help="Render → service → Settings → Deploy → Deploy Hook. Saved as the GitHub secret RENDER_DEPLOY_HOOK."></label>' +
-            '<label class="calc-field"><span>Render service URL (optional)</span><input id="setupRenderUrl" type="text" placeholder="https://pittool-bountyhuntercrypto.onrender.com" data-help="Your Render service URL — used for the result links and the keep-alive cron settings."></label>' +
+            '<label class="calc-field" style="grid-column:1/-1"><span>Render API key <em>(optional — auto-creates the free Render service)</em></span><input id="setupRenderKey" type="password" autocomplete="off" placeholder="rnd_… (Render → Account Settings → API Keys)" data-help="Render API key with service create/read permission. Saved as GitHub secret RENDER_API_KEY; the Stackflow Setup workflow creates the Render service and sets HYPIXEL_API_KEY if you provided one."></label>' +
+            '<label class="calc-field"><span>New Render service name</span><input id="setupRenderName" type="text" placeholder="pittool-yourname (globally unique, lowercase)" data-help="Name for the new Render service (must be unique across all of Render). Leave blank to use pittool-<your GitHub username>."></label>' +
+            '<label class="calc-field"><span>Render region</span><select id="setupRenderRegion" data-help="Region for the new Render service."><option value="oregon" selected>Oregon (US West)</option><option value="ohio">Ohio (US East)</option><option value="virginia">Virginia (US East)</option><option value="frankfurt">Frankfurt (EU)</option><option value="singapore">Singapore (Asia)</option></select></label>' +
+            '<label class="calc-field" style="grid-column:1/-1"><span>Render Deploy Hook URL <em>(optional — only for an existing service)</em></span><input id="setupHook" type="password" autocomplete="off" placeholder="https://api.render.com/deploy/srv-…?key=…" data-help="Render → service → Settings → Deploy → Deploy Hook. Saved as the GitHub secret RENDER_DEPLOY_HOOK so every push auto-deploys Render."></label>' +
+            '<label class="calc-field" style="grid-column:1/-1"><span>Render service URL <em>(optional — existing service / keep-alive target)</em></span><input id="setupRenderUrl" type="text" placeholder="https://pittool-bountyhuntercrypto.onrender.com" data-help="Your Render service URL — used for result links and the keep-alive cron job. Auto-detected when this page creates the service."></label>' +
+          '</div>' +
+          '<div class="tool-actions" style="margin-top:6px">' +
+            '<a class="btn ghost sm" href="https://dashboard.render.com/" target="_blank" rel="noopener" data-help="Open the Render dashboard (Account Settings → API Keys to create a key; Account Settings → GitHub to connect GitHub).">🟣 Render dashboard ↗</a>' +
+            '<a class="btn ghost sm" href="https://dashboard.render.com/blueprints" target="_blank" rel="noopener" data-help="Prefer manual? Create the service via New → Blueprint → pick your repo → Apply.">📘 Manual Blueprint option ↗</a>' +
           '</div>' +
 
           '<h3>3 · Cloudflare Worker + D1 — always-on free backend (optional)</h3>' +
@@ -3935,9 +3942,18 @@
           '</div>' +
 
           '<h3>4 · Optional extras</h3>' +
-          '<label class="calc-field"><span>Hypixel API key <em>(optional — only used by the Render/local Python backend for live Hypixel data)</em></span>' +
-            '<input id="setupHypixelKey" type="password" autocomplete="off" placeholder="hypixel api key (optional)" data-help="Saved as the GitHub secret HYPIXEL_API_KEY. Optional: without it the site uses PitPanda’s public cache.">' +
-          '</label>' +
+          '<div class="setup-grid">' +
+            '<label class="calc-field"><span>Hypixel API key <em>(optional — live Hypixel data on Render/local)</em></span>' +
+              '<input id="setupHypixelKey" type="password" autocomplete="off" placeholder="hypixel api key (optional)" data-help="Saved as the GitHub secret HYPIXEL_API_KEY and, when a Render service is created, set as its env var. Without it the site uses PitPanda’s public cache.">' +
+            '</label>' +
+            '<label class="calc-field"><span>cron-job.org API key <em>(optional — auto-creates the Render keep-alive job)</em></span>' +
+              '<input id="setupCronKey" type="password" autocomplete="off" placeholder="cron-job.org Console → Settings → API key" data-help="Saved as the GitHub secret CRONJOB_API_KEY. The Stackflow Setup workflow then creates a job that pings your Render URL every 10 minutes so the free instance never sleeps.">' +
+            '</label>' +
+          '</div>' +
+          '<div class="tool-actions" style="margin-top:6px">' +
+            '<a class="btn ghost sm" href="https://console.cron-job.org/settings" target="_blank" rel="noopener" data-help="Open cron-job.org Console → Settings to copy your API key.">⏰ cron-job.org API key ↗</a>' +
+            '<a class="btn ghost sm" href="https://developer.hypixel.net/" target="_blank" rel="noopener" data-help="Get a free Hypixel API key (optional).">🎮 Hypixel API key ↗</a>' +
+          '</div>' +
 
           '<h3>5 · Run the setup</h3>' +
           '<div class="tool-actions">' +
@@ -3999,7 +4015,7 @@
     refreshManualLinks();
 
     const clearSecrets = () => {
-      ['setupGhToken', 'setupHook', 'setupCfToken', 'setupCfAccount', 'setupHypixelKey'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ''; });
+      ['setupGhToken', 'setupHook', 'setupRenderKey', 'setupCfToken', 'setupCfAccount', 'setupHypixelKey', 'setupCronKey'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ''; });
       const log = $('#setupLog');
       if (log) log.innerHTML = '<div class="setup-line muted">Secrets cleared from this page.</div>';
       const res = $('#setupResult');
@@ -4084,52 +4100,94 @@
       const btn = $('#setupRunBtn');
       const log = $('#setupLog'); if (log) log.innerHTML = '';
       const token = setupVal('setupGhToken');
-      const owner = setupVal('setupOwner');
-      const repo = setupVal('setupRepo');
+      let owner = setupVal('setupOwner');
+      let repo = setupVal('setupRepo');
       const branch = setupVal('setupBranch') || 'main';
       const hook = setupVal('setupHook');
+      const renderKey = setupVal('setupRenderKey');
+      const renderNameRaw = setupVal('setupRenderName').toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '');
+      const renderRegion = setupVal('setupRenderRegion') || 'oregon';
       const cfToken = setupVal('setupCfToken');
       const cfAccount = setupVal('setupCfAccount');
       const hypixelKey = setupVal('setupHypixelKey');
-      const renderUrl = setupVal('setupRenderUrl') || ('https://' + (owner || defaultOwner).toLowerCase() + '.onrender.com');
+      const cronKey = setupVal('setupCronKey');
+      let renderUrl = setupVal('setupRenderUrl');
       if (!token || !owner || !repo) { setupLog('GitHub token, Owner and Repository are required.', 'err'); return; }
       btn.disabled = true;
       const links = [];
       let workerUrl = '';
       let pagesUrl = '';
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       try {
-        setupLog('1/6 · Checking GitHub token and repo…', 'muted');
+        setupLog('1/8 · Checking GitHub token…', 'muted');
         const me = await ghApi(token, 'GET', '/user');
         setupLog('✓ Signed in as @' + esc(me.login) + '.', 'ok');
-        const r = await ghApi(token, 'GET', '/repos/' + owner + '/' + repo);
-        setupLog('✓ Repo ' + esc(r.full_name) + ' · branch ' + esc(branch) + '.', 'ok');
 
-        setupLog('2/6 · Enabling GitHub Pages (branch ' + esc(branch) + ', folder /docs)…', 'muted');
+        // ---- ensure the repo exists and we can push to it (auto-fork if needed) ----
+        setupLog('2/8 · Checking repo ' + esc(owner + '/' + repo) + '…', 'muted');
+        let r = null;
+        try { r = await ghApi(token, 'GET', '/repos/' + owner + '/' + repo); } catch (e) { r = null; }
+        const canPush = r && r.permissions && r.permissions.push;
+        if (!canPush) {
+          const srcOwner = 'BountyHunterCrypto';
+          const srcRepo = 'PitTool';
+          if (owner.toLowerCase() === String(me.login).toLowerCase() && repo.toLowerCase() === srcRepo.toLowerCase() && r) {
+            throw new Error('Your repo ' + owner + '/' + repo + ' exists but this token has no push access to it — create a classic PAT with the repo + workflow scopes.');
+          }
+          setupLog((r ? 'No push access to ' + esc(owner + '/' + repo) : 'Repo ' + esc(owner + '/' + repo) + ' not found') + ' — forking ' + srcOwner + '/' + srcRepo + ' to @' + esc(me.login) + '…', 'warn');
+          let fork;
+          try { fork = await ghApi(token, 'POST', '/repos/' + srcOwner + '/' + srcRepo + '/forks', {}); }
+          catch (e) { throw new Error('Could not fork ' + srcOwner + '/' + srcRepo + ': ' + e.message); }
+          let fOwner = fork.owner.login;
+          let fName = fork.name;
+          setupLog('✓ Fork created → ' + esc(fOwner + '/' + fName) + ' (waiting for GitHub to finish creating it…)', 'ok');
+          for (let i = 0; i < 20; i++) {
+            await sleep(1500);
+            try { const fr = await ghApi(token, 'GET', '/repos/' + fOwner + '/' + fName); if (fr && fr.id) break; } catch (e) { /* not ready yet */ }
+          }
+          if (repo && repo.toLowerCase() !== fName.toLowerCase()) {
+            try { await ghApi(token, 'PATCH', '/repos/' + fOwner + '/' + fName, { name: repo }); fName = repo; setupLog('✓ Renamed fork to ' + esc(fOwner + '/' + fName) + '.', 'ok'); }
+            catch (e) { setupLog('⚠ Could not rename fork to ' + esc(repo) + ' (' + esc(e.message) + ') — using ' + esc(fName) + ' instead.', 'warn'); repo = fName; }
+          }
+          owner = fOwner; repo = fName;
+          const oEl = $('#setupOwner'), rEl = $('#setupRepo');
+          if (oEl) oEl.value = owner;
+          if (rEl) rEl.value = repo;
+          refreshManualLinks();
+          await sleep(2500);
+        } else {
+          setupLog('✓ Repo ' + esc(r.full_name) + ' · push access ✓ · branch ' + esc(branch) + '.', 'ok');
+        }
+        const pagesGuess = 'https://' + owner.toLowerCase() + '.github.io/' + repo + '/';
+
+        setupLog('3/8 · Enabling GitHub Pages (branch ' + esc(branch) + ', folder /docs)…', 'muted');
         try {
           const pg = await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/pages', { source: { branch: branch, path: '/docs' } });
-          pagesUrl = (pg && pg.html_url) || ('https://' + owner.toLowerCase() + '.github.io/' + repo + '/');
+          pagesUrl = (pg && pg.html_url) || pagesGuess;
           setupLog('✓ GitHub Pages enabled → ' + esc(pagesUrl), 'ok');
         } catch (e) {
-          if (e.status === 409) { pagesUrl = 'https://' + owner.toLowerCase() + '.github.io/' + repo + '/'; setupLog('✓ GitHub Pages already enabled → ' + esc(pagesUrl), 'ok'); }
+          if (e.status === 409) { pagesUrl = pagesGuess; setupLog('✓ GitHub Pages already enabled → ' + esc(pagesUrl), 'ok'); }
           else setupLog('⚠ Could not enable Pages automatically: ' + esc(e.message) + ' (enable it manually in Settings → Pages → branch ' + esc(branch) + ', folder /docs).', 'warn');
         }
         if (pagesUrl) {
-          try { await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/pages/builds', {}); setupLog('✓ Pages rebuild triggered.', 'ok'); }
-          catch (e) { /* not fatal */ }
+          try { await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/pages/builds', {}); setupLog('✓ Pages rebuild triggered.', 'ok'); } catch (e) { /* not fatal */ }
           links.push({ title: 'GitHub Pages (always-on static site)', url: pagesUrl, note: 'Rebuilds automatically from docs/ on every push.' });
         }
 
-        setupLog('3/6 · Saving GitHub Actions secrets…', 'muted');
-        let savedAny = false;
+        setupLog('4/8 · Saving GitHub Actions secrets (encrypted in your browser, stored only in your repo)…', 'muted');
         const saveOne = async (name, value) => {
-          try { await saveGhSecret(token, owner, repo, name, value); setupLog('✓ Secret ' + name + ' saved.', 'ok'); savedAny = true; return true; }
+          try { await saveGhSecret(token, owner, repo, name, value); setupLog('✓ Secret ' + name + ' saved.', 'ok'); return true; }
           catch (e) { setupLog('✗ Could not save ' + name + ': ' + esc(e.message) + (e.status === 403 ? ' — the token needs repo (classic) or Secrets: write permission.' : ''), 'err'); return false; }
         };
         let hookSaved = false;
         if (hook) {
           if (!/^https:\/\/api\.render\.com\/deploy\/srv-/.test(hook)) setupLog('⚠ The Render deploy hook URL looks unusual — saving it anyway.', 'warn');
           hookSaved = await saveOne('RENDER_DEPLOY_HOOK', hook);
-        } else setupLog('– No Render deploy hook given (skipping Render secret).', 'muted');
+        }
+        let renderKeySaved = false;
+        if (renderKey) renderKeySaved = await saveOne('RENDER_API_KEY', renderKey);
+        let cronKeySaved = false;
+        if (cronKey) cronKeySaved = await saveOne('CRONJOB_API_KEY', cronKey);
         let cfSaved = false;
         if (cfToken && cfAccount) {
           const a = await saveOne('CLOUDFLARE_API_TOKEN', cfToken);
@@ -4137,10 +4195,10 @@
           cfSaved = a && b;
         } else if (cfToken || cfAccount) {
           setupLog('⚠ Cloudflare needs BOTH token and Account ID — skipped saving Cloudflare secrets.', 'warn');
-        } else setupLog('– No Cloudflare credentials given (skipping Worker secrets).', 'muted');
+        }
         if (hypixelKey) await saveOne('HYPIXEL_API_KEY', hypixelKey);
 
-        setupLog('4/6 · Cloudflare Worker info…', 'muted');
+        setupLog('5/8 · Cloudflare Worker info…', 'muted');
         if (cfSaved) {
           try {
             const sd = await cfApi(cfToken, 'GET', '/accounts/' + encodeURIComponent(cfAccount) + '/workers/subdomain');
@@ -4151,24 +4209,50 @@
           }
         }
 
-        setupLog('5/6 · Triggering deploy workflows…', 'muted');
-        const dispatch = async (file, label) => {
+        setupLog('6/8 · Triggering workflows…', 'muted');
+        const dispatch = async (file, label, inputs) => {
           try {
-            await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/actions/workflows/' + file + '/dispatches', { ref: branch });
+            const body = { ref: branch };
+            if (inputs) body.inputs = inputs;
+            await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/actions/workflows/' + file + '/dispatches', body);
             setupLog('✓ ' + label + ' workflow started (' + file + ').', 'ok');
+            return true;
           } catch (e) {
             setupLog('✗ Could not start ' + label + ': ' + esc(e.message) + ' (you can run it from the Actions tab).', 'err');
+            return false;
           }
         };
-        if (hookSaved) await dispatch('deploy-render.yml', 'Deploy Render');
-        if (cfSaved) await dispatch('deploy-worker.yml', 'Deploy Cloudflare Worker');
-        if (!hookSaved && !cfSaved) setupLog('– No deploy workflows triggered (no hook / Cloudflare credentials saved). Pages + secrets are enough for the static site.', 'muted');
 
-        setupLog('6/6 · Done. Deploys run in the background — watch the Actions tab for green ticks.', 'ok');
-        if (renderUrl) links.push({ title: 'Render — full backend', url: renderUrl, note: 'Auto-deploys on push (Auto-Deploy + Deploy Render hook workflow). Free instance: sleeps after 15 min idle unless kept awake.' });
+        // ---- Render: auto-create the service (Render API key) and/or keep-alive cron (cron-job.org API key) ----
+        const wantCreateRender = !!renderKeySaved;
+        const wantCron = !!cronKeySaved;
+        const expectedRenderName = renderNameRaw || ('pittool-' + String(me.login || owner).toLowerCase().replace(/[^a-z0-9-]/g, '-'));
+        const expectedRenderUrl = 'https://' + expectedRenderName + '.onrender.com';
+        if (wantCreateRender || wantCron) {
+          const inputs = {
+            create_render: wantCreateRender ? 'true' : 'false',
+            render_service_name: wantCreateRender ? expectedRenderName : '',
+            render_region: renderRegion,
+            render_url: renderUrl || expectedRenderUrl,
+            create_cron: wantCron ? 'true' : 'false',
+          };
+          const ok = await dispatch('stackflow-setup.yml', 'Stackflow Setup (Render service' + (wantCron ? ' + keep-alive cron' : '') + ')', inputs);
+          if (ok && wantCreateRender) {
+            setupLog('… the workflow is creating your free Render service “' + esc(expectedRenderName) + '” (first build ~1–2 min). Watch the run summary for the final URL.', 'muted');
+            if (!renderUrl) renderUrl = expectedRenderUrl;
+          }
+        }
+        if (hookSaved) await dispatch('deploy-render.yml', 'Deploy Render (hook)');
+        if (cfSaved) await dispatch('deploy-worker.yml', 'Deploy Cloudflare Worker');
+        if (!hookSaved && !cfSaved && !wantCreateRender && !wantCron) setupLog('– No deploy workflows triggered (no hook / Render / Cloudflare / cron credentials saved). Pages + secrets are enough for the static site.', 'muted');
+
+        setupLog('7/8 · Almost done — the deploys run in the background.', 'ok');
+        setupLog('8/8 · Open the links below. The Actions tab shows live progress; Render’s first build takes ~1–2 minutes.', 'ok');
+        if (renderUrl) links.push({ title: 'Render — full backend' + (wantCreateRender ? ' (being created)' : ''), url: renderUrl, note: wantCreateRender ? 'Created by the Stackflow Setup workflow. Free instance: sleeps after 15 min idle — the keep-alive cron (if enabled) prevents that.' : 'Auto-deploys on push.' });
+        if (wantCreateRender || wantCron) links.push({ title: 'Stackflow Setup workflow run', url: 'https://github.com/' + owner + '/' + repo + '/actions/workflows/stackflow-setup.yml', note: 'See the run summary for the Render URL / cron job id.' });
         if (workerUrl) links.push({ title: 'Cloudflare Worker + D1 — always-on full backend', url: workerUrl, note: 'Never sleeps. Deployed by the Deploy Cloudflare Worker workflow.' });
-        links.push({ title: 'GitHub Actions runs', url: 'https://github.com/' + owner + '/' + repo + '/actions', note: 'Watch the Deploy Render / Deploy Cloudflare Worker / Pages builds here.' });
-        links.push({ title: 'Keep-alive cron-job (Render only)', url: 'https://console.cron-job.org/jobs/create', note: 'URL ' + renderUrl + ' · every 10 minutes · GET · no auth.' });
+        links.push({ title: 'GitHub Actions runs', url: 'https://github.com/' + owner + '/' + repo + '/actions', note: 'Watch all workflows here.' });
+        if (!wantCron) links.push({ title: 'Keep-alive cron-job (Render only, optional)', url: 'https://console.cron-job.org/jobs/create', note: 'URL ' + (renderUrl || expectedRenderUrl) + ' · every 10 minutes · GET · no auth. Or add a cron-job.org API key above to automate it.' });
         const resEl = $('#setupResult');
         if (resEl) resEl.innerHTML = setupResultHtml(links);
       } catch (e) {

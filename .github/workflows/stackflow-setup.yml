@@ -1,0 +1,162 @@
+name: Stackflow Setup (PitTool)
+
+# Fully automated "create my own free stack" workflow, dispatched by the Setup page (#/setup)
+# or run manually from the Actions tab. All provider calls happen here (server-side) so tokens
+# stay in GitHub Actions secrets and never touch a browser or third-party server.
+#
+# Secrets it can use (all optional — set only the ones you want):
+#   RENDER_API_KEY   Render API key (Account Settings → API Keys) — creates the free Render web service
+#   CRONJOB_API_KEY  cron-job.org API key (Console → Settings → API key) — creates the keep-alive job
+#   HYPIXEL_API_KEY  optional Hypixel API key → set as a Render env var
+#
+# What it does:
+#   1. create_render=true  → finds your Render workspace, reuses or creates a free Docker web service
+#                            from this repo (plan free, auto-deploy on commit, health check /).
+#   2. create_cron=true    → creates a cron-job.org job that pings the Render URL every 10 minutes.
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_render:
+        description: 'Create a free Render web service from this repo (needs RENDER_API_KEY secret)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+      render_service_name:
+        description: 'Render service name (globally unique, lowercase letters/digits/hyphens; blank = pittool-<owner>)'
+        required: false
+        default: ''
+      render_region:
+        description: 'Render region'
+        required: false
+        default: 'oregon'
+        type: choice
+        options: ['oregon', 'ohio', 'virginia', 'frankfurt', 'singapore']
+      render_url:
+        description: 'Existing Render service URL (used for the keep-alive job when not creating a service)'
+        required: false
+        default: ''
+      create_cron:
+        description: 'Create a cron-job.org keep-alive job every 10 minutes (needs CRONJOB_API_KEY secret)'
+        required: false
+        default: 'false'
+        type: choice
+        options: ['false', 'true']
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Create / find Render free web service
+        if: ${{ inputs.create_render == 'true' }}
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          NAME_IN: ${{ inputs.render_service_name }}
+          REGION: ${{ inputs.render_region }}
+          HYPIXEL_KEY: ${{ secrets.HYPIXEL_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "${RENDER_API_KEY:-}" ]; then
+            echo "::warning::RENDER_API_KEY secret is not set — skipping Render service creation. Add it in Settings → Secrets and variables → Actions (or use the Setup page)."
+            exit 0
+          fi
+          NAME="$(echo "${NAME_IN:-pittool-${GITHUB_REPOSITORY_OWNER}}" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9-')"
+          NAME="${NAME%-}"
+          echo "Render service name: $NAME · region: $REGION"
+          api() { curl -fsS -H "Authorization: Bearer $RENDER_API_KEY" -H "Accept: application/json" -H "Content-Type: application/json" "$@"; }
+
+          OWNER="$(api 'https://api.render.com/v1/owners?limit=1' | python3 -c 'import sys,json; d=json.load(sys.stdin); o=(d[0].get("owner") or d[0]) if d else {}; print(o.get("id",""))')"
+          if [ -z "$OWNER" ]; then echo "::error::Could not read a Render workspace/owner id from the API key."; exit 1; fi
+          echo "Render workspace: $OWNER"
+
+          SID="$(api "https://api.render.com/v1/services?name=$NAME&limit=1" | python3 -c 'import sys,json; d=json.load(sys.stdin); print(((d[0].get("service") or {}).get("id","")) if d else "")' 2>/dev/null || true)"
+          if [ -n "$SID" ]; then
+            echo "Reusing existing Render service $NAME ($SID)"
+          else
+            BODY="$(python3 - "$NAME" "$OWNER" "$REGION" "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "${HYPIXEL_KEY:-}" <<'PY'
+          import json, sys
+          name, owner, region, repo, branch, hyp = sys.argv[1:7]
+          env = [{"key": "PYTHONUNBUFFERED", "value": "1"}]
+          if hyp:
+              env.append({"key": "HYPIXEL_API_KEY", "value": hyp})
+          print(json.dumps({
+              "type": "web_service",
+              "name": name,
+              "ownerId": owner,
+              "repo": "https://github.com/" + repo,
+              "branch": branch,
+              "autoDeployTrigger": "commit",
+              "serviceDetails": {
+                  "runtime": "docker",
+                  "plan": "free",
+                  "region": region,
+                  "healthCheckPath": "/",
+                  "envSpecificDetails": {"dockerfilePath": "./Dockerfile", "dockerContext": "."},
+                  "envVars": env,
+              },
+          }))
+          PY
+            )"
+            RESP="$(api -X POST 'https://api.render.com/v1/services' -d "$BODY")"
+            SID="$(echo "$RESP" | python3 -c 'import sys,json; d=json.load(sys.stdin); print((d.get("service") or d).get("id",""))')"
+            echo "Created Render service $NAME ($SID)"
+          fi
+          if [ -z "$SID" ]; then echo "::error::Render did not return a service id."; exit 1; fi
+
+          INFO="$(api "https://api.render.com/v1/services/$SID")"
+          read -r URL DASH < <(echo "$INFO" | python3 -c 'import sys,json; s=(json.load(sys.stdin).get("service") or {}); sd=s.get("serviceDetails") or {}; print((sd.get("url") or ("https://" + s.get("name","") + ".onrender.com")), (s.get("dashboardUrl") or "https://dashboard.render.com"))')
+          echo "RENDER_SERVICE_URL=$URL" >> "$GITHUB_ENV"
+          {
+            echo "### 🟣 Render service ready"
+            echo ""
+            echo "- **App URL:** $URL"
+            echo "- **Dashboard:** $DASH"
+            echo "- **Service:** \`$NAME\` (\`$SID\`) · plan **free** · region $REGION · auto-deploy on commit"
+            echo ""
+            echo "First build takes ~1–2 minutes. Free instances sleep after 15 min idle unless kept alive by the cron job."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Render app URL: $URL (dashboard: $DASH)"
+
+      - name: Create cron-job.org keep-alive job
+        if: ${{ inputs.create_cron == 'true' }}
+        env:
+          CRONJOB_API_KEY: ${{ secrets.CRONJOB_API_KEY }}
+          RENDER_URL_FROM_STEP: ${{ env.RENDER_SERVICE_URL }}
+          RENDER_URL_INPUT: ${{ inputs.render_url }}
+        run: |
+          set -euo pipefail
+          if [ -z "${CRONJOB_API_KEY:-}" ]; then
+            echo "::warning::CRONJOB_API_KEY secret is not set — skipping keep-alive job. Add it in Settings → Secrets and variables → Actions (cron-job.org Console → Settings → API key)."
+            exit 0
+          fi
+          TARGET="${RENDER_URL_FROM_STEP:-${RENDER_URL_INPUT:-}}"
+          if [ -z "$TARGET" ]; then echo "::warning::No Render URL available — skipping keep-alive job."; exit 0; fi
+          TARGET="${TARGET%/}/"
+          EXIST="$(curl -fsS -H "Authorization: Bearer $CRONJOB_API_KEY" https://api.cron-job.org/jobs | python3 -c 'import sys,json; t=sys.argv[1].rstrip("/"); d=json.load(sys.stdin); print(next((str(j.get("jobId")) for j in d.get("jobs",[]) if (j.get("url") or "").rstrip("/")==t and "PitTool keep-alive" in (j.get("title") or "")), ""))' "$TARGET" 2>/dev/null || true)"
+          if [ -n "$EXIST" ]; then
+            echo "Keep-alive job already exists (#$EXIST) for $TARGET — nothing to do."
+            echo "### ⏰ Keep-alive job already exists (#$EXIST → $TARGET)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          BODY="$(python3 - "$TARGET" <<'PY'
+          import json, sys
+          url = sys.argv[1]
+          print(json.dumps({"job": {
+              "url": url, "enabled": True, "title": "PitTool keep-alive",
+              "saveResponses": False, "requestMethod": 0, "requestTimeout": 30,
+              "schedule": {"timezone": "UTC", "expiresAt": 0, "hours": [-1], "mdays": [-1],
+                           "minutes": [0, 10, 20, 30, 40, 50], "months": [-1], "wdays": [-1]},
+          }}))
+          PY
+          )"
+          RESP="$(curl -fsS -X PUT -H "Authorization: Bearer $CRONJOB_API_KEY" -H "Content-Type: application/json" -d "$BODY" https://api.cron-job.org/jobs)"
+          JOBID="$(echo "$RESP" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("jobId",""))')"
+          echo "Created cron-job.org job #$JOBID → $TARGET every 10 minutes"
+          {
+            echo "### ⏰ Keep-alive cron job created"
+            echo ""
+            echo "- **Job:** #$JOBID · every 10 minutes · GET · no auth · timeout 30 s"
+            echo "- **URL:** $TARGET"
+            echo "- Manage it at https://console.cron-job.org/"
+          } >> "$GITHUB_STEP_SUMMARY"

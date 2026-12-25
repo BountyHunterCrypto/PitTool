@@ -5,6 +5,7 @@
 - **Render (full Python backend, free, kept awake by cron-job):** https://pittool-bountyhuntercrypto.onrender.com
 - **Cloudflare Worker + D1 (full JS backend, always on, no sleep — optional deploy):** `https://pittool.<your-subdomain>.workers.dev`
 - **📦 Repo:** https://github.com/BountyHunterCrypto/PitTool
+- **🔐 Security & privacy guide:** [SECURITY.md](SECURITY.md) — token hygiene/rotation, locking `POST /api/config`, GitHub OAuth allowlist for admin, Cloudflare Zero Trust Access, what's public vs private.
 
 A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site — plus skin/name history, item tracking for **all** items, item passports, similar-item search, price check with sources, currency comparison + calculator, enchant guide, Players hub, Year in the Pit recap, and Chunkbase seed tools.
 
@@ -126,9 +127,11 @@ pitpanda-local/                         (= repo root, github.com/BountyHunterCry
 ├─ build_worker_site.py      builds site/ + worker/data/*.json from static/ + server.py tables
 ├─ package.json / package-lock.json   devDependency wrangler; scripts worker:dev / worker:deploy /
 │                                     worker:db:local / build:worker-site / pages:build
+├─ SECURITY.md               step-by-step hardening guide (tokens, OAuth allowlist, Cloudflare Access, rotation)
 ├─ .github/workflows/
 │  ├─ deploy-render.yml      on push to main → POST $RENDER_DEPLOY_HOOK (auto-deploy Render)
-│  └─ deploy-worker.yml      on push to main → build site/data → create D1 if missing → deploy Worker
+│  ├─ deploy-worker.yml      on push to main → build site/data → create D1 if missing → deploy Worker
+│  └─ stackflow-setup.yml    dispatched by #/setup → Render API creates the free web service; cron-job.org API creates keep-alive
 ├─ data/
 │  ├─ pitmaster.json         level/prestige tables, 154 mystic enchants, perks, killstreaks, renown, etc.
 │  ├─ pitpanda.db            SQLite cache (created at runtime, gitignored)
@@ -284,6 +287,8 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 | Name | Type | Where it goes | Purpose |
 |---|---|---|---|
 | `RENDER_DEPLOY_HOOK` | secret | GitHub Actions | `deploy-render.yml` POSTs it on push → Render redeploys |
+| `RENDER_API_KEY` | secret | GitHub Actions | `stackflow-setup.yml` uses the Render API to **create** (or reuse) the free Render web service |
+| `CRONJOB_API_KEY` | secret | GitHub Actions | `stackflow-setup.yml` creates the cron-job.org keep-alive job for the Render URL |
 | `CLOUDFLARE_API_TOKEN` | secret | GitHub Actions | Worker deploy + D1 create/apply (token needs Workers Scripts:Edit, D1:Edit) |
 | `CLOUDFLARE_ACCOUNT_ID` | secret | GitHub Actions | Cloudflare account for wrangler |
 | `D1_DATABASE_ID` | variable (optional) | GitHub Actions | Skip auto-create: use this existing D1 database id |
@@ -295,6 +300,7 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 | Pages `pages build and deployment` (built-in) | push to `main` | Publishes `docs/` to https://bountyhuntercrypto.github.io/PitTool/ |
 | `Deploy Render (PitTool)` (`.github/workflows/deploy-render.yml`) | push to `main` + manual | `curl -X POST $RENDER_DEPLOY_HOOK`; skips with a notice if secret missing |
 | `Deploy Cloudflare Worker (PitTool)` (`.github/workflows/deploy-worker.yml`) | push to `main` (paths: worker/**, static/**, build_worker_site.py, wrangler.toml, server.py, package*.json, the workflow) + manual | `npm ci` → build `site/`+data → create D1 if missing → apply schema → `wrangler deploy`; skips with a notice if secrets missing |
+| `Stackflow Setup (PitTool)` (`.github/workflows/stackflow-setup.yml`) | dispatched by `#/setup` (or manual) with inputs `create_render`, `render_service_name`, `render_region`, `render_url`, `create_cron` | Render API: reuse/create a free Docker web service (auto-deploy on commit, optional `HYPIXEL_API_KEY` env var) and print its URL; cron-job.org API: create the 10-minute keep-alive job (skips duplicates) |
 
 ---
 
@@ -302,32 +308,31 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 
 A page **in the site itself** (nav **Setup**, also linked from Settings) that configures the entire stack from the browser using each provider's own API. Fill in fields → press **🚀 Run full setup**.
 
-**What it automates (via `api.github.com`):**
-1. Verifies the GitHub token (`GET /user`) and repo access (`GET /repos/{owner}/{repo}`).
-2. **Enables GitHub Pages** (`POST /repos/{owner}/{repo}/pages` → branch `main`, folder `/docs`; 409 = already enabled) and triggers a Pages build.
-3. **Saves GitHub Actions secrets** (encrypted in-browser with a libsodium sealed box via tweetnacl loaded from jsDelivr): `RENDER_DEPLOY_HOOK`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `HYPIXEL_API_KEY` — only the ones you filled in.
-4. **Cloudflare info (best-effort):** verifies the token (`GET /user/tokens/verify`) and reads the `workers.dev` subdomain (`GET /accounts/{id}/workers/subdomain`) to show your Worker URL. The D1 database itself is created by the workflow (`deploy.mjs`), so no Cloudflare API access is required for the setup to succeed.
-5. **Triggers the workflows** via `POST /repos/{owner}/{repo}/actions/workflows/<file>/dispatches`: `deploy-render.yml` (if a hook was saved) and `deploy-worker.yml` (if Cloudflare creds were saved).
-6. Shows result cards with links: Pages URL, Render URL, Worker URL, Actions runs, cron-job.org keep-alive (with copyable URL/settings).
+**What “🚀 Run full setup” does (fill in fields → BAM, whole stack done):**
+1. **GitHub:** verifies the token (`GET /user`), checks the repo. If the repo doesn’t exist or your token can’t push to it, it **auto-forks `BountyHunterCrypto/PitTool`** to your account (and renames it if you typed a different repo name), waits for GitHub to finish, and updates the Owner/Repository fields.
+2. **GitHub Pages:** enables Pages (`POST /repos/{owner}/{repo}/pages` → branch, folder `/docs`; 409 = already enabled) and triggers a build.
+3. **Secrets:** saves (encrypted in-browser with a libsodium sealed box via tweetnacl) only the ones you filled in: `RENDER_API_KEY`, `RENDER_DEPLOY_HOOK`, `CRONJOB_API_KEY`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `HYPIXEL_API_KEY` — into **your** repo’s Actions secrets.
+4. **Render service (new):** with a Render API key it dispatches **`stackflow-setup.yml`**, which calls the Render API server-side to find your workspace and **reuse or create a free Docker web service** from your repo (`plan: free`, `runtime: docker`, Dockerfile `./Dockerfile`, health check `/`, auto-deploy on commit, optional `HYPIXEL_API_KEY` env var), then prints the final `https://<name>.onrender.com` URL.
+5. **Keep-alive cron (new):** with a cron-job.org API key the same workflow **creates a cron-job.org job** (every 10 min, GET, no auth, title “PitTool keep-alive”) for the Render URL (auto-detected when the service was just created, or from the URL field) and skips duplicates.
+6. **Cloudflare Worker + D1:** saves the Cloudflare token + account id, reads your `workers.dev` subdomain (best-effort) and dispatches **`deploy-worker.yml`** — that workflow creates the `pittool-db` D1 database if missing, applies `worker/schema.sql` and deploys the Worker.
+7. **Existing Render service:** if you pasted a Deploy Hook instead of a Render API key, it saves `RENDER_DEPLOY_HOOK` and dispatches `deploy-render.yml` so pushes auto-deploy.
+8. Shows result cards: Pages URL, Render URL, Worker URL, Stackflow/Actions runs, cron-job console link.
 
-**Extra buttons:**
-- **🍴 Fork this repo to my account** — `GET /user` → `POST /repos/{owner}/{repo}/forks` → fills Owner/Repository with your fork. (Lets anyone make their own PitTool stack.)
-- **🔍 Verify tokens** — read-only checks (GitHub user/repo, hook format, Cloudflare token).
-- **🧹 Clear secrets from this page** — wipes all secret fields and log.
-- **📋 Copy URL** — copies the Render URL for the keep-alive cron; link to cron-job.org create page.
+**Extra buttons:** 🍴 **Fork this repo to my account** (manual fork) · 🔍 **Verify tokens** (read-only checks: GitHub user/repo, hook format, Cloudflare token) · 🧹 **Clear secrets from this page** · 📋 **Copy URL** (keep-alive) · links to create every token (GitHub PAT with `repo,workflow` pre-selected, Render dashboard, Cloudflare tokens, cron-job.org API key, Hypixel developer portal).
 
 **Tokens you need (only what you want to automate):**
-- **GitHub classic PAT** with scopes `repo` + `workflow` — one-click create link on the page (`https://github.com/settings/tokens/new?scopes=repo,workflow&description=PitTool%20Stackflow%20Setup`). (Fine-grained alternative: Contents read, Actions read/write, Secrets read/write, Variables read/write, Pages read/write, Metadata read.)
-- **Render Deploy Hook URL** — Render → service → Settings → Deploy → Deploy Hook (copy).
-- **Cloudflare API token + Account ID** — token with Workers Scripts:Edit + Account D1:Edit; account id from Workers & Pages overview.
-- Optional: Hypixel API key (Render/local live data).
+| Token | Where to create | Unlocks |
+|---|---|---|
+| GitHub classic PAT (`repo` + `workflow`) | link on the page (pre-filled scopes) | required: fork, Pages, secrets, workflow dispatch |
+| Render API key | Render → Account Settings → API Keys | auto-create the free Render web service (also connect GitHub in Render → Account Settings → GitHub first) |
+| Render Deploy Hook | Render → service → Settings → Deploy → Deploy Hook | alternative for existing Render services: push-to-deploy workflow |
+| Cloudflare API token + Account ID | Cloudflare → My Profile → API Tokens (Edit Cloudflare Workers + Account D1 Edit) + Workers & Pages overview | Worker + D1 auto-create & deploy |
+| cron-job.org API key | cron-job.org Console → Settings → API key | auto-create the Render keep-alive job |
+| Hypixel API key (optional) | developer.hypixel.net | live Hypixel data on Render/local |
 
-**Security model:** tokens live only in the input fields/page memory; they are **never** written to localStorage, never sent to our server, and only sent to `api.github.com` / `api.cloudflare.com` when you click a button. Reload = gone. Use a temporary token and revoke it after setup if you like. Nothing is logged anywhere except the on-page log.
+**Security model:** tokens live only in the input fields/page memory; they are **never** written to localStorage, never sent to this site’s server, and only sent to `api.github.com` / `api.cloudflare.com` when you click a button. Provider actions that can’t be done from a browser (Render API, cron-job.org API, D1 creation) run **inside your own GitHub repo’s Actions workflows** using GitHub-encrypted secrets — no third-party server ever sees them. Reload = fields cleared. Full hardening guide (OAuth allowlist, Cloudflare Access, rotation, locking `/api/config`): **[SECURITY.md](SECURITY.md)**.
 
-**What it cannot do (still manual, one-time):**
-- Create the Render service itself (Render's Blueprint flow: dashboard.render.com → New → Blueprint → repo → Apply).
-- Create a Cloudflare account / API token (links provided).
-- Create the cron-job.org job (values provided + copy button + direct link; cron-job.org has no open browser API used here).
+**Still manual (one-time, unavoidable):** creating the free accounts and tokens above (links provided); connecting GitHub to Render once (Render → Account Settings → GitHub).
 
 ---
 

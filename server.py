@@ -5314,6 +5314,16 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlsplit(self.path)
         if parsed.path == "/api/config":
             try:
+                # Security: on a public deployment this endpoint must not let random visitors
+                # overwrite the owner's saved key. Set HYPIXEL_API_KEY as an env var (managed) or
+                # PITTOOL_ADMIN_TOKEN to require the X-Admin-Token header for this endpoint.
+                admin_token = (os.environ.get("PITTOOL_ADMIN_TOKEN") or "").strip()
+                if admin_token and (self.headers.get("X-Admin-Token") or "").strip() != admin_token:
+                    self._json(403, {"success": False, "error": "Saving the API key from the browser is locked on this server (admin token required)."})
+                    return
+                if (os.environ.get("HYPIXEL_API_KEY") or "").strip():
+                    self._json(200, {"success": False, "error": "The Hypixel API key on this server is managed by the HYPIXEL_API_KEY environment variable — saving from the browser is disabled."})
+                    return
                 length = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                 key = str(body.get("api_key") or "").strip()
