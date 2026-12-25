@@ -893,3 +893,54 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
   image-rendering: pixelated;
 }
 .ic-foot .avatar.xs { border-width: 1px; }
+
+/* ---------- Seed tools ---------- */
+.seed-controls { display: flex; gap: 10px; flex-wrap: wrap; align-items: flex-end; margin-top: 8px; }
+.seed-controls label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.seed-controls input, .seed-controls select {
+  background: #0b130d;
+  border: 1px solid var(--border2);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  outline: none;
+  min-width: 110px;
+}
+.seed-controls input:focus, .seed-controls select:focus { border-color: var(--accent); }
+.seed-controls input#toolSeed, .seed-controls input#slimeSeed { min-width: 240px; }
+
+.tool-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; margin-top: 12px; }
+.tool-card {
+  background: #0f1712;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 12px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.tool-name { font-weight: 700; font-size: 14.5px; }
+.tool-desc { color: var(--muted); font-size: 12.5px; line-height: 1.45; flex: 1; }
+.tool-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+
+.slime-summary { margin-bottom: 10px; font-size: 14px; }
+.slime-layout { display: flex; gap: 18px; flex-wrap: wrap; align-items: flex-start; }
+.slime-grid { display: grid; grid-template-columns: repeat(17, 14px); gap: 2px; margin-bottom: 6px; }
+.slime-cell { width: 14px; height: 14px; background: #16241b; border-radius: 2px; }
+.slime-cell.on { background: #6fe07d; box-shadow: 0 0 4px rgba(111, 224, 125, 0.6); }
+.slime-cell.center { outline: 2px solid var(--gold); outline-offset: 1px; }
+
+/* ---------- Help tooltip ---------- */
+.tooltip.help {
+  font-family: "Segoe UI", system-ui, sans-serif;
+  font-size: 12.5px;
+  line-height: 1.45;
+  max-width: 290px;
+  background: #0d1710;
+  border: 1px solid var(--border2);
+  color: #d7e6da;
+  padding: 8px 10px;
+  border-radius: 8px;
+  white-space: normal;
+}

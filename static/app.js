@@ -350,20 +350,114 @@
   function initTooltip() {
     const tip = document.getElementById('tooltip');
     document.addEventListener('mouseover', (e) => {
-      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
-      if (!el) return;
-      const it = state.tipItems[Number(el.dataset.tip)];
-      if (!it) return;
-      tip.innerHTML = tooltipHtml(it);
-      tip.style.display = 'block';
-      positionTip(e, tip);
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const el = t.closest('[data-tip]');
+      if (el) {
+        const it = state.tipItems[Number(el.dataset.tip)];
+        if (!it) return;
+        tip.className = 'tooltip';
+        tip.innerHTML = tooltipHtml(it);
+        tip.style.display = 'block';
+        positionTip(e, tip);
+        return;
+      }
+      const helpEl = t.closest('[data-help]');
+      if (helpEl) {
+        tip.className = 'tooltip help';
+        tip.textContent = helpEl.dataset.help;
+        tip.style.display = 'block';
+        positionTip(e, tip);
+      }
     });
     document.addEventListener('mousemove', (e) => {
       if (tip.style.display === 'block') positionTip(e, tip);
     });
     document.addEventListener('mouseout', (e) => {
-      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip],[data-help]') : null;
       if (el) tip.style.display = 'none';
+    });
+  }
+
+  /* ---------------- Button help tooltips (every button gets a description) ---------------- */
+  const HELP_TEXT = {
+    'Refresh': 'Reload this player from the data sources now (bypasses the 10-minute cache).',
+    'Card': 'Open a shareable SVG stat card (level, kills, K/D, streak, lifetime gold, playtime, bounty) with a download button.',
+    'Compare': 'Open the Compare page to put this player head-to-head against another player across 25 stats.',
+    'JSON': 'Download this player\'s full processed data as a JSON file: stats, inventories, loadout, prestige history, item history and sessions.',
+    'View skin': 'Open the skin popup: body render, raw 64×64 skin texture, which provider supplied it, downloads, and a link to skin history.',
+    'Names': 'Show player names, skin faces and nonces (default).',
+    'Tags': 'Show short UUID tags (#xxxxxxxx) instead of names; hides faces, skins and nonces.',
+    'Obscure': 'Cover player names, skins, faces and nonce codes with blocks.',
+    'Inventory': 'Show the main inventory grid and armor slots with real Minecraft item textures. Hover for lore, click an item for details.',
+    'Ender Chest': 'Show the player\'s ender chest contents.',
+    'Stash / Well': 'Show the item stash and mystic well contents.',
+    'Loadout': 'Show equipped perks, killstreaks, upgrades and Renown Shop unlocks.',
+    'Item History': 'List every tracked mystic item in this player\'s inventories with trade/modification flags and links to each item passport.',
+    'Sessions': 'Show tracked online sessions (start, end, duration) and total tracked online time.',
+    'Skin History': 'Show every skin this player has worn, merged from Crafty.gg, names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles and local observations.',
+    'Prestige': 'Show the prestige timeline with dates, gold earned per prestige and unlocks.',
+    'All Stats': 'Show every tracked Pit stat grouped by Combat, Economy, Progression and Misc.',
+    'Random cached player': 'Open a random player from your local cache (or a random Pit player from PitPanda if the cache is empty).',
+    'Local cache': 'Leaderboard built from players you have looked up on this server.',
+    'Global (PitPanda)': 'Top 100 global players for the selected stat from PitPanda\'s public leaderboard API.',
+    'Save key': 'Save this Hypixel API key to data/config.json on this computer (it is only sent to api.hypixel.net).',
+    'Open raw skin': 'Open the raw 64×64 skin PNG in a new tab.',
+    'Download skin': 'Download the raw 64×64 skin PNG file.',
+    'Download body render': 'Download a 96×192 front-facing body render built from the skin PNG.',
+    'Skin history': 'Jump to the Skin History tab for this player.',
+    'Item history': 'Open the item passport: ownership timeline, first/last seen, modifications and sources for this nonce.',
+    'Find similar items': 'Find items with the exact same enchantments and tiers — searches your local cache and PitPanda\'s global item database.',
+    'Search items by name': 'This item has no detected enchantments, so search the item database by its name instead.',
+    'Copy': 'Copy this value to the clipboard.',
+    'Copy link': 'Copy this link to the clipboard.',
+    'Copy seed map link': 'Copy the Chunkbase Seed Map link with your seed, version, dimension and coordinates.',
+    'Copy seed': 'Copy the current world seed to the clipboard.',
+    'Open Seed Map on Chunkbase': 'Open Chunkbase\'s Seed Map in a new tab with your seed, platform, dimension, coordinates and zoom pre-filled.',
+    'Find slime chunks': 'Compute slime chunks around the center coordinates using the Java Edition algorithm (works offline).',
+    'All events': 'Show all item tracking events: first sightings, ownership changes and item modifications.',
+    'Ownership changes': 'Show only ownership-change events (an item seen on a different player between lookups).',
+    'Item changes': 'Show only item modification events (lore/enchant/lives changes).',
+    'First seen': 'Show only first-sighting events.',
+    'Search': 'Run the search.'
+  };
+
+  function cleanLabel(s) {
+    return String(s || '').replace(/^[^\w#(]+/, '').replace(/[→←↗]+$/g, '').trim();
+  }
+
+  function annotateHelp() {
+    const sel = 'button, a.btn, .tab, .mode-switch button, select, input[type=text], input[type=password]';
+    $$(sel).forEach((el) => {
+      if (el.dataset.help) { el.setAttribute('aria-label', el.dataset.help); return; }
+      const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      const label = cleanLabel(raw);
+      let help = null;
+      if (el.classList.contains('card-mode')) {
+        help = 'Cycle display mode for this item only: Names → Tags → Obscure.';
+      } else if (el.tagName === 'SELECT') {
+        help = 'Choose an option from this dropdown.';
+      } else if (el.tagName === 'INPUT') {
+        const ph = el.getAttribute('placeholder') || '';
+        help = ph ? ('Type here — ' + ph) : 'Text input box.';
+      } else if (HELP_TEXT[raw]) {
+        help = HELP_TEXT[raw];
+      } else if (HELP_TEXT[label]) {
+        help = HELP_TEXT[label];
+      } else if (raw.indexOf('👁') === 0 || label.indexOf('👁') === 0) {
+        help = 'Cycle display mode for this item only: Names → Tags → Obscure.';
+      } else if (label.indexOf('Open') === 0) {
+        help = 'Open this tool in a new tab (seed and platform pre-filled where supported).';
+      } else if (label.indexOf('Prev') === 0) {
+        help = 'Go to the previous page.';
+      } else if (label.indexOf('Next') === 0) {
+        help = 'Go to the next page.';
+      } else if (el.tagName === 'A' && el.getAttribute('href') && el.getAttribute('href').indexOf('#/') === 0) {
+        help = 'Open this page.';
+      }
+      if (!help) return;
+      el.dataset.help = help;
+      el.setAttribute('aria-label', help);
     });
   }
 
@@ -1716,6 +1810,261 @@
     body.innerHTML = html;
   }
 
+  /* ---------------- Seed tools (Chunkbase launcher, backups, local slime finder) ---------------- */
+  const CB_PLATFORMS = [
+    ['java_1_21_5', 'Java 1.21.5'], ['java_1_21_4', 'Java 1.21.4'], ['java_1_21_3', 'Java 1.21.3'],
+    ['java_1_21_1', 'Java 1.21.1'], ['java_1_21', 'Java 1.21'], ['java_1_20_6', 'Java 1.20.6'],
+    ['java_1_20_4', 'Java 1.20.4'], ['java_1_20_2', 'Java 1.20.2'], ['java_1_20_1', 'Java 1.20.1'],
+    ['java_1_19_4', 'Java 1.19.4'], ['java_1_19_2', 'Java 1.19.2'], ['java_1_18_2', 'Java 1.18.2'],
+    ['java_1_17_1', 'Java 1.17.1'], ['java_1_16_5', 'Java 1.16.5'],
+    ['bedrock_1_21_50', 'Bedrock 1.21.50'], ['bedrock_1_21_2', 'Bedrock 1.21.2'],
+    ['bedrock_1_20_80', 'Bedrock 1.20.80'], ['bedrock_1_20_10', 'Bedrock 1.20.10'], ['bedrock_1_19_80', 'Bedrock 1.19.80']
+  ];
+
+  const CB_APPS = [
+    ['seed-map', 'Seed Map', 'Everything on one map: biomes, structures, slime chunks, spawn — the main Chunkbase app.'],
+    ['seed-finder', 'Seed Finder', 'Find seeds that match structure/biome conditions near spawn, then open them in the Seed Map.'],
+    ['biome-finder', 'Biome Finder', 'Search for any biome and its coordinates.'],
+    ['slime-finder', 'Slime Chunk Finder', 'Find slime chunks near your coordinates.'],
+    ['stronghold-finder', 'Stronghold Finder', 'Locate strongholds and the End portal.'],
+    ['nether-fortress-finder', 'Nether Fortress Finder', 'Find nether fortresses and blaze spawners.'],
+    ['endcity-finder', 'End City Finder', 'Find end cities and end ships.'],
+    ['village-finder', 'Village Finder', 'Find villages and their biomes.'],
+    ['mansion-finder', 'Woodland Mansion Finder', 'Locate woodland mansions.'],
+    ['ocean-monument-finder', 'Ocean Monument Finder', 'Find ocean monuments.'],
+    ['ancient-city-finder', 'Ancient City Finder', 'Find ancient cities.'],
+    ['trial-chamber-finder', 'Trial Chamber Finder', 'Find trial chambers.'],
+    ['bastion-remnant-finder', 'Bastion Remnant Finder', 'Find bastions in the Nether.'],
+    ['ruined-portal-finder', 'Ruined Portal Finder', 'Find ruined portals.'],
+    ['buried-treasure-finder', 'Buried Treasure Finder', 'Find buried treasure chests.'],
+    ['shipwreck-finder', 'Shipwreck Finder', 'Find shipwrecks.'],
+    ['ocean-ruin-finder', 'Ocean Ruin Finder', 'Find ocean ruins.'],
+    ['desert-temple-finder', 'Desert Temple Finder', 'Find desert temples.'],
+    ['jungle-temple-finder', 'Jungle Temple Finder', 'Find jungle temples.'],
+    ['witch-hut-finder', 'Witch Hut Finder', 'Find witch huts.'],
+    ['igloo-finder', 'Igloo Finder', 'Find igloos.'],
+    ['pillager-outpost-finder', 'Pillager Outpost Finder', 'Find pillager outposts.'],
+    ['mineshaft-finder', 'Mineshaft Finder', 'Find mineshafts.'],
+    ['dungeon-finder', 'Dungeon Finder', 'Find dungeons.'],
+    ['cave-finder', 'Cave Finder', 'Find caves.'],
+    ['ravine-finder', 'Ravine Finder', 'Find ravines.'],
+    ['amethyst-geode-finder', 'Amethyst Geode Finder', 'Find amethyst geodes.'],
+    ['fossil-finder', 'Fossil Finder', 'Find fossils.'],
+    ['trail-ruins-finder', 'Trail Ruins Finder', 'Find trail ruins.'],
+    ['abandoned-camp-finder', 'Abandoned Camp Finder', 'Find abandoned camps.'],
+    ['desert-well-finder', 'Desert Well Finder', 'Find desert wells.'],
+    ['lava-pool-finder', 'Lava Pool Finder', 'Find lava pools.'],
+    ['ore-vein-finder', 'Ore Vein Finder', 'Find ore veins.'],
+    ['end-gateway-finder', 'End Gateway Finder', 'Find end gateways.'],
+    ['enchanted-golden-apple-finder', 'Enchanted Golden Apple Finder', 'Find enchanted golden apples.'],
+    ['seed-finder-slimes', 'Slime Seed Finder', 'Find seeds based on where slime chunks should be.'],
+    ['spawn-chunks-reader', 'Spawn Chunks Reader', 'Upload level.dat to get your spawn chunks and coordinates.'],
+    ['superflat-generator', 'Superflat Generator', 'Create custom superflat presets.'],
+    ['block-compendium', 'Block Compendium', 'Reference for block properties (fire, endermen, etc.).']
+  ];
+
+  const SEED_BACKUPS = [
+    ['MCSeedMap.net', 'https://mcseedmap.net/', 'Online seed map viewer + seed finder for Java & Bedrock — good drop-in when Chunkbase is down.'],
+    ['Seedmap.app', 'https://seedmap.app/', 'Online seed map with structure/biome finders and seed-finding tools.'],
+    ['MCSeedMap.com', 'https://mcseedmap.com/', 'Minecraft seed map & biome finder for Java and Bedrock editions.'],
+    ['Cubiomes Viewer (web)', 'https://cubitect.github.io/cubiomes-viewer/', 'Cubiomes Viewer in the browser — fast biome/structure/seed analysis.'],
+    ['Cubiomes Viewer (GitHub)', 'https://github.com/Cubitect/cubiomes-viewer', 'Downloadable desktop viewer — works completely offline.'],
+    ['Amidst (GitHub)', 'https://github.com/toolbox4minecraft/amidst', 'Advanced Minecraft seed map & world tool (desktop, open source).']
+  ];
+
+  function toolSettings() {
+    let s = {};
+    try { s = JSON.parse(localStorage.getItem('pt_tools') || '{}') || {}; } catch (e) { s = {}; }
+    return {
+      seed: s.seed !== undefined ? s.seed : '6818724217376179865',
+      platform: s.platform || 'java_1_21_5',
+      dim: s.dim || 'overworld',
+      x: s.x !== undefined ? s.x : '0',
+      z: s.z !== undefined ? s.z : '0',
+      zoom: s.zoom !== undefined ? s.zoom : '0.5'
+    };
+  }
+
+  function saveToolSettings(t) {
+    try { localStorage.setItem('pt_tools', JSON.stringify(t)); } catch (e) { /* ignore */ }
+  }
+
+  function cbUrl(slug, t) {
+    const base = 'https://www.chunkbase.com/apps/' + slug;
+    if (slug === 'seed-map') {
+      return base + '#seed=' + encodeURIComponent(t.seed) + '&platform=' + encodeURIComponent(t.platform) +
+        '&dimension=' + encodeURIComponent(t.dim) + '&x=' + encodeURIComponent(t.x) +
+        '&z=' + encodeURIComponent(t.z) + '&zoom=' + encodeURIComponent(t.zoom);
+    }
+    return base + '#seed=' + encodeURIComponent(t.seed) + '&platform=' + encodeURIComponent(t.platform);
+  }
+
+  /* Local slime-chunk finder (Java Edition algorithm, works offline). */
+  function javaStringHash(str) {
+    let h = 0;
+    for (let i = 0; i < str.length; i++) h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+    return BigInt(h);
+  }
+
+  function seedToBigInt(seedStr) {
+    const s = String(seedStr || '0').trim();
+    if (/^-?\d+$/.test(s)) return BigInt(s);
+    return javaStringHash(s);
+  }
+
+  function isSlimeChunk(seedStr, cx, cz) {
+    const seed = seedToBigInt(seedStr);
+    const x = BigInt(cx), z = BigInt(cz);
+    const sum = BigInt.asIntN(64, seed + x * x * 4987142n + x * 5947611n + z * z * 4392871n + z * 389711n);
+    const s = sum ^ 987234911n;
+    const MASK = (1n << 48n) - 1n;
+    let state = (s ^ 0x5DEECE66Dn) & MASK;
+    state = (state * 0x5DEECE66Dn + 0xBn) & MASK;
+    const bits = Number(state >> 17n);
+    const val = bits % 10;
+    return val === 0;
+  }
+
+  function runSlimeFinder() {
+    const out = $('#slimeOut');
+    if (!out) return;
+    const seedStr = ($('#slimeSeed').value || '0').trim();
+    const centerX = Number($('#slimeX').value || 0);
+    const centerZ = Number($('#slimeZ').value || 0);
+    const radius = Math.max(32, Math.min(4000, Number($('#slimeRadius').value || 500)));
+    const cx = Math.floor(centerX / 16);
+    const cz = Math.floor(centerZ / 16);
+    const rChunks = Math.ceil(radius / 16);
+    const found = [];
+    for (let dx = -rChunks; dx <= rChunks; dx++) {
+      for (let dz = -rChunks; dz <= rChunks; dz++) {
+        const x = cx + dx, z = cz + dz;
+        if (isSlimeChunk(seedStr, x, z)) found.push({ x: x, z: z, dist: Math.hypot(dx, dz) });
+      }
+    }
+    found.sort((a, b) => a.dist - b.dist);
+    const half = 8;
+    let cells = '';
+    for (let dz = -half; dz <= half; dz++) {
+      for (let dx = -half; dx <= half; dx++) {
+        const x = cx + dx, z = cz + dz;
+        const sl = isSlimeChunk(seedStr, x, z);
+        cells += '<div class="slime-cell' + (sl ? ' on' : '') + (dx === 0 && dz === 0 ? ' center' : '') + '" title="chunk ' + x + ', ' + z + (sl ? ' — SLIME' : '') + '"></div>';
+      }
+    }
+    const list = found.slice(0, 30).map((c) =>
+      '<tr><td><code>' + c.x + ', ' + c.z + '</code></td><td><code>' + (c.x * 16) + ', ' + (c.z * 16) + '</code></td><td>' + c.dist.toFixed(1) + '</td></tr>').join('');
+    out.innerHTML =
+      '<div class="slime-summary">Found <b>' + found.length + '</b> slime chunk' + (found.length === 1 ? '' : 's') + ' within ' + radius + ' blocks of (' + centerX + ', ' + centerZ + ') for seed <code>' + esc(seedStr) + '</code>.</div>' +
+      '<div class="slime-layout">' +
+        '<div class="slime-grid-wrap"><div class="slime-grid">' + cells + '</div>' +
+          '<div class="muted small">17×17 chunks around center (' + cx + ', ' + cz + ') · green = slime chunk · outline = center</div></div>' +
+        '<div class="table-wrap" style="flex:1;min-width:240px"><table class="lb"><thead><tr><th>Chunk (x, z)</th><th>Block (x, z)</th><th>Distance</th></tr></thead><tbody>' +
+          (list || '<tr><td colspan="3" class="muted">No slime chunks in range — try a bigger radius.</td></tr>') +
+        '</tbody></table></div>' +
+      '</div>';
+  }
+
+  function renderTools(app) {
+    const t = toolSettings();
+    const platOpts = CB_PLATFORMS.map((p) => '<option value="' + p[0] + '"' + (p[0] === t.platform ? ' selected' : '') + '>' + esc(p[1]) + '</option>').join('');
+    const dimOpts = [['overworld', 'Overworld'], ['nether', 'Nether'], ['end', 'The End']].map((d) =>
+      '<option value="' + d[0] + '"' + (d[0] === t.dim ? ' selected' : '') + '>' + d[1] + '</option>').join('');
+    const appCards = CB_APPS.map((a) =>
+      '<div class="tool-card">' +
+        '<div class="tool-name">' + esc(a[1]) + '</div>' +
+        '<div class="tool-desc">' + esc(a[2]) + '</div>' +
+        '<div class="tool-actions">' +
+          '<a class="btn ghost sm cb-link" data-slug="' + a[0] + '" data-help="Open ' + esc(a[1]) + ' on Chunkbase in a new tab with your seed and platform pre-filled." href="' + cbUrl(a[0], t) + '" target="_blank" rel="noopener">Open ↗</a>' +
+          '<button class="btn ghost sm cb-copy" data-slug="' + a[0] + '" data-help="Copy the ' + esc(a[1]) + ' link (with your seed) to the clipboard.">Copy link</button>' +
+        '</div>' +
+      '</div>').join('');
+    const backupCards = SEED_BACKUPS.map((b) =>
+      '<div class="tool-card">' +
+        '<div class="tool-name">' + esc(b[0]) + '</div>' +
+        '<div class="tool-desc">' + esc(b[2]) + '</div>' +
+        '<div class="tool-actions"><a class="btn ghost sm" data-help="Open ' + esc(b[0]) + ' in a new tab — backup seed tool." href="' + b[1] + '" target="_blank" rel="noopener">Open ↗</a></div>' +
+      '</div>').join('');
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🌱 Seed Tools — Chunkbase & backups</h2>' +
+        '<p class="muted small">Set your world seed once and every Chunkbase app opens with it pre-filled. Chunkbase blocks embedding, so apps open in a new tab. Backups are listed below in case Chunkbase is down.</p>' +
+        '<div class="seed-controls">' +
+          '<label>Seed <input id="toolSeed" type="text" value="' + esc(t.seed) + '" placeholder="world seed (number or text)"></label>' +
+          '<label>Platform / version <select id="toolPlatform">' + platOpts + '</select></label>' +
+          '<label>Dimension <select id="toolDim">' + dimOpts + '</select></label>' +
+          '<label>X <input id="toolX" type="text" value="' + esc(t.x) + '" style="width:80px"></label>' +
+          '<label>Z <input id="toolZ" type="text" value="' + esc(t.z) + '" style="width:80px"></label>' +
+          '<label>Zoom <input id="toolZoom" type="text" value="' + esc(t.zoom) + '" style="width:70px"></label>' +
+        '</div>' +
+        '<div class="tool-actions" style="margin-top:12px">' +
+          '<a class="btn" id="seedMapOpen" href="' + cbUrl('seed-map', t) + '" target="_blank" rel="noopener">🗺 Open Seed Map on Chunkbase</a>' +
+          '<button class="btn ghost sm" id="copySeedMap">Copy seed map link</button>' +
+          '<button class="btn ghost sm" id="copySeed">Copy seed</button>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🧭 Chunkbase Apps <span class="muted small">(' + CB_APPS.length + ')</span></h2>' +
+        '<p class="muted small">Every Chunkbase app, launched with your seed + platform. The Seed Map is the main one — it shows biomes, structures, slime chunks and spawn all on one map.</p>' +
+        '<div class="tool-grid">' + appCards + '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🛟 Backup Seed Tools</h2>' +
+        '<p class="muted small">If Chunkbase is down or blocked, use these alternatives.</p>' +
+        '<div class="tool-grid">' + backupCards + '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🟩 Local Slime Chunk Finder <span class="muted small">(offline, Java Edition)</span></h2>' +
+        '<p class="muted small">Computed right here with the Java Random algorithm — no internet needed, so it still works if Chunkbase is down. Coordinates are in blocks.</p>' +
+        '<div class="seed-controls">' +
+          '<label>Seed <input id="slimeSeed" type="text" value="' + esc(t.seed) + '"></label>' +
+          '<label>Center X <input id="slimeX" type="text" value="' + esc(t.x) + '" style="width:90px"></label>' +
+          '<label>Center Z <input id="slimeZ" type="text" value="' + esc(t.z) + '" style="width:90px"></label>' +
+          '<label>Radius (blocks) <input id="slimeRadius" type="text" value="500" style="width:90px"></label>' +
+        '</div>' +
+        '<div class="tool-actions" style="margin-top:12px"><button class="btn" id="slimeRun">Find slime chunks</button></div>' +
+        '<div id="slimeOut" style="margin-top:14px"></div>' +
+      '</div>';
+
+    const readTools = () => {
+      t.seed = $('#toolSeed').value.trim();
+      t.platform = $('#toolPlatform').value;
+      t.dim = $('#toolDim').value;
+      t.x = $('#toolX').value.trim();
+      t.z = $('#toolZ').value.trim();
+      t.zoom = $('#toolZoom').value.trim();
+      saveToolSettings(t);
+      $$('.cb-link').forEach((a) => { a.href = cbUrl(a.dataset.slug, t); });
+      const sm = $('#seedMapOpen');
+      if (sm) sm.href = cbUrl('seed-map', t);
+    };
+    ['toolSeed', 'toolPlatform', 'toolDim', 'toolX', 'toolZ', 'toolZoom'].forEach((id) => {
+      const el = $('#' + id);
+      if (el) { el.addEventListener('input', readTools); el.addEventListener('change', readTools); }
+    });
+    const copyBtn = (btn, text, label) => {
+      copyText(text).then(() => {
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = old; }, 1200);
+      });
+    };
+    $$('.cb-copy').forEach((btn) => {
+      btn.onclick = () => copyBtn(btn, cbUrl(btn.dataset.slug, t));
+    });
+    const csm = $('#copySeedMap');
+    if (csm) csm.onclick = () => copyBtn(csm, cbUrl('seed-map', t));
+    const cs = $('#copySeed');
+    if (cs) cs.onclick = () => copyBtn(cs, t.seed);
+    const run = $('#slimeRun');
+    if (run) run.onclick = runSlimeFinder;
+    runSlimeFinder();
+  }
+
   /* ---------------- Settings ---------------- */
   async function renderSettings(app) {
     let info;
@@ -1812,6 +2161,8 @@
       await renderTracking(app, parsed.query);
     } else if (path === '/similar') {
       await renderSimilar(app, parsed.query);
+    } else if (path === '/tools') {
+      renderTools(app);
     } else if (path === '/leaderboard') {
       await renderLeaderboard(app, parsed.query);
     } else if (path === '/items') {
@@ -1910,6 +2261,13 @@
     });
     initAutocomplete();
     initTooltip();
+    annotateHelp();
+    let helpTimer = null;
+    const mo = new MutationObserver(() => {
+      clearTimeout(helpTimer);
+      helpTimer = setTimeout(annotateHelp, 30);
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape') closeModal();
       if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) {
