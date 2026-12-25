@@ -1,8 +1,20 @@
-# PitPanda Local
+# PitPanda Local / PitTool
 
-A self-contained local remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site. Python stdlib only (no `pip install`), SQLite instead of MongoDB, no Redis needed.
+**🌐 Live site (always up, GitHub Pages — no server or shell needed):** **https://bountyhuntercrypto.github.io/PitTool/**
+**📦 Repo:** https://github.com/BountyHunterCrypto/PitTool
+
+A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site — plus skin/name history, item tracking, similar-item search, price check, currency table, enchant guide and Chunkbase seed tools. Python stdlib only (no `pip install`), SQLite instead of MongoDB, no Redis needed.
 
 > Not affiliated with Hypixel or the original PitPanda. Stats come from the official Hypixel API, with a keyless fallback to PitPanda's public API.
+
+## Hosting: GitHub Pages vs local server
+
+- **GitHub Pages (https://bountyhuntercrypto.github.io/PitTool/)** is hosted by GitHub and stays online **forever, without your PC or any shell/server running**. It serves the static build in `docs/` and fetches live data directly from PitPanda's public API and Crafty.gg from your browser.
+  - Works on Pages: player lookup + stats + inventories + loadout + prestige, global leaderboards, similar items, skin history (Crafty.gg), price check, currency comparison table, enchant guide, seed tools, offline slime finder, display modes, tooltips, privacy controls.
+  - Needs the local Python server: item tracking / passports / enchant history (SQLite DB), local-cache leaderboards, inventory-wide global search, Hypixel API key (live Hypixel data), server-side skin provider chain.
+- **Local server (`python server.py`)** is only needed for those local-only features. The shell/background process running it is **not** required for the GitHub Pages site to work — you can close it any time.
+
+Rebuild the Pages site after changes: `python build_pages.py` then commit/push `docs/`.
 
 ## Run it
 
