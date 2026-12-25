@@ -48,6 +48,18 @@ CREATE TABLE IF NOT EXISTS quake_snapshots (
 CREATE INDEX IF NOT EXISTS idx_quake_snapshots_uuid ON quake_snapshots(uuid);
 CREATE INDEX IF NOT EXISTS idx_quake_snapshots_ts ON quake_snapshots(ts);
 
+-- Generic Hypixel game snapshots (all games keyless via Crafty.gg, plus network stats).
+CREATE TABLE IF NOT EXISTS game_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  game TEXT NOT NULL,
+  uuid TEXT NOT NULL,
+  name TEXT,
+  ts INTEGER NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_game_snapshots_game_uuid ON game_snapshots(game, uuid);
+CREATE INDEX IF NOT EXISTS idx_game_snapshots_ts ON game_snapshots(ts);
+
 CREATE TABLE IF NOT EXISTS item_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   nonce TEXT NOT NULL,

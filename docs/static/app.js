@@ -61,19 +61,100 @@
     const saved = prefsEnabled() ? localStorage.getItem('pt_display_mode') : null;
     state.displayMode = (saved === 'names' || saved === 'tags' || saved === 'obf') ? saved : 'names';
   } catch (e) { /* ignore */ }
+  /* ---------- Hypixel game registry (keyless Crafty.gg for all games; Pit/Quake have dedicated pages) ---------- */
+  const GAME_DEFS = [
+    { slug: 'pit', label: 'The Pit', icon: '⛏️', route: '#/', desc: 'The Pit: stats, mystics, items, prices, leaderboards & item tracking.' },
+    { slug: 'quake', label: 'Quakecraft', icon: '🔫', route: '#/quake', desc: 'Quakecraft: all stats, 8 leaderboards, global rankings + tracking.' },
+    { slug: 'bedwars', label: 'Bed Wars', icon: '🛏️', desc: 'Star, wins, final kills, beds, FKDR/WLR/BLKR, modes (solo/doubles/threes/fours).' },
+    { slug: 'skywars', label: 'SkyWars', icon: '☁️', desc: 'Level, wins, kills, K/D, WLR, heads, souls, modes (solo/team/ranked/mega).' },
+    { slug: 'duels', label: 'Duels', icon: '⚔️', desc: 'Wins, WLR, winstreaks, every duel mode + counters.' },
+    { slug: 'murder_mystery', label: 'Murder Mystery', icon: '🔪', desc: 'Wins, role wins, kills, bow/knife kills, modes.' },
+    { slug: 'build_battle', label: 'Build Battle', icon: '🧱', desc: 'Score, wins, votes, titles, modes.' },
+    { slug: 'uhc', label: 'UHC Champions', icon: '🧪', desc: 'Score, star, wins, kills, heads, modes.' },
+    { slug: 'speed_uhc', label: 'Speed UHC', icon: '⚡', desc: 'Score, star, wins, kills, K/D, WLR.' },
+    { slug: 'mega_walls', label: 'Mega Walls', icon: '🏰', desc: 'Wins, final kills, FKDR, WLR, wither damage, classes.' },
+    { slug: 'blitz', label: 'Blitz Survival Games', icon: '🗡️', desc: 'Kills, wins, K/D, solo/team wins.' },
+    { slug: 'tnt', label: 'TNT Games', icon: '💥', desc: 'TNT Run, PvP Run, Bow Spleef, Wizards, TNT Tag.' },
+    { slug: 'cops_and_crims', label: 'Cops and Crims', icon: '🚔', desc: 'Score, wins, kills, headshots, bombs.' },
+    { slug: 'smash', label: 'Smash Heroes', icon: '🦸', desc: 'Level, wins, kills, K/D.' },
+    { slug: 'warlords', label: 'Warlords', icon: '🛡️', desc: 'Wins, kills, damage, healing, CTF/domination/TDM.' },
+    { slug: 'wool', label: 'Wool Wars', icon: '🧶', desc: 'Level, wins, kills, Wool Wars/Sheep Wars/Capture the Wool.' },
+    { slug: 'arcade', label: 'Arcade', icon: '🕹️', desc: 'Coins, Zombies maps, party games, dropper, pixel party, disasters, hide and seek and more.' },
+    { slug: 'arena', label: 'Arena Brawl', icon: '🏟️', desc: 'Wins, kills, games, keys, coins.' },
+    { slug: 'paintball', label: 'Paintball', icon: '🎨', desc: 'Kills, wins, K/D, killstreaks, shots fired.' },
+    { slug: 'tkr', label: 'Turbo Kart Racers', icon: '🏎️', desc: 'Gold/silver/bronze trophies, games, laps, coins.' },
+    { slug: 'vampirez', label: 'VampireZ', icon: '🧛', desc: 'Wins, human/vampire wins, kills.' },
+    { slug: 'walls', label: 'The Walls', icon: '🧱', desc: 'Wins, kills, K/D, WLR, assists.' },
+    { slug: 'crazy_walls', label: 'Crazy Walls', icon: '💣', desc: 'Wins, kills, K/D, coins.' },
+    { slug: 'skyclash', label: 'SkyClash', icon: '🏝️', desc: 'Wins, kills, K/D, games.' },
+    { slug: 'network', label: 'Network (all games)', icon: '🌐', desc: 'Network level, karma, achievement points, quests, guild + network leaderboards.' }
+  ];
+  function gameDef(slug) { return GAME_DEFS.find((g) => g.slug === slug) || null; }
   try {
     const savedGame = prefsEnabled() ? localStorage.getItem('pt_game') : null;
-    state.game = savedGame === 'quake' ? 'quake' : 'pit';
+    state.game = (savedGame && gameDef(savedGame)) ? savedGame : 'pit';
   } catch (e) { state.game = 'pit'; }
 
-  /* ---------- Game choice (Pit / Quakecraft) + browser-only Hypixel key for static Quakecraft ---------- */
+  /* ---------- Game choice + browser-only Hypixel key for optional full raw stats ---------- */
   function setGame(game) {
-    state.game = game === 'quake' ? 'quake' : 'pit';
+    const def = gameDef(game) || gameDef('pit');
+    state.game = def.slug;
     prefSet('pt_game', state.game);
     const sel = $('#gameSelect');
     if (sel) sel.value = state.game;
     const inp = $('#searchInput');
-    if (inp) inp.setAttribute('placeholder', state.game === 'quake' ? 'Search Quakecraft players.  ( / )' : 'Search anything.  ( / )');
+    if (inp) inp.setAttribute('placeholder', state.game === 'pit' ? 'Search anything.  ( / )' : ('Search ' + def.label + ' players.  ( / )'));
+  }
+  function populateGameSelect() {
+    const sel = $('#gameSelect');
+    if (!sel) return;
+    const featured = GAME_DEFS.filter((g) => g.slug === 'pit' || g.slug === 'quake');
+    const rest = GAME_DEFS.filter((g) => g.slug !== 'pit' && g.slug !== 'quake');
+    sel.innerHTML =
+      '<optgroup label="Featured">' + featured.map((g) => '<option value="' + esc(g.slug) + '">' + esc(g.icon + ' ' + g.label) + '</option>').join('') + '</optgroup>' +
+      '<optgroup label="All Hypixel games">' + rest.map((g) => '<option value="' + esc(g.slug) + '">' + esc(g.icon + ' ' + g.label) + '</option>').join('') + '</optgroup>';
+    sel.value = state.game;
+  }
+  function gameRoute(slug, ident) {
+    const def = gameDef(slug) || gameDef('pit');
+    if (def.slug === 'pit') return ident ? '#/players/' + encodeURIComponent(ident) : '#/';
+    if (def.slug === 'quake') return ident ? '#/quake/' + encodeURIComponent(ident) : '#/quake';
+    return ident ? '#/game/' + def.slug + '/' + encodeURIComponent(ident) : '#/game/' + def.slug;
+  }
+  function gameRecentList(slug) {
+    try {
+      const all = JSON.parse(prefGet('pt_game_recent', '{}')) || {};
+      return Array.isArray(all[slug]) ? all[slug] : [];
+    } catch (e) { return []; }
+  }
+  function recordGameRecent(slug, p) {
+    if (!p || !p.uuid) return;
+    try {
+      const all = JSON.parse(prefGet('pt_game_recent', '{}')) || {};
+      const list = (Array.isArray(all[slug]) ? all[slug] : []).filter((x) => x.uuid !== p.uuid);
+      list.unshift({ uuid: p.uuid, name: p.name || '?', ts: Date.now() });
+      all[slug] = list.slice(0, 20);
+      prefSet('pt_game_recent', JSON.stringify(all));
+    } catch (e) { /* ignore */ }
+  }
+  function gameWatchList(slug) {
+    try {
+      const all = JSON.parse(prefGet('pt_game_watch', '{}')) || {};
+      return Array.isArray(all[slug]) ? all[slug] : [];
+    } catch (e) { return []; }
+  }
+  function isGameWatched(slug, uuid) { return gameWatchList(slug).some((x) => x.uuid === uuid); }
+  function toggleGameWatch(slug, p) {
+    if (!p || !p.uuid) return false;
+    let list = gameWatchList(slug);
+    if (list.some((x) => x.uuid === p.uuid)) list = list.filter((x) => x.uuid !== p.uuid);
+    else { list.unshift({ uuid: p.uuid, name: p.name || '?' }); list = list.slice(0, 50); }
+    try {
+      const all = JSON.parse(prefGet('pt_game_watch', '{}')) || {};
+      all[slug] = list;
+      prefSet('pt_game_watch', JSON.stringify(all));
+    } catch (e) { /* ignore */ }
+    return list.some((x) => x.uuid === p.uuid);
   }
   function browserHypixelKey() {
     try { return String(localStorage.getItem('pt_hypixel_key') || window.__ptHypixelKey || '').trim(); }
@@ -1239,7 +1320,7 @@
     }
     return '<div class="card" style="margin-bottom:14px"><h3>🔑 Optional: Hypixel API key for the FULL raw stats.Quake fields</h3>' +
       '<p class="muted small">Quakecraft works keylessly through Crafty.gg. For the complete raw Hypixel <code>stats.Quake</code> object, add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> in Settings. (Pit data also works keylessly from PitPanda.)</p>' +
-      '<p><a class="btn" href="#/settings" data-help="Open Settings to save an optional Hypixel API key for the full Quakecraft stats.">Open Settings</a></p></div>';
+      '<p><a class="btn" href="#/settings" data-help="Open Settings to save an optional Hypixel API key for the full raw Hypixel stats.">Open Settings</a></p></div>';
   }
 
   function wireQuakeKeyForm(app, ident) {
@@ -1528,6 +1609,608 @@
     };
   }
 
+  /* ---------------- Generic Hypixel game tracker (all Crafty.gg games) ---------------- */
+
+  const GAME_STAT_LABELS = {
+    wins: 'Wins', kills: 'Kills', deaths: 'Deaths', kd: 'K/D', wlr: 'W/L Ratio', fkdr: 'FKDR', bblr: 'BBLR',
+    games: 'Games', losses: 'Losses', final_kills: 'Final Kills', final_deaths: 'Final Deaths', final_assists: 'Final Assists',
+    beds_broken: 'Beds Broken', beds_lost: 'Beds Lost', winstreak: 'Winstreak', best_winstreak: 'Best Winstreak',
+    current_winstreak: 'Current Winstreak', level: 'Level', star: 'Star', score: 'Score', coins: 'Coins', tokens: 'Tokens',
+    heads: 'Heads', souls: 'Souls', opals: 'Opals', experience: 'Experience', assists: 'Assists', playtime: 'Playtime',
+    damage: 'Damage', healing: 'Healing', damage_prevented: 'Damage Prevented', headshots: 'Headshots', round_wins: 'Round Wins',
+    bow_kills: 'Bow Kills', knife_kills: 'Knife Kills', thrown_knife_kills: 'Thrown Knife Kills', trap_kills: 'Trap Kills',
+    murderer_wins: 'Murderer Wins', detective_wins: 'Detective Wins', hero_wins: 'Hero Wins', kills_as_murderer: 'Kills as Murderer',
+    gold_picked_up: 'Gold Picked Up', win_rate: 'Win Rate', wins_ctf: 'CTF Wins', wins_domination: 'Domination Wins',
+    wins_team_deathmatch: 'Team Deathmatch Wins', flags_captured: 'Flags Captured', flags_returned: 'Flags Returned',
+    repaired: 'Repaired', wither_damage: 'Wither Damage', defender_kills: 'Defender Kills', mythic_favor: 'Mythic Favor',
+    heads_eaten: 'Heads Eaten', gold_trophies: 'Gold Trophies', silver_trophies: 'Silver Trophies', bronze_trophies: 'Bronze Trophies',
+    laps: 'Laps', human_wins: 'Human Wins', vampire_wins: 'Vampire Wins', vampire_kills: 'Vampire Kills', human_kills: 'Human Kills',
+    zombie_kills: 'Zombie Kills', kills_solo: 'Solo Kills', wins_solo: 'Solo Wins', wins_team: 'Team Wins',
+    arrows_hit: 'Arrows Hit', arrows_shot: 'Arrows Shot', bow_accuracy: 'Bow Accuracy', melee_hits: 'Melee Hits',
+    melee_swings: 'Melee Swings', melee_accuracy: 'Melee Accuracy', blocks_placed: 'Blocks Placed', eggs_thrown: 'Eggs Thrown',
+    challenge_wins: 'Challenge Wins', ranked_wins: 'Ranked Wins', mega_wins: 'Mega Wins', mini_wins: 'Mini Wins',
+    solo_normal_wins: 'Solo Normal Wins', solo_insane_wins: 'Solo Insane Wins', team_normal_wins: 'Team Normal Wins',
+    team_insane_wins: 'Team Insane Wins', correct_guesses: 'Correct Guesses', super_votes: 'Super Votes', votes: 'Votes',
+    network_level: 'Network Level', karma: 'Karma', achievement_points: 'Achievement Points', quests_completed: 'Quests Completed',
+    ranks_gifted: 'Ranks Gifted', reward_streak: 'Reward Streak', best_reward_streak: 'Best Reward Streak',
+    rewards_claimed: 'Rewards Claimed', daily_rewards_claimed: 'Daily Rewards Claimed', challenges_completed: 'Challenges Completed',
+    tournament_tributes: 'Tournament Tributes', gifts_sent: 'Gifts Sent', gifts_received: 'Gifts Received',
+    playtime_seconds: 'Playtime (seconds)', xp: 'XP', renown: 'Renown', prestige: 'Prestige', bounty: 'Bounty', joins: 'Joins',
+    gold_earned: 'Gold Earned', max_streak: 'Max Streak', contracts_completed: 'Contracts Completed', damage_dealt: 'Damage Dealt',
+    damage_received: 'Damage Received', sword_hits: 'Sword Hits', arrows_fired: 'Arrows Fired', blocks_broken: 'Blocks Broken',
+    zombies_kills: 'Zombies Kills', best_round: 'Best Round', downs: 'Downs', revives: 'Revives', doors_opened: 'Doors Opened',
+    windows_repaired: 'Windows Repaired', zombies_killed: 'Zombies Killed', playtime_minutes: 'Playtime (minutes)'
+  };
+  const GAME_HEADLINE_PRIORITY = [
+    'network_level', 'star', 'level', 'prestige', 'score', 'wins', 'kills', 'deaths', 'kd', 'wlr', 'fkdr', 'bblr',
+    'final_kills', 'beds_broken', 'winstreak', 'coins', 'games', 'heads', 'souls', 'opals', 'tokens', 'godlikes',
+    'highest_killstreak', 'karma', 'achievement_points', 'quests_completed', 'gold_trophies', 'playtime', 'xp', 'renown'
+  ];
+
+  function gamePretty(s) {
+    return String(s || '').replace(/_/g, ' ').replace(/-/g, ' ').trim().replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  function gameStatLabel(path) {
+    const parts = String(path || '').split('.').filter(Boolean);
+    if (!parts.length) return '';
+    if (parts[0] === 'modes' && parts.length >= 3) return gamePretty(parts[1]) + ' · ' + gameStatLabel(parts.slice(2).join('.'));
+    if (parts[0] === 'counters' && parts.length >= 2) return gameStatLabel(parts.slice(1).join('.'));
+    const last = parts[parts.length - 1];
+    if (GAME_STAT_LABELS[last]) {
+      const pre = parts.length > 1 ? parts.slice(0, -1).map((p) => GAME_STAT_LABELS[p] || gamePretty(p)).join(' · ') + ' · ' : '';
+      return pre + GAME_STAT_LABELS[last];
+    }
+    return parts.map((p) => GAME_STAT_LABELS[p] || gamePretty(p)).join(' · ');
+  }
+  function gameFmtValue(key, v) {
+    if (v === null || v === undefined) return '—';
+    if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+    if (typeof v === 'object') return JSON.stringify(v);
+    if (typeof v === 'number') {
+      const k = String(key || '').split('.').pop();
+      if (/^(kd|wlr|fkdr|bblr|win_rate|accuracy|bow_accuracy|melee_accuracy|kills_per_shot|headshots_per_kill)$/.test(k)) return fmtNum(v);
+      return Number.isInteger(v) ? fmtInt(v) : fmtNum(v);
+    }
+    const s = String(v);
+    return s === '' ? '—' : s;
+  }
+  function gameFlattenStats(obj, prefix, out, depth) {
+    out = out || {}; prefix = prefix || ''; depth = depth || 0;
+    if (depth > 7) return out;
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        const item = obj[i];
+        if (typeof item === 'number' && isFinite(item)) out[prefix ? prefix + '.' + i : String(i)] = item;
+        else if (item && typeof item === 'object') gameFlattenStats(item, prefix ? prefix + '.' + i : String(i), out, depth + 1);
+      }
+      return out;
+    }
+    if (!obj || typeof obj !== 'object') return out;
+    Object.keys(obj).forEach((k) => {
+      const v = obj[k];
+      const key = prefix ? prefix + '.' + k : k;
+      if (v === null || v === undefined || typeof v === 'boolean') return;
+      if (typeof v === 'number') { if (isFinite(v)) out[key] = v; }
+      else if (Array.isArray(v)) {
+        if (!v.length) return;
+        if (v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
+          v.forEach((item, i) => {
+            const ident = item.id !== undefined && item.id !== null ? String(item.id) : String(i);
+            const keys = Object.keys(item);
+            if (item.id !== undefined && keys.every((kk) => kk === 'id' || kk === 'value')) {
+              if (typeof item.value === 'number' && isFinite(item.value)) out[key + '.' + ident] = item.value;
+            } else {
+              const inner = {};
+              keys.forEach((kk) => { if (kk !== 'id') inner[kk] = item[kk]; });
+              gameFlattenStats(inner, key + '.' + ident, out, depth + 1);
+            }
+          });
+        } else {
+          v.forEach((item, i) => { if (typeof item === 'number' && isFinite(item)) out[key + '.' + i] = item; });
+        }
+      } else if (typeof v === 'object') gameFlattenStats(v, key, out, depth + 1);
+    });
+    return out;
+  }
+  function gameScalarEntries(obj) {
+    const out = [];
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return out;
+    Object.keys(obj).forEach((k) => {
+      const v = obj[k];
+      if (v === null || v === undefined) return;
+      if (typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean') out.push([k, v]);
+      else if (k === 'prefix' && v && typeof v === 'object' && Array.isArray(v.runs)) out.push([k, v.runs.map((r) => (r && r.text) || '').join('')]);
+    });
+    return out;
+  }
+  function gameScalarGrid(obj, skip) {
+    const skipSet = {};
+    (skip || []).forEach((k) => { skipSet[k] = 1; });
+    const rows = gameScalarEntries(obj).filter(([k]) => !skipSet[k]);
+    if (!rows.length) return '';
+    return '<div class="stat-grid">' + rows.map(([k, v]) =>
+      '<div class="stat-cell"><span class="sc-label">' + esc(gameStatLabel(k)) + '</span><span class="sc-value">' + esc(gameFmtValue(k, v)) + '</span></div>').join('') + '</div>';
+  }
+  function gameCountersHtml(counters) {
+    if (!Array.isArray(counters) || !counters.length) return '';
+    const rows = counters.filter((c) => c && c.id !== undefined && c.id !== null);
+    if (!rows.length) return '';
+    return '<div class="stat-grid" style="margin-top:8px">' + rows.map((c) =>
+      '<div class="stat-cell"><span class="sc-label">' + esc(gameStatLabel(String(c.id))) + '</span><span class="sc-value">' + esc(gameFmtValue(c.id, c.value)) + '</span></div>').join('') + '</div>';
+  }
+  function gameModesHtml(stats) {
+    const modes = Array.isArray(stats && stats.modes) ? stats.modes : [];
+    if (!modes.length) return '';
+    const cards = modes.map((m) => {
+      if (!m || typeof m !== 'object') return '';
+      const id = m.id !== undefined && m.id !== null ? String(m.id) : 'mode';
+      const grid = gameScalarGrid(m, ['id', 'counters']);
+      const counters = gameCountersHtml(m.counters);
+      const nested = gameNestedHtml(m, ['id', 'counters'], 1);
+      if (!grid && !counters && !nested) return '';
+      return '<div class="card"><h3>' + esc(gamePretty(id)) + '</h3>' + grid + counters + nested + '</div>';
+    }).filter(Boolean).join('');
+    return cards ? '<div class="quake-modes">' + cards + '</div>' : '';
+  }
+  function gameNestedHtml(obj, skip, depth) {
+    if (!obj || typeof obj !== 'object' || depth > 3) return '';
+    const skipSet = {};
+    (skip || []).forEach((k) => { skipSet[k] = 1; });
+    const parts = [];
+    Object.keys(obj).forEach((k) => {
+      if (skipSet[k]) return;
+      const v = obj[k];
+      if (!v || typeof v !== 'object') return;
+      if (Array.isArray(v)) {
+        if (!v.length) return;
+        if (v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
+          if (v.every((x) => x.id !== undefined && Object.keys(x).every((kk) => kk === 'id' || kk === 'value'))) {
+            parts.push('<div class="game-subsection"><h4>' + esc(gameStatLabel(k)) + '</h4>' + gameCountersHtml(v) + '</div>');
+          } else {
+            const items = v.map((item, i) => {
+              const title = item.id !== undefined && item.id !== null ? gamePretty(item.id) : ('#' + (i + 1));
+              const grid = gameScalarGrid(item, ['id']);
+              const inner = gameNestedHtml(item, ['id'], depth + 1);
+              if (!grid && !inner) return '';
+              return '<div class="card game-subcard"><h4>' + esc(title) + '</h4>' + grid + inner + '</div>';
+            }).filter(Boolean).join('');
+            if (items) parts.push('<div class="game-subsection"><h3>' + esc(gameStatLabel(k)) + '</h3><div class="quake-modes">' + items + '</div></div>');
+          }
+        } else if (v.every((x) => typeof x === 'string')) {
+          parts.push('<div class="game-subsection"><h4>' + esc(gameStatLabel(k)) + '</h4><div class="chips">' + v.map((x) => '<span class="chip">' + esc(x) + '</span>').join('') + '</div></div>');
+        }
+      } else {
+        const grid = gameScalarGrid(v, []);
+        const inner = gameNestedHtml(v, [], depth + 1);
+        if (grid || inner) parts.push('<div class="card game-subcard"><h3>' + esc(gameStatLabel(k)) + '</h3>' + grid + inner + '</div>');
+      }
+    });
+    return parts.join('');
+  }
+  function gameAllStatsHtml(stats, p) {
+    const top = gameScalarGrid(stats, ['modes']);
+    const modes = gameModesHtml(stats);
+    const nested = gameNestedHtml(stats, ['modes'], 0);
+    let html = '';
+    if (top) html += '<div class="stat-group"><h4>Overview</h4>' + top + '</div>';
+    if (modes) html += '<div class="stat-group"><h4>Modes</h4>' + modes + '</div>';
+    if (nested) html += '<div class="stat-group"><h4>Sections</h4>' + nested + '</div>';
+    if (!html) html = '<div class="empty">No stats returned for this game yet.</div>';
+    if (p && p.hypixelRaw) {
+      html += '<details class="game-raw"><summary>Raw Hypixel stats.' + esc((gameDef(p.game) || {}).label || p.game) + ' (from your API key)</summary>' +
+        '<pre class="json-pre">' + esc(JSON.stringify(p.hypixelRaw, null, 2)) + '</pre></details>';
+    }
+    return html + '<div class="muted small" style="margin-top:10px">' +
+      (p && p.partial
+        ? 'These are the fields Crafty.gg exposes without an API key. Add an optional Hypixel API key in <a href="#/settings">Settings</a> (or paste a browser-only key on this page) to also load the raw Hypixel <code>stats</code> object.'
+        : 'Every field Crafty.gg returned is shown above, plus the raw Hypixel object from your API key.') + '</div>';
+  }
+  function pickGameHeadline(stats) {
+    const picked = [];
+    const top = {};
+    if (stats && typeof stats === 'object' && !Array.isArray(stats)) {
+      Object.keys(stats).forEach((k) => { const v = stats[k]; if (typeof v === 'number' && isFinite(v)) top[k] = v; });
+    }
+    const add = (label, v) => { if (picked.length < 8 && typeof v === 'number' && isFinite(v)) picked.push([label, v]); };
+    GAME_HEADLINE_PRIORITY.forEach((k) => { if (Object.prototype.hasOwnProperty.call(top, k)) add(gameStatLabel(k), top[k]); });
+    Object.keys(top).forEach((k) => { if (picked.length < 8 && GAME_HEADLINE_PRIORITY.indexOf(k) === -1) add(gameStatLabel(k), top[k]); });
+    if (picked.length < 6 && stats && Array.isArray(stats.modes)) {
+      stats.modes.slice(0, 2).forEach((m) => {
+        if (!m || typeof m !== 'object') return;
+        ['wins', 'kills', 'kd', 'wlr', 'fkdr', 'games'].forEach((k) => {
+          if (picked.length < 8 && typeof m[k] === 'number') picked.push([gamePretty(m.id) + ' · ' + gameStatLabel(k), m[k]]);
+        });
+      });
+    }
+    return picked;
+  }
+  function gameTrackingHtml(history, flat, slug) {
+    const hist = (history || []).map((h) => (h && h.stats) ? h.stats : (h || {}));
+    const numericNow = {};
+    Object.keys(flat || {}).forEach((k) => { if (typeof flat[k] === 'number' && isFinite(flat[k])) numericNow[k] = flat[k]; });
+    const keySet = {};
+    Object.keys(numericNow).forEach((k) => { keySet[k] = 1; });
+    hist.forEach((h) => Object.keys(h || {}).forEach((k) => { if (typeof h[k] === 'number' && isFinite(h[k])) keySet[k] = 1; }));
+    const keys = Object.keys(keySet);
+    const prio = (k) => { const idx = GAME_HEADLINE_PRIORITY.indexOf(String(k).split('.').pop()); return idx === -1 ? 99 : idx; };
+    keys.sort((a, b) => (prio(a) - prio(b)) || gameStatLabel(a).localeCompare(gameStatLabel(b)));
+    if (!keys.length) return '<div class="empty">No numeric stats to track yet.</div>';
+    let stat = state.gameStat;
+    if (keys.indexOf(stat) === -1) stat = keys[0];
+    const series = (k) => hist.map((h) => Number((h || {})[k] || 0));
+    const vals = hist.length ? series(stat) : [qnum(numericNow, stat)];
+    const first = vals.length ? vals[0] : 0;
+    const latest = vals.length ? vals[vals.length - 1] : qnum(numericNow, stat);
+    const prev = vals.length > 1 ? vals[vals.length - 2] : null;
+    const delta = latest - first;
+    const lastDelta = prev === null ? null : latest - prev;
+    const fmtV = (n) => Number.isInteger(Number(n)) ? fmtInt(n) : fmtNum(n);
+    const sign = (n) => (n > 0 ? '+' : '') + fmtV(n);
+    const cls = (n) => (n > 0 ? 'up' : n < 0 ? 'down' : 'flat');
+    const options = keys.map((k) => '<option value="' + esc(k) + '"' + (k === stat ? ' selected' : '') + '>' + esc(gameStatLabel(k)) + '</option>').join('');
+    const snapCols = ['wins', 'kills', 'deaths', 'kd', 'coins', 'score', 'level', 'playtime'].filter((k) => keys.indexOf(k) !== -1).slice(0, 5);
+    const snapRows = hist.length ? hist.map((h, i) => {
+      const st = h || {};
+      const snapTs = (history[i] && history[i].ts) || null;
+      return '<tr><td>' + (snapTs ? new Date(Number(snapTs)).toLocaleString() : 'snapshot ' + (i + 1)) + '</td>' +
+        snapCols.map((k) => '<td>' + fmtV(Number(st[k] || 0)) + '</td>').join('') + '</tr>';
+    }).join('') : '';
+    const statRows = keys.map((k) => {
+      const vs = hist.length ? series(k) : [qnum(numericNow, k)];
+      const f = vs.length ? vs[0] : 0;
+      const l = vs.length ? vs[vs.length - 1] : 0;
+      const p = vs.length > 1 ? vs[vs.length - 2] : null;
+      const d = l - f;
+      const ld = p === null ? null : l - p;
+      return '<tr><td>' + esc(gameStatLabel(k)) + '</td><td>' + fmtV(f) + '</td><td>' + fmtV(l) + '</td>' +
+        '<td class="' + cls(d) + '">' + sign(d) + '</td><td class="' + (ld === null ? 'muted' : cls(ld)) + '">' + (ld === null ? '-' : sign(ld)) + '</td></tr>';
+    }).join('');
+    const prefsNote = (typeof window !== 'undefined' && window.PITTOOL_STATIC && !prefsEnabled())
+      ? '<div class="notice" style="margin-bottom:10px">Browser preferences are off, so snapshots cannot be saved in this browser. Enable them in <a href="#/settings">Settings</a> to keep tracking history.</div>'
+      : '';
+    return prefsNote +
+      '<div class="quake-track-top">' +
+        '<div class="quake-track-pick"><span class="muted small">Track stat:</span> ' +
+          '<select id="gameStatSelect" data-help="Choose ANY numeric stat returned for this game to chart over time (all modes, counters and nested stats are tracked).">' + options + '</select>' +
+        '</div>' +
+        '<div class="quake-track-now"><span class="muted small">' + esc(gameStatLabel(stat)) + '</span> <b>' + fmtV(latest) + '</b>' +
+          (prev === null ? '' : ' <span class="' + cls(lastDelta) + '">(' + sign(lastDelta) + ' last)</span>') +
+          ' <span class="muted small">first ' + fmtV(first) + ' &rarr; change <span class="' + cls(delta) + '">' + sign(delta) + '</span></span>' +
+        '</div>' +
+      '</div>' +
+      sparkline(vals, '#7cc4ff') +
+      '<div class="muted small" style="margin:6px 0 12px">' + hist.length + ' snapshot' + (hist.length === 1 ? '' : 's') + ' stored for this player. Every lookup / Refresh stores a new snapshot (latest 120 kept).</div>' +
+      (snapRows ? '<h4>Snapshots</h4><div class="table-wrap"><table class="lb"><thead><tr><th>Time</th>' + snapCols.map((k) => '<th>' + esc(gameStatLabel(k)) + '</th>').join('') + '</tr></thead><tbody>' + snapRows + '</tbody></table></div>' : '<div class="empty">No snapshots saved yet for this player.</div>') +
+      '<h4 style="margin-top:16px">Every ' + esc((gameDef(slug) || {}).label || 'game') + ' stat over time</h4>' +
+      '<div class="table-wrap quake-stat-table"><table class="lb"><thead><tr><th>Stat</th><th>First snapshot</th><th>Latest</th><th>Change</th><th>Last change</th></tr></thead><tbody>' + statRows + '</tbody></table></div>';
+  }
+  function gameKeyBoxHtml(slug) {
+    const def = gameDef(slug) || { label: 'Hypixel' };
+    const info = state.info || {};
+    const staticMode = !!info.static || !!window.PITTOOL_STATIC;
+    if (staticMode) {
+      return '<div class="card" style="margin-bottom:14px">' +
+        '<h3>🔑 Optional: Hypixel API key for the full raw ' + esc(def.label) + ' stats</h3>' +
+        '<p class="muted small">' + esc(def.label) + ' stats already work <b>without a key</b> via <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a>. Add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> to also see the raw Hypixel <code>stats</code> object for every game. It is stored <b>only in this browser</b> (<code>pt_hypixel_key</code>) and sent only to <code>api.hypixel.net</code>; clear it any time in <a href="#/settings">Settings</a>.</p>' +
+        '<form id="gameKeyForm" class="inline-form" autocomplete="off">' +
+          '<input id="gameKeyInput" type="password" placeholder="Paste your Hypixel API key (optional)" value="' + esc(browserHypixelKey()) + '" data-help="Optional free Hypixel API key. On static GitHub Pages it stays in this browser and is sent only to api.hypixel.net.">' +
+          '<button class="btn" type="submit" data-help="Save the optional key in this browser and reload with the full raw Hypixel stats.">Save key &amp; load full stats</button>' +
+        '</form><div id="gameKeyMsg"></div>' +
+      '</div>';
+    }
+    if (info.serverless) {
+      return '<div class="card" style="margin-bottom:14px"><h3>🔑 Optional: Hypixel API key for the full raw ' + esc(def.label) + ' stats</h3>' +
+        '<p class="muted small">' + esc(def.label) + ' works keylessly through Crafty.gg. For the complete raw Hypixel <code>stats</code> object, set the <code>HYPIXEL_API_KEY</code> Worker secret with <code>wrangler secret put HYPIXEL_API_KEY</code>.</p></div>';
+    }
+    return '<div class="card" style="margin-bottom:14px"><h3>🔑 Optional: Hypixel API key for the full raw ' + esc(def.label) + ' stats</h3>' +
+      '<p class="muted small">' + esc(def.label) + ' works keylessly through Crafty.gg. For the complete raw Hypixel <code>stats</code> object, add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> in <a href="#/settings">Settings</a>.</p></div>';
+  }
+  function wireGameKeyForm(app, slug, ident) {
+    const form = $('#gameKeyForm');
+    if (!form) return;
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const val = ($('#gameKeyInput') && $('#gameKeyInput').value || '').trim();
+      if (!val) { const m = $('#gameKeyMsg'); if (m) m.innerHTML = '<div class="error">Paste a Hypixel API key first.</div>'; return; }
+      saveBrowserHypixelKey(val);
+      renderGame(app, slug, ident);
+    };
+  }
+  function downloadGameJson(p, history) {
+    const blob = new Blob([JSON.stringify({ player: p, history: history || [] }, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (p.name || 'player') + '-' + (p.game || 'game') + '.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+  function gamePlayerCard(slug, p) {
+    const mode = state.displayMode;
+    const av = mode === 'names' ? avatarHtml(p.uuid, 'sm', false, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🆔' : '🕶️') + '</div>';
+    const nm = mode === 'names' ? esc(p.name || '?')
+      : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    return '<a class="player-card" href="' + esc(gameRoute(slug, p.uuid || p.name || '')) + '">' + av +
+      '<div class="pc-body"><div class="pc-name">' + nm + '</div>' +
+      '<div class="pc-meta">' + (p.ts ? 'last snapshot ' + timeAgo(p.ts) + ' ago' : 'tracked ' + esc((gameDef(slug) || {}).label || '') + ' player') + '</div></div></a>';
+  }
+  async function loadGameLeaderboard(el, slug) {
+    if (!el) return;
+    const board = state.gameBoard || '';
+    const page = Math.max(1, Number(state.gameBoardPage) || 1);
+    el.innerHTML = '<div class="spinner">Loading ' + esc((gameDef(slug) || {}).label || '') + ' leaderboard…</div>';
+    let res;
+    try { res = await api('/api/game/' + encodeURIComponent(slug) + '/leaderboard?board=' + encodeURIComponent(board) + '&page=' + page); }
+    catch (e) { res = { success: false, error: String(e) }; }
+    if (!res.success) {
+      el.innerHTML = '<div class="error">' + esc(res.error || 'Could not load leaderboard.') + '</div>';
+      return;
+    }
+    const boards = res.boards && res.boards.length ? res.boards : [{ id: res.board, stat: res.board.split('.').slice(1).join('.'), hypixelTitle: res.boardLabel }];
+    const active = res.board || board || boards[0].id;
+    state.gameBoard = active;
+    const players = res.players || [];
+    const total = Number(res.total || 0);
+    const maxPage = total ? Math.ceil(total / 50) : page;
+    const options = boards.map((b) => '<option value="' + esc(b.id) + '"' + (b.id === active ? ' selected' : '') + '>' + esc(b.hypixelTitle || gameStatLabel(b.stat || b.id.split('.').slice(1).join('.'))) + '</option>').join('');
+    const rows = players.map((p) => {
+      const nm = state.displayMode === 'names' ? esc(p.name)
+        : (state.displayMode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(6));
+      return '<tr>' +
+        '<td><b>#' + fmtInt(p.position) + '</b></td>' +
+        '<td><a href="' + esc(gameRoute(slug, p.uuid || p.name)) + '" data-help="Open ' + esc(p.name) + '\'s ' + esc((gameDef(slug) || {}).label || '') + ' stats and tracking.">' + nm + '</a>' + (p.rank ? ' <span class="muted small">' + esc(p.rank) + '</span>' : '') + '</td>' +
+        '<td><b>' + esc(gameFmtValue('value', p.value)) + '</b></td>' +
+        '<td>' + esc(p.guild || '') + '</td>' +
+        '<td>' + (p.networkLevel != null ? fmtNum(p.networkLevel) : '') + '</td>' +
+      '</tr>';
+    }).join('');
+    el.innerHTML =
+      '<div class="quake-lb-controls">' +
+        '<label class="muted small">Board: <select id="gameBoardSelect" data-help="Choose which ' + esc((gameDef(slug) || {}).label || '') + ' leaderboard to view (from Crafty.gg).">' + options + '</select></label>' +
+        '<span class="muted small">Page ' + fmtInt(page) + (total ? ' of ' + fmtInt(maxPage) : '') + ' · ' + fmtInt(total) + ' ranked players</span>' +
+        '<span class="quake-lb-btns">' +
+          '<button class="btn ghost sm" id="gameBoardPrev"' + (page <= 1 ? ' disabled' : '') + ' data-help="Load the previous page of this leaderboard.">← Prev</button>' +
+          '<button class="btn ghost sm" id="gameBoardNext"' + (page >= maxPage ? ' disabled' : '') + ' data-help="Load the next page of this leaderboard.">Next →</button>' +
+        '</span>' +
+      '</div>' +
+      (rows ? '<div class="table-wrap"><table class="lb quake-lb-table"><thead><tr><th>#</th><th>Player</th><th>' + esc(res.boardLabel || 'Value') + '</th><th>Guild</th><th>Network level</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+            : '<div class="empty">No players returned for this board page.</div>') +
+      '<div class="muted small" style="margin-top:8px">Source: <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a> leaderboards (keyless) · 50 players per page · click a player to open their stats + tracking.</div>';
+    const sel = $('#gameBoardSelect');
+    if (sel) sel.onchange = () => { state.gameBoard = sel.value; state.gameBoardPage = 1; loadGameLeaderboard(el, slug); };
+    const prev = $('#gameBoardPrev');
+    if (prev) prev.onclick = () => { state.gameBoardPage = Math.max(1, page - 1); loadGameLeaderboard(el, slug); };
+    const next = $('#gameBoardNext');
+    if (next) next.onclick = () => { state.gameBoardPage = Math.min(maxPage, page + 1); loadGameLeaderboard(el, slug); };
+  }
+
+  async function renderGame(app, slug, ident, query) {
+    slug = String(slug || '').trim().toLowerCase();
+    ident = String(ident || '').trim();
+    const def = gameDef(slug);
+    if (!def) { app.innerHTML = '<div class="card narrow"><h2>Unknown game</h2><p><a href="#/games">← All games</a></p></div>'; return; }
+    if (!state.info) { try { state.info = await api('/api/info'); } catch (e) { /* ignore */ } }
+    if (state.gameSlug !== slug) { state.gameSlug = slug; state.gameStat = null; state.gameBoard = null; state.gameBoardPage = 1; }
+    if (!ident) {
+      const qb = query && query.get('board');
+      if (qb) state.gameBoard = qb;
+      app.innerHTML =
+        '<section class="hero quake-hero">' +
+          '<h1>' + esc(def.icon) + ' <span>' + esc(def.label) + '</span> tracker</h1>' +
+          '<p>' + esc(def.desc) + ' <b>Keyless stats, leaderboards and global rankings come from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a></b> — no Hypixel key needed. Add an optional Hypixel key for the full raw Hypixel <code>stats</code> object. Every lookup is tracked over time with snapshots.</p>' +
+          '<form id="gameForm" class="hero-search" autocomplete="off">' +
+            '<input id="gameInput" type="text" placeholder="Enter a Minecraft username or UUID." aria-label="Minecraft username or UUID" data-help="Type the player whose ' + esc(def.label) + ' stats you want to see and track.">' +
+            '<button class="btn" type="submit" data-help="Look up this player\'s ' + esc(def.label) + ' stats (keyless Crafty.gg, plus full Hypixel raw stats when a key is set) and save a tracking snapshot.">Search ' + esc(def.label) + '</button>' +
+          '</form>' +
+        '</section>' +
+        '<div id="gameLanding"><div class="spinner">Loading ' + esc(def.label) + ' tracker…</div></div>';
+      $('#gameForm').onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#gameInput').value.trim();
+        if (q) { setGame(slug); location.hash = gameRoute(slug, q); }
+      };
+      let res = { success: false };
+      try { res = await api('/api/game/' + encodeURIComponent(slug)); } catch (e) { res = { success: false }; }
+      const boards = (res && res.boards) || [];
+      if (!state.gameBoard) state.gameBoard = (res && res.defaultBoard) || (boards[0] && boards[0].id) || '';
+      const recent = (res && res.recent) || [];
+      const localRecent = gameRecentList(slug);
+      const watch = gameWatchList(slug);
+      let html = '';
+      if (!state.info || (!state.info.hasKey && !state.info.demo && !(state.info.games && state.info.games.keyless))) {
+        html += gameKeyBoxHtml(slug);
+      } else if (!state.info.hasKey && !state.info.demo) {
+        html += gameKeyBoxHtml(slug);
+      }
+      html += '<div class="section-head"><h2>🏆 ' + esc(def.label) + ' leaderboards</h2><span class="muted small">Keyless boards from Crafty.gg — click a player to open their stats + tracking.</span></div>' +
+        '<div class="card" style="margin-bottom:16px"><div id="gameLeaderboard"><div class="spinner">Loading leaderboard…</div></div></div>';
+      if (watch.length) {
+        html += '<div class="section-head"><h2>⭐ Tracked ' + esc(def.label) + ' players</h2><span class="muted small">Saved in this browser (pt_game_watch).</span></div>' +
+          '<div class="player-grid">' + watch.map((p) => gamePlayerCard(slug, p)).join('') + '</div>' +
+          '<div class="tool-actions" style="margin:6px 0 14px">' + watch.map((p) => '<button class="btn ghost sm game-unwatch" data-uuid="' + esc(p.uuid) + '" data-help="Remove ' + esc(p.name || 'this player') + ' from your tracked ' + esc(def.label) + ' players.">Remove ' + esc(p.name || p.uuid) + '</button>').join('') + '</div>';
+      }
+      const rec = recent.length ? recent : localRecent;
+      if (rec.length) {
+        html += '<div class="section-head"><h2>🕘 Recent ' + esc(def.label) + ' lookups</h2><span class="muted small">Each lookup stores a snapshot so you can see gains over time.</span></div>' +
+          '<div class="player-grid">' + rec.map((p) => gamePlayerCard(slug, p)).join('') + '</div>';
+      }
+      html += '<div class="card" style="margin-top:16px">' +
+        '<h3>📖 How ' + esc(def.label) + ' tracking works</h3>' +
+        '<ul class="source-list">' +
+          '<li><b>Keyless (Crafty.gg):</b> player search, ' + esc(def.label) + ' stats, leaderboards and your global positions on each board come from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a>\'s public API.</li>' +
+          '<li><b>Optional Hypixel key:</b> adds the raw Hypixel <code>stats</code> object for this game (set it in Settings, as the <code>HYPIXEL_API_KEY</code> Worker secret, or as a browser-only key on static Pages). If the key fails, the page falls back to keyless Crafty.gg data.</li>' +
+          '<li><b>Tracking:</b> every lookup / Refresh stores a snapshot of every numeric field (including modes, counters and nested maps). Pick any stat to chart, see first → latest, change, last change, snapshot history and a table of every stat over time.</li>' +
+          '<li><b>Where snapshots live:</b> local server / Render = SQLite (<code>game_snapshots</code>); Cloudflare Worker = D1 (<code>game_snapshots</code>); static GitHub Pages = this browser\'s localStorage (<code>pt_game_snaps</code>).</li>' +
+        '</ul>' +
+      '</div>';
+      const el = $('#gameLanding');
+      if (el) el.innerHTML = html;
+      wireGameKeyForm(app, slug, '');
+      loadGameLeaderboard($('#gameLeaderboard'), slug);
+      $$('.game-unwatch').forEach((btn) => {
+        btn.onclick = () => {
+          const list = gameWatchList(slug).filter((x) => x.uuid !== btn.dataset.uuid);
+          try { const all = JSON.parse(prefGet('pt_game_watch', '{}')) || {}; all[slug] = list; prefSet('pt_game_watch', JSON.stringify(all)); } catch (e) { /* ignore */ }
+          renderGame(app, slug, '', query);
+        };
+      });
+      return;
+    }
+    const wantRefresh = !!state.refreshNext;
+    state.refreshNext = false;
+    app.innerHTML = '<div class="spinner">Loading ' + esc(def.label) + ' stats for ' + esc(ident) + '.</div>';
+    let res;
+    try { res = await api('/api/game/' + encodeURIComponent(slug) + '/' + encodeURIComponent(ident) + (wantRefresh ? '?refresh=1' : '')); }
+    catch (err) { res = { success: false, error: 'Could not reach the server: ' + err }; }
+    if (!res.success) {
+      app.innerHTML =
+        '<div class="card narrow">' +
+          '<h2>Couldn\'t load ' + esc(def.label) + ' stats for ' + esc(ident) + '</h2>' +
+          '<div class="error">' + esc(res.error || 'Unknown error') + '</div>' +
+          gameKeyBoxHtml(slug) +
+          '<div class="tool-actions" style="margin-top:12px">' +
+            '<button class="btn" id="gameRetry" data-help="Try loading this player\'s ' + esc(def.label) + ' stats again.">Retry</button>' +
+            '<a class="btn ghost" href="' + esc(gameRoute(slug, '')) + '" data-help="Back to the ' + esc(def.label) + ' tracker home.">' + esc(def.label) + ' home</a>' +
+            '<a class="btn ghost" href="#/players/' + encodeURIComponent(ident) + '" data-help="Open this player\'s Pit profile instead.">Pit profile</a>' +
+          '</div>' +
+        '</div>';
+      wireGameKeyForm(app, slug, ident);
+      const retry = $('#gameRetry');
+      if (retry) retry.onclick = () => renderGame(app, slug, ident);
+      return;
+    }
+    recordGameRecent(slug, res.data);
+    renderGameView(app, slug, res.data, res.history || []);
+  }
+
+  function renderGameView(app, slug, p, history) {
+    const def = gameDef(slug) || { label: slug, icon: '🎮' };
+    const raw = p.stats || {};
+    const flat = gameFlattenStats(raw);
+    const headline = pickGameHeadline(raw);
+    const rankings = p.rankings || [];
+    const hist = (history || []).map((h) => (h && h.stats) ? h.stats : (h || {}));
+    const firstTs = history && history.length ? history[0].ts : null;
+    const lastTs = history && history.length ? history[history.length - 1].ts : null;
+    const gmode = state.displayMode;
+    const nameHtml = gmode === 'names' ? esc(p.formattedName || p.name)
+      : (gmode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    const avatarBlock = gmode === 'names' ? avatarHtml(p.uuid, 'lg', p.isDemo, 96)
+      : '<div class="avatar lg demo">' + (gmode === 'tags' ? '🆔' : '🕶️') + '</div>';
+    const watched = isGameWatched(slug, p.uuid);
+    const sourceNotice = p.source === 'crafty+hypixel'
+      ? '<div class="notice">🔓 <b>Keyless stats + rankings from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a></b>, plus the raw Hypixel <code>stats</code> object from your API key.' + (p.warning ? ' <span class="bad">' + esc(p.warning) + '</span>' : '') + '</div>'
+      : (p.warning
+          ? '<div class="notice">🔓 <b>Keyless data from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a></b>. <span class="bad">' + esc(p.warning) + '</span></div>'
+          : '<div class="notice">🔓 <b>Keyless data from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a></b> — stats, global board positions and leaderboards. Add an optional Hypixel API key in <a href="#/settings">Settings</a> (or paste a browser-only key on the tracker home) for the full raw Hypixel <code>stats</code> object for this game.</div>');
+    const rankCard = rankings.length ? '<div class="card"><h3>🌍 Global ' + esc(def.label) + ' rankings</h3>' +
+      rankings.map((r) => '<div class="kv"><span>' + esc(gameStatLabel(r.stat || String(r.id || '').split('.').pop())) + '</span><b>#' + fmtInt(r.position) + ' <span class="muted small">of ' + fmtInt(r.out_of) + '</span></b></div>' +
+        '<div class="muted small" style="margin:-4px 0 6px">' + esc(gameFmtValue('value', r.value)) + (r.ahead != null ? ' · ' + esc(gameFmtValue('value', Math.max(0, Number(r.ahead) - Number(r.value)))) + ' behind the player ahead' : '') + '</div>').join('') +
+      '<div class="muted small">Global positions on Crafty.gg\'s ' + esc(def.label) + ' boards.</div></div>' : '';
+    const guildName = p.guild && typeof p.guild === 'object' ? (p.guild.name || '') : '';
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card profile-card">' +
+            '<div class="profile-top">' +
+              avatarBlock +
+              '<div>' +
+                '<div class="pname">' + nameHtml + '</div>' +
+                '<div class="pmeta">' + esc(def.icon + ' ' + def.label) + (p.rank ? ' · ' + esc(String(p.rank).replace(/_/g, ' ')) : '') + '</div>' +
+                '<div class="pmeta">🌐 Network level ' + (p.networkLevel != null ? fmtNum(p.networkLevel) : '—') + '</div>' +
+                (p.networkLevel == null && p.networkExp ? '<div class="pmeta">XP ' + fmtInt(p.networkExp) + '</div>' : '') +
+              '</div>' +
+            '</div>' +
+            '<div class="btn-row">' +
+              '<button class="btn ghost sm" id="gameRefresh" data-help="Fetch fresh ' + esc(def.label) + ' stats from Crafty.gg (and Hypixel if a key is set) and store a new tracking snapshot.">↻ Refresh</button>' +
+              '<button class="btn ghost sm" id="gameWatch" data-help="Add or remove this player from your tracked ' + esc(def.label) + ' players list (saved in this browser).">' + (watched ? '★ Tracked' : '☆ Track') + '</button>' +
+              '<button class="btn ghost sm" id="gameExport" data-help="Download this player\'s ' + esc(def.label) + ' stats and snapshot history as a JSON file.">⬇ JSON</button>' +
+              '<a class="btn ghost sm" href="#/players/' + encodeURIComponent(p.uuid) + '" data-help="Open this player\'s Pit profile (PitPanda stats, items, sessions).">🐼 Pit profile</a>' +
+              (slug !== 'quake' ? '<a class="btn ghost sm" href="#/quake/' + encodeURIComponent(p.uuid) + '" data-help="Open this player\'s Quakecraft tracker.">🔫 Quakecraft</a>' : '') +
+            '</div>' +
+            '<div class="muted small" style="margin-top:10px">Updated ' + timeAgo(p.updatedAt) + ' ago</div>' +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>Status &amp; source</h3>' +
+            '<div class="status-line"><span class="dot ' + (p.online ? 'on' : 'off') + '"></span>' + (p.online ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
+            '<div class="kv"><span>Last seen</span><b>' + ((p.lastSeen || p.lastLogout || p.lastLogin) ? timeAgo(p.lastSeen || p.lastLogout || p.lastLogin) + ' ago' : '-') + '</b></div>' +
+            '<div class="kv"><span>Network level</span><b>' + (p.networkLevel != null ? fmtNum(p.networkLevel) : '—') + '</b></div>' +
+            '<div class="kv"><span>Achievement points</span><b>' + fmtInt(p.achievementPoints || 0) + '</b></div>' +
+            '<div class="kv"><span>Karma</span><b>' + fmtInt(p.karma || 0) + '</b></div>' +
+            (guildName ? '<div class="kv"><span>Guild</span><b>' + esc(guildName) + '</b></div>' : '') +
+            '<div class="kv"><span>Source</span><b>' + (p.source === 'crafty+hypixel' ? 'Crafty.gg + Hypixel API key' : 'Crafty.gg (keyless)') + '</b></div>' +
+            (p.craftyUrl ? '<div class="kv"><span>Crafty.gg page</span><b><a href="' + esc(p.craftyUrl) + '" target="_blank" rel="noopener" data-help="Open this player\'s ' + esc(def.label) + ' page on Crafty.gg in a new tab (source of the keyless data).">Open ↗</a></b></div>' : '') +
+            '<div class="kv"><span>Snapshots stored</span><b>' + hist.length + '</b></div>' +
+            (firstTs ? '<div class="kv"><span>Tracking since</span><b>' + esc(new Date(Number(firstTs)).toLocaleDateString()) + '</b></div>' : '') +
+            (lastTs ? '<div class="kv"><span>Latest snapshot</span><b>' + timeAgo(lastTs) + ' ago</b></div>' : '') +
+          '</div>' +
+          rankCard +
+          '<div class="card">' +
+            '<h3>Snapshot source</h3>' +
+            '<div class="muted small">Every lookup and Refresh stores one snapshot of all numeric ' + esc(def.label) + ' stats (latest 120 kept). Re-open after playing to see the gains.</div>' +
+          '</div>' +
+        '</aside>' +
+        '<main class="main">' +
+          sourceNotice +
+          (p.hasPlayed === false ? '<div class="notice">This player has no ' + esc(def.label) + ' stats yet (never played). All values below are zeros.</div>' : '') +
+          (headline.length ? '<div class="stat-strip">' + headline.map((pair) => miniStat(pair[0], Number.isInteger(pair[1]) ? fmtInt(pair[1]) : fmtNum(pair[1]))).join('') + '</div>' : '') +
+          (gameModesHtml(raw) || '') +
+          '<div class="card">' +
+            '<h3>📈 Stat tracking — every ' + esc(def.label) + ' stat</h3>' +
+            gameTrackingHtml(history, flat, slug) +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>📊 ALL ' + esc(def.label) + ' stats <span class="muted small">(Crafty.gg' + (p.hypixelRaw ? ' + raw Hypixel' : ' keyless') + ')</span></h3>' +
+            gameAllStatsHtml(raw, p) +
+          '</div>' +
+        '</main>' +
+      '</div>';
+
+    const refresh = $('#gameRefresh');
+    if (refresh) refresh.onclick = () => { state.refreshNext = true; renderGame(app, slug, p.uuid || p.name); };
+    const watch = $('#gameWatch');
+    if (watch) watch.onclick = () => {
+      const nowWatched = toggleGameWatch(slug, p);
+      watch.textContent = nowWatched ? '★ Tracked' : '☆ Track';
+    };
+    const exp = $('#gameExport');
+    if (exp) exp.onclick = () => downloadGameJson(p, history);
+    const sel = $('#gameStatSelect');
+    if (sel) sel.onchange = () => {
+      state.gameStat = sel.value;
+      renderGameView(app, slug, p, history);
+    };
+  }
+
+  function renderGamesIndex(app) {
+    const cards = GAME_DEFS.map((g) => {
+      const route = gameRoute(g.slug, '');
+      return '<a class="game-card game-index-card" href="' + esc(route) + '" data-help="Open the ' + esc(g.label) + ' tracker: ' + esc(g.desc) + '">' +
+        '<div class="gc-icon">' + esc(g.icon) + '</div>' +
+        '<div><b>' + esc(g.label) + '</b><span>' + esc(g.desc) + '</span></div>' +
+        '<span class="gc-go">Open →</span>' +
+      '</a>';
+    }).join('');
+    app.innerHTML =
+      '<section class="hero quake-hero">' +
+        '<h1>🎮 <span>All Hypixel games</span> in one place</h1>' +
+        '<p>Pick any Hypixel game. <b>Keyless stats, leaderboards and global rankings come from <a href="https://crafty.gg/hypixel" target="_blank" rel="noopener">Crafty.gg</a></b> — no Hypixel API key needed. Pit and Quakecraft keep their dedicated trackers (Pit includes items, prices, mystics and item tracking). Add an optional Hypixel API key for the complete raw Hypixel stats object for any game.</p>' +
+        '<form id="gamesFilterForm" class="hero-search" autocomplete="off">' +
+          '<input id="gamesFilter" type="text" placeholder="Filter games (e.g. bed, sky, duels, arcade)…" aria-label="Filter games" data-help="Type to filter the list of Hypixel games.">' +
+        '</form>' +
+      '</section>' +
+      '<div class="games-grid" id="gamesGrid">' + cards + '</div>';
+    const inp = $('#gamesFilter');
+    if (inp) inp.addEventListener('input', () => {
+      const q = inp.value.trim().toLowerCase();
+      $$('#gamesGrid .game-index-card').forEach((el) => {
+        el.style.display = !q || el.textContent.toLowerCase().indexOf(q) !== -1 ? '' : 'none';
+      });
+    });
+  }
+
   /* ---------------- Home ---------------- */
   async function renderHome(app) {
     app.innerHTML =
@@ -1547,6 +2230,7 @@
           '<div class="gc-icon">🔫</div><div><b>Quakecraft</b><span>Quakecraft tracker: ALL stats (solo, teams, tournament, headshots, accuracy, kills, distance, coins, votes, cosmetics) + snapshot tracking.</span></div><span class="gc-go">Open Quakecraft →</span>' +
         '</a>' +
       '</div>' +
+      '<div class="games-cta"><a class="btn ghost" href="#/games" data-help="Browse every Hypixel game tracker: Bed Wars, SkyWars, Duels, Murder Mystery, Build Battle, UHC, Arcade, TNT Games, Warlords, Wool Wars, Paintball, Turbo Kart Racers and more — all keyless via Crafty.gg.">🎮 Browse all 25 Hypixel games →</a></div>' +
       '<div id="homeContent"><div class="spinner">Loading…</div></div>';
 
     const heroForm = $('#heroSearch');
@@ -1582,16 +2266,16 @@
     let html = '';
     if (info.static) {
       html += '<div class="notice">🌐 <b>GitHub Pages static version.</b> Live PitPanda player data, global leaderboards, similar items, skin history (Crafty.gg), price check, currency table, enchant guide, seed tools and the offline slime finder all work here. ' +
-              'Quakecraft works here too <b>keyless via Crafty.gg</b> (stats, 8 leaderboards, global rankings) — paste an optional Hypixel API key on the Quakecraft page / Settings for the full raw stats. ' +
+              '<b>Every Hypixel game</b> (Bed Wars, SkyWars, Duels, Murder Mystery, Build Battle, UHC, Arcade, Quakecraft and more) works <b>keyless via Crafty.gg</b> — stats, leaderboards and global rankings. Paste an optional Hypixel API key on a game page / Settings for the full raw stats. ' +
               'Local-only features (item tracking/passports, local cache, inventory-wide global search) need the Python server — run <code>python server.py</code> locally.</div>';
     } else if (info.serverless) {
-      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed. Quakecraft stats, leaderboards and rankings work keylessly via Crafty.gg (optional <code>HYPIXEL_API_KEY</code> secret for full raw stats).</div>';
+      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed. <b>Every Hypixel game</b> works keylessly via Crafty.gg (optional <code>HYPIXEL_API_KEY</code> secret for full raw stats).</div>';
     } else if (!info.hasKey && !info.demo) {
-      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live Pit players and the full raw Quakecraft stats — ' +
-              'Quakecraft already works keylessly via Crafty.gg, or restart the server with <code>--demo</code> to explore with sample data.</div>';
+      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live Pit players and the full raw Hypixel stats for any game — ' +
+              'every game already works keylessly via Crafty.gg, or restart the server with <code>--demo</code> to explore with sample data.</div>';
     } else if (info.demo) {
-      html += '<div class="notice">Demo mode is on — sample players are loaded so you can click around without an API key. ' +
-              'Add a key in <a href="#/settings">Settings</a> to look up real players. Quakecraft demo players: ' +
+      html += '<div class="notice">Demo mode is on — sample Pit players are loaded so you can click around without an API key. ' +
+              'Add a key in <a href="#/settings">Settings</a> to look up real Pit players; all other games work keylessly via Crafty.gg. Quakecraft demo players: ' +
               ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) => '<a href="#/quake/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '.</div>';
     }
     html += '<div class="section-head"><h2>Recent lookups</h2><button class="btn ghost sm" id="randomBtn">🎲 Random cached player</button></div>';
@@ -4522,11 +5206,11 @@
     const keySection = noKeyHosting
       ? (info.static
           ? '<div class="notice">🌐 Static GitHub Pages version — Pit data comes from PitPanda\'s public API (no key needed). Quakecraft stats, leaderboards and global rankings come <b>keyless from Crafty.gg</b> (no key needed). Optionally paste a Hypixel API key kept only in this browser (below) for the full raw <code>stats.Quake</code> fields. Saving a server-wide key needs the local Python server.</div>' +
-            '<h3>Hypixel API key (browser only — optional full Quakecraft stats on static Pages)</h3>' +
-            '<p class="muted small">Stored in <code>localStorage</code> as <code>pt_hypixel_key</code> (only if browser preferences are on) and sent only to <code>api.hypixel.net</code> when you look up Quakecraft stats. Without it, Quakecraft uses keyless Crafty.gg data.</p>' +
+            '<h3>Hypixel API key (browser only - optional full raw stats for all games on static Pages)</h3>' +
+            '<p class="muted small">Stored in <code>localStorage</code> as <code>pt_hypixel_key</code> (only if browser preferences are on) and sent only to <code>api.hypixel.net</code> when you look up a game. Without it, every game uses keyless Crafty.gg data.</p>' +
             '<form id="quakeKeySettingsForm" class="inline-form" autocomplete="off">' +
-              '<input id="quakeKeySettingsInput" type="password" placeholder="Paste your Hypixel API key (optional)" value="' + esc(browserHypixelKey()) + '" data-help="Optional Hypixel API key stored only in this browser for the full Quakecraft stats on the static GitHub Pages version.">' +
-              '<button class="btn" type="submit" data-help="Save this optional browser-only Hypixel API key for full Quakecraft stats.">Save browser key</button>' +
+              '<input id="quakeKeySettingsInput" type="password" placeholder="Paste your Hypixel API key (optional)" value="' + esc(browserHypixelKey()) + '" data-help="Optional Hypixel API key stored only in this browser for the full raw Hypixel stats on the static GitHub Pages version.">' +
+              '<button class="btn" type="submit" data-help="Save this optional browser-only Hypixel API key for full raw Hypixel stats.">Save browser key</button>' +
               '<button class="btn ghost" type="button" id="quakeKeyClear" data-help="Remove the browser-only Hypixel API key from this browser.">Clear browser key</button>' +
             '</form>' +
             '<div id="quakeKeySettingsMsg"></div>'
@@ -4558,11 +5242,10 @@
         '<p class="muted small">This site can save a few preferences in <b>your browser\'s localStorage</b> so they persist between visits. Nothing is sent to the server. Stored items:</p>' +
         '<ul class="source-list">' +
           '<li><code>pt_display_mode</code> — your Display mode choice (Names / Tags / Obscure). Current: <b>' + esc(state.displayMode) + '</b></li>' +
-          '<li><code>pt_game</code> — the selected Hypixel game (Pit or Quakecraft). Current: <b>' + esc(state.game === 'quake' ? 'Quakecraft' : 'Pit') + '</b></li>' +
-          '<li><code>pt_quake_watch</code> — your tracked Quakecraft players list (quick links).</li>' +
-          '<li><code>pt_quake_recent</code> — your recent Quakecraft lookups (and autocomplete suggestions in Quakecraft mode).</li>' +
-          '<li><code>pt_quake_snaps</code> — Quakecraft stat snapshots for tracking (static GitHub Pages version only; the server/Worker keeps them in SQLite/D1).</li>' +
-          '<li><code>pt_hypixel_key</code> — optional Hypixel API key kept only in this browser for Quakecraft lookups on the static GitHub Pages version. It is sent only to <code>api.hypixel.net</code>.</li>' +
+          '<li><code>pt_game</code> — the selected Hypixel game (Pit, Quakecraft, Bed Wars, SkyWars, … or Network). Current: <b>' + esc((gameDef(state.game) || {}).label || state.game) + '</b></li>' +
+          '<li><code>pt_quake_watch</code>, <code>pt_quake_recent</code>, <code>pt_quake_snaps</code> — Quakecraft tracked players, recent lookups and stat snapshots (snapshots are localStorage on static GitHub Pages; server/Worker keeps them in SQLite/D1).</li>' +
+          '<li><code>pt_game_watch</code>, <code>pt_game_recent</code>, <code>pt_game_snaps</code> — tracked players, recent lookups and stat snapshots for every other Hypixel game (per game).</li>' +
+          '<li><code>pt_hypixel_key</code> — optional Hypixel API key kept only in this browser for the full raw Hypixel stats on the static GitHub Pages version. It is sent only to <code>api.hypixel.net</code>.</li>' +
           '<li><code>pt_tools</code> — Seed Tools inputs (seed, platform/version, dimension, x, z, zoom).</li>' +
           '<li><code>pt_favorites</code>, <code>pt_recent_players</code>, <code>pt_home_lbs</code>, <code>pt_search_mode</code> — Players hub favorites/recents, home leaderboard picks and the top-bar search type.</li>' +
           '<li><code>pt_prefs_enabled</code> — whether storing preferences is allowed (<b>' + (prefsEnabled() ? 'on' : 'off') + '</b>).</li>' +
@@ -4579,7 +5262,7 @@
         '<h3>Data Sources</h3>' +
         '<ul class="source-list">' +
           '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached Pit player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
-          '<li><b class="ok">Crafty.gg public API</b> — keyless Quakecraft stats (solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak), Quakecraft leaderboards (8 boards) and global Quakecraft rankings. No key needed.</li>' +
+          '<li><b class="ok">Crafty.gg public API</b> — keyless stats for <b>every Hypixel game</b> (Bed Wars, SkyWars, Duels, Murder Mystery, Build Battle, UHC, Speed UHC, Mega Walls, Blitz, TNT Games, Cops and Crims, Smash Heroes, Warlords, Wool Wars, Arcade, Arena Brawl, Paintball, Quakecraft, Turbo Kart Racers, VampireZ, Walls, Crazy Walls, SkyClash, Pit + Network), leaderboards for every game and global rankings. No key needed.</li>' +
           (info.serverless ? '<li><b class="ok">Cloudflare D1</b> — item tracking, item events, snapshots, Quakecraft snapshots, leaderboard cache and presence sessions.</li>' : '') +
           '<li><b>Hypixel API</b> — live Pit data (inventories, loadout, item tracking, online status); optional for the complete raw Quakecraft <code>stats.Quake</code> fields (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills).</li>' +
           '<li><b>Mojang API</b> — username → UUID resolution.</li>' +
@@ -5148,7 +5831,7 @@
   }
 
   function updateNav(path) {
-    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path.startsWith('/quake') ? '/quake' : path;
+    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path.startsWith('/quake') ? '/quake' : path.startsWith('/game') ? '/games' : path;
     $$('.nav a').forEach((a) => {
       const target = a.getAttribute('data-nav');
       a.classList.toggle('active', target === navPath || (target === '/' && navPath === '/'));
@@ -5166,6 +5849,10 @@
     state.avatarSeq = 0;
     if (path === '/quake' || path.indexOf('/quake/') === 0) setGame('quake');
     else if (path === '/' || path === '' || path === '/players' || path.indexOf('/players/') === 0) setGame('pit');
+    else if (path.indexOf('/game/') === 0) {
+      const gs = path.slice('/game/'.length).split('/')[0].toLowerCase();
+      if (gameDef(gs)) setGame(gs);
+    }
     updateNav(path);
     updateModeBar();
     window.scrollTo(0, 0);
@@ -5174,10 +5861,18 @@
       await renderHome(app);
     } else if (path === '/players') {
       await renderPlayersHub(app, parsed.query);
+    } else if (path === '/games' || path === '/game') {
+      renderGamesIndex(app);
     } else if (path === '/quake') {
       await renderQuake(app, (parsed.query.get('q') || '').trim(), parsed.query);
     } else if (path.indexOf('/quake/') === 0) {
       await renderQuake(app, decodeURIComponent(path.slice('/quake/'.length)));
+    } else if (path.indexOf('/game/') === 0) {
+      const rest = path.slice('/game/'.length);
+      const slash = rest.indexOf('/');
+      const slug = decodeURIComponent(slash === -1 ? rest : rest.slice(0, slash)).trim().toLowerCase();
+      const ident = slash === -1 ? '' : decodeURIComponent(rest.slice(slash + 1));
+      await renderGame(app, slug, ident, parsed.query);
     } else if (path === '/wrapped') {
       await renderWrapped(app, parsed.query);
     } else if (path.indexOf('/players/') === 0) {
@@ -5220,6 +5915,12 @@
     let items = [];
     let active = -1;
     const hide = () => { list.style.display = 'none'; list.innerHTML = ''; items = []; active = -1; };
+    const acTarget = (p) => {
+      const ident = p.uuid || p.name || p.ign;
+      if (state.game === 'pit') return '#/players/' + encodeURIComponent(ident);
+      if (state.game === 'quake') return '#/quake/' + encodeURIComponent(ident);
+      return '#/game/' + state.game + '/' + encodeURIComponent(ident);
+    };
     const show = () => {
       if (!items.length) { hide(); return; }
       list.innerHTML = items.map((p, i) =>
@@ -5231,7 +5932,7 @@
           const p = items[Number(el.dataset.i)];
           input.value = '';
           hide();
-          location.hash = (state.game === 'quake' ? '#/quake/' : '#/players/') + encodeURIComponent(p.uuid || p.name || p.ign);
+          location.hash = acTarget(p);
         };
       });
     };
@@ -5240,9 +5941,10 @@
       const q = input.value.trim();
       if (!q) { hide(); return; }
       timer = setTimeout(async () => {
-        if (state.game === 'quake') {
+        if (state.game !== 'pit') {
           const ql = q.toLowerCase();
-          items = quakeRecentList().filter((p) => String(p.name || '').toLowerCase().indexOf(ql) !== -1 || String(p.uuid || '').toLowerCase().indexOf(ql) !== -1)
+          const src = state.game === 'quake' ? quakeRecentList() : gameRecentList(state.game);
+          items = src.filter((p) => String(p.name || '').toLowerCase().indexOf(ql) !== -1 || String(p.uuid || '').toLowerCase().indexOf(ql) !== -1)
             .slice(0, 8).map((p) => ({ uuid: p.uuid, name: p.name, formattedName: p.name }));
           active = -1;
           show();
@@ -5271,7 +5973,7 @@
         const p = items[active];
         input.value = '';
         hide();
-        location.hash = (state.game === 'quake' ? '#/quake/' : '#/players/') + encodeURIComponent(p.uuid || p.name || p.ign);
+        location.hash = acTarget(p);
       } else if (e.key === 'Escape') { hide(); }
     });
     input.addEventListener('blur', () => setTimeout(hide, 160));
@@ -5286,27 +5988,32 @@
         const modeEl = $('#searchMode');
         const mode = (modeEl && modeEl.value) || 'all';
         if (!q) return;
-        if (state.game === 'quake' && (mode === 'all' || mode === 'players')) {
-          location.hash = '#/quake/' + encodeURIComponent(q);
+        if (state.game !== 'pit' && (mode === 'all' || mode === 'players')) {
+          location.hash = gameRoute(state.game, q);
           return;
         }
         location.hash = '#/search?q=' + encodeURIComponent(q) + (mode !== 'all' ? '&mode=' + encodeURIComponent(mode) : '');
       };
     }
+    populateGameSelect();
     const gs = $('#gameSelect');
     if (gs) {
       gs.value = state.game;
       gs.addEventListener('change', () => {
         const prev = state.game;
-        setGame(gs.value);
-        if (prev === state.game) return;
         const parsed = parseHash();
         const p = parsed.path;
         let ident = '';
         if (p.indexOf('/players/') === 0) ident = decodeURIComponent(p.slice('/players/'.length));
         else if (p.indexOf('/quake/') === 0) ident = decodeURIComponent(p.slice('/quake/'.length));
-        if (state.game === 'quake') location.hash = ident ? '#/quake/' + encodeURIComponent(ident) : '#/quake';
-        else location.hash = ident ? '#/players/' + encodeURIComponent(ident) : '#/';
+        else if (p.indexOf('/game/') === 0) {
+          const rest = p.slice('/game/'.length);
+          const slash = rest.indexOf('/');
+          if (slash !== -1) ident = decodeURIComponent(rest.slice(slash + 1));
+        }
+        setGame(gs.value);
+        if (prev === state.game) return;
+        location.hash = gameRoute(state.game, ident);
       });
     }
     setGame(state.game);
@@ -5362,7 +6069,7 @@
     window.addEventListener('hashchange', route);
     await loadItemCssIndex();
     loadPriceData(); // background: lets item hover tooltips + cards show prices immediately
-    if (state.game === 'quake' && (!location.hash || location.hash === '#' || location.hash === '#/')) location.hash = '#/quake';
+    if (state.game !== 'pit' && (!location.hash || location.hash === '#' || location.hash === '#/')) location.hash = gameRoute(state.game, '');
     route();
   }
 

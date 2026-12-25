@@ -756,12 +756,294 @@
     }
   }
 
+  /* ---------------- Generic Hypixel games (keyless Crafty.gg, optional browser key) ---------------- */
+  const GAME_TYPE_MAP = {
+    bedwars: 'Bedwars', skywars: 'SkyWars', duels: 'Duels', murder_mystery: 'MurderMystery',
+    build_battle: 'BuildBattle', uhc: 'UHC', speed_uhc: 'SpeedUHC', mega_walls: 'Walls3',
+    blitz: 'HungerGames', tnt: 'TNTGames', cops_and_crims: 'MCGO', smash: 'SuperSmash',
+    warlords: 'Battleground', wool: 'WoolGames', pit: 'Pit', arcade: 'Arcade',
+    arena: 'Arena', paintball: 'Paintball', quake: 'Quake', tkr: 'GingerBread',
+    vampirez: 'VampireZ', walls: 'Walls', crazy_walls: 'TrueCombat', skyclash: 'SkyClash',
+    network: null
+  };
+  const GAME_DEFAULT_BOARDS = {
+    bedwars: 'bedwars.star', skywars: 'skywars.level', duels: 'duels.wins',
+    murder_mystery: 'murder_mystery.wins', build_battle: 'build_battle.score', uhc: 'uhc.score',
+    speed_uhc: 'speed_uhc.score', mega_walls: 'mega_walls.wins', blitz: 'blitz.kills',
+    tnt: 'tnt.wins', cops_and_crims: 'cops_and_crims.score', smash: 'smash.level',
+    warlords: 'warlords.wins', wool: 'wool.level', pit: 'pit.prestige', arcade: 'arcade.wins',
+    arena: 'arena.wins', paintball: 'paintball.kills', quake: 'quake.kills',
+    tkr: 'tkr.gold_trophies', vampirez: 'vampirez.wins', walls: 'walls.wins',
+    crazy_walls: 'crazy_walls.wins', skyclash: 'skyclash.wins', network: 'network.network_level'
+  };
+  const craftyMem = new Map();
+  let craftyScopes = null;
+  let craftyScopesTs = 0;
+  async function craftyGetCached(path, ttlMs) {
+    const nowTs = now();
+    const hit = craftyMem.get(path);
+    if (hit && nowTs - hit.ts < (ttlMs || 300000)) return hit.data;
+    try {
+      const data = await craftyGet(path);
+      craftyMem.set(path, { ts: nowTs, data });
+      if (craftyMem.size > 200) { const keys = Array.from(craftyMem.keys()).slice(0, 50); keys.forEach((k) => craftyMem.delete(k)); }
+      return data;
+    } catch (e) {
+      if (hit) return hit.data;
+      throw e;
+    }
+  }
+  function flattenGameStats(obj, prefix, out, depth) {
+    out = out || {}; prefix = prefix || ''; depth = depth || 0;
+    if (depth > 7) return out;
+    if (Array.isArray(obj)) {
+      for (let i = 0; i < obj.length; i++) {
+        const item = obj[i];
+        if (typeof item === 'number' && isFinite(item)) out[prefix ? prefix + '.' + i : String(i)] = item;
+        else if (item && typeof item === 'object') flattenGameStats(item, prefix ? prefix + '.' + i : String(i), out, depth + 1);
+      }
+      return out;
+    }
+    if (!obj || typeof obj !== 'object') return out;
+    Object.keys(obj).forEach((k) => {
+      const v = obj[k];
+      const key = prefix ? prefix + '.' + k : k;
+      if (v === null || v === undefined || typeof v === 'boolean') return;
+      if (typeof v === 'number') { if (isFinite(v)) out[key] = v; }
+      else if (Array.isArray(v)) {
+        if (!v.length) return;
+        if (v.every((x) => x && typeof x === 'object' && !Array.isArray(x))) {
+          v.forEach((item, i) => {
+            const ident = item.id !== undefined && item.id !== null ? String(item.id) : String(i);
+            const keys = Object.keys(item);
+            if (item.id !== undefined && keys.every((kk) => kk === 'id' || kk === 'value')) {
+              if (typeof item.value === 'number' && isFinite(item.value)) out[key + '.' + ident] = item.value;
+            } else {
+              const inner = {};
+              keys.forEach((kk) => { if (kk !== 'id') inner[kk] = item[kk]; });
+              flattenGameStats(inner, key + '.' + ident, out, depth + 1);
+            }
+          });
+        } else {
+          v.forEach((item, i) => { if (typeof item === 'number' && isFinite(item)) out[key + '.' + i] = item; });
+        }
+      } else if (typeof v === 'object') flattenGameStats(v, key, out, depth + 1);
+    });
+    return out;
+  }
+  function prettifyStatLabel(stat) {
+    return String(stat || '').replace(/_/g, ' ').trim().replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  async function getStaticScopes() {
+    const nowTs = now();
+    if (craftyScopes && nowTs - craftyScopesTs < 6 * 3600 * 1000) return craftyScopes;
+    try {
+      const j = await craftyGetCached('/hypixel/boards', 6 * 3600 * 1000);
+      const scopes = (j && j.data && j.data.scopes) || [];
+      if (scopes.length) { craftyScopes = scopes; craftyScopesTs = nowTs; return scopes; }
+    } catch (e) { /* fall back */ }
+    return Object.keys(GAME_DEFAULT_BOARDS).map((slug) => {
+      const def = GAME_DEFAULT_BOARDS[slug];
+      const stat = def.indexOf('.') !== -1 ? def.split('.').slice(1).join('.') : def;
+      return { scope: slug, default_board: def, boards: [{ id: def, scope: slug, stat: stat, kind: 'count', source: 'crafty', has_value: true }] };
+    });
+  }
+  async function staticGames() {
+    const scopes = await getStaticScopes();
+    const out = [];
+    const seen = {};
+    scopes.forEach((s) => {
+      const slug = s.scope;
+      if (!GAME_DEFAULT_BOARDS[slug]) return;
+      const boards = (s.boards || []).filter((b) => b && b.has_value).map((b) => ({
+        id: b.id, stat: b.stat, kind: b.kind, source: b.source, hypixelTitle: b.hypixel_title, hasValue: true
+      }));
+      if (!boards.length) {
+        const def = GAME_DEFAULT_BOARDS[slug];
+        boards.push({ id: def, stat: def.split('.').slice(1).join('.'), kind: 'count', source: 'crafty', hypixelTitle: null, hasValue: true });
+      }
+      const defaultBoard = boards.some((b) => b.id === s.default_board) ? s.default_board : boards[0].id;
+      out.push({ slug: slug, scope: slug, defaultBoard: defaultBoard, boards: boards });
+      seen[slug] = 1;
+    });
+    Object.keys(GAME_DEFAULT_BOARDS).forEach((slug) => {
+      if (seen[slug]) return;
+      const def = GAME_DEFAULT_BOARDS[slug];
+      out.push({ slug: slug, scope: slug, defaultBoard: def, boards: [{ id: def, stat: def.split('.').slice(1).join('.'), kind: 'count', source: 'crafty', hypixelTitle: null, hasValue: true }] });
+    });
+    return { success: true, games: out, source: 'crafty.gg' };
+  }
+  function gameSnaps(uuidKey) {
+    if (!prefsOn()) return [];
+    try {
+      const all = JSON.parse(localStorage.getItem('pt_game_snaps') || '{}') || {};
+      return Array.isArray(all[uuidKey]) ? all[uuidKey] : [];
+    } catch (e) { return []; }
+  }
+  function gameRecent(slug) {
+    if (!prefsOn()) return [];
+    try {
+      const all = JSON.parse(localStorage.getItem('pt_game_recent') || '{}') || {};
+      return Array.isArray(all[slug]) ? all[slug] : [];
+    } catch (e) { return []; }
+  }
+  async function craftyGameRankings(uuid, scope) {
+    try {
+      const resp = await craftyGetCached('/players/' + encodeURIComponent(uuid) + '/hypixel/leaderboards', 300000);
+      const out = [];
+      ((resp && resp.data && resp.data.boards) || []).forEach((row) => {
+        const b = (row && row.board) || {};
+        if (b.scope !== scope || row.value === null || row.value === undefined) return;
+        out.push({ id: b.id, stat: b.stat, value: row.value, position: row.position, out_of: row.out_of, ahead: row.ahead });
+      });
+      return out;
+    } catch (e) { return []; }
+  }
+  async function staticGamePlayer(slug, ident) {
+    ident = String(ident || '').trim();
+    if (!GAME_DEFAULT_BOARDS[slug]) return { success: false, error: 'Unknown Hypixel game ' + slug + '.' };
+    if (!ident) {
+      const gs = await staticGames();
+      const info = gs.games.find((g) => g.slug === slug) || { slug: slug, defaultBoard: GAME_DEFAULT_BOARDS[slug], boards: [] };
+      return { success: true, game: slug, recent: gameRecent(slug), boards: info.boards, defaultBoard: info.defaultBoard, source: 'crafty.gg' };
+    }
+    let prof;
+    try { prof = await craftyGetCached('/players/' + encodeURIComponent(ident), 300000); }
+    catch (e) {
+      const msg = (e && e.message) ? e.message : String(e);
+      if (e && (e.status === 400 || e.status === 404)) return { success: false, error: 'Player ' + ident + ' was not found on Crafty.gg.' };
+      return { success: false, error: 'Could not reach Crafty.gg: ' + msg };
+    }
+    const pd = (prof && prof.data) || {};
+    if (!pd.uuid) return { success: false, error: 'Player ' + ident + ' was not found on Crafty.gg.' };
+    const uuid = dashUuid(pd.uuid);
+    const name = pd.username || ident;
+    let gd = {}, hd = {}, stats = {};
+    if (slug === 'network') {
+      try {
+        const hyp = await craftyGetCached('/players/' + encodeURIComponent(uuid) + '/hypixel', 300000);
+        hd = (hyp && hyp.data) || {};
+      } catch (e) { return { success: false, error: 'Crafty.gg Hypixel profile lookup failed: ' + ((e && e.message) || e) }; }
+      stats = hd;
+    } else {
+      try {
+        const game = await craftyGetCached('/players/' + encodeURIComponent(uuid) + '/hypixel/games/' + encodeURIComponent(slug), 300000);
+        gd = (game && game.data) || {};
+      } catch (e) {
+        const msg = (e && e.message) ? e.message : String(e);
+        if (e && e.status === 404) return { success: false, error: 'Crafty.gg has no ' + slug + ' stats for this player.' };
+        return { success: false, error: 'Crafty.gg ' + slug + ' lookup failed: ' + msg };
+      }
+      stats = (gd.stats && typeof gd.stats === 'object') ? gd.stats : {};
+      try {
+        const hyp = await craftyGetCached('/players/' + encodeURIComponent(uuid) + '/hypixel', 300000);
+        hd = (hyp && hyp.data) || {};
+      } catch (e) { hd = {}; }
+    }
+    let sd = {};
+    try {
+      const st = await craftyGetCached('/players/' + encodeURIComponent(uuid) + '/hypixel/status', 60000);
+      sd = (st && st.data) || {};
+    } catch (e) { sd = {}; }
+    const rankings = await craftyGameRankings(uuid, slug);
+    const key = browserHypixelKey();
+    let rawStats = null;
+    let warning = null;
+    if (key && GAME_TYPE_MAP[slug]) {
+      try {
+        const r = await origFetch('https://api.hypixel.net/v2/player?uuid=' + encodeURIComponent(uuid), { headers: { 'Accept': 'application/json', 'API-Key': key } });
+        const j = await r.json().catch(() => ({}));
+        if (r.status === 403) throw new Error('Hypixel API rejected the key (403).');
+        if (r.status === 429) throw new Error('Hypixel API rate limit reached (429).');
+        if (!r.ok || !j.success) throw new Error((j && j.cause) || ('Hypixel API error ' + r.status));
+        const player = j.player || {};
+        const st = (player.stats && player.stats[GAME_TYPE_MAP[slug]]) || {};
+        rawStats = (st && typeof st === 'object') ? st : {};
+      } catch (e) {
+        warning = 'Hypixel key lookup failed (' + ((e && e.message) || e) + ') — showing keyless Crafty.gg data.';
+      }
+    }
+    const rank = (hd.rank && typeof hd.rank === 'object') ? hd.rank : {};
+    const session = (sd.session && typeof sd.session === 'object') ? sd.session : {};
+    const ts = now();
+    const data = {
+      uuid: uuid, name: name, displayname: name, formattedName: name, game: slug,
+      rank: rank.label || rank.id || '',
+      online: !!sd.online, gameType: session.gameType || '',
+      lastLogin: sd.last_login ? Date.parse(sd.last_login) : null,
+      lastLogout: sd.last_logout ? Date.parse(sd.last_logout) : null,
+      lastSeen: sd.last_seen ? Date.parse(sd.last_seen) : null,
+      mostRecentGameType: session.gameType || null,
+      networkLevel: hd.network_level, networkExp: null,
+      achievementPoints: hd.achievement_points, karma: hd.karma, firstLogin: hd.first_login, guild: hd.guild,
+      stats: stats, hasPlayed: slug === 'network' ? true : !!(gd.played || Object.keys(stats).length),
+      source: rawStats !== null ? 'crafty+hypixel' : 'crafty', sources: rawStats !== null ? ['crafty', 'hypixel'] : ['crafty'],
+      partial: rawStats === null, hypixelRaw: rawStats, warning: warning, rankings: rankings,
+      craftyUrl: 'https://crafty.gg/@' + encodeURIComponent(name) + '/hypixel' + (slug === 'network' ? '' : '?game=' + slug),
+      updatedAt: ts, fetchedAt: gd.fetched_at || hd.fetched_at || null
+    };
+    const flat = flattenGameStats(stats);
+    let history = [];
+    if (prefsOn()) {
+      try {
+        const all = JSON.parse(localStorage.getItem('pt_game_snaps') || '{}') || {};
+        const keyId = slug + ':' + uuid;
+        const list = Array.isArray(all[keyId]) ? all[keyId] : [];
+        list.push({ ts: ts, stats: flat });
+        while (list.length > 120) list.shift();
+        all[keyId] = list;
+        localStorage.setItem('pt_game_snaps', JSON.stringify(all));
+        history = list;
+      } catch (e) { history = []; }
+      try {
+        const allR = JSON.parse(localStorage.getItem('pt_game_recent') || '{}') || {};
+        const list = Array.isArray(allR[slug]) ? allR[slug] : [];
+        const rec = list.filter((x) => x.uuid !== uuid);
+        rec.unshift({ uuid: uuid, name: name, ts: ts });
+        allR[slug] = rec.slice(0, 20);
+        localStorage.setItem('pt_game_recent', JSON.stringify(allR));
+      } catch (e) { /* ignore */ }
+    }
+    return { success: true, game: slug, data: data, history: history, keyless: data.source === 'crafty' };
+  }
+  async function staticGameLeaderboard(slug, params) {
+    if (!GAME_DEFAULT_BOARDS[slug]) return { success: false, error: 'Unknown Hypixel game ' + slug + '.' };
+    let board = (params.get('board') || '').trim();
+    if (board.indexOf(slug + '.') !== 0) board = GAME_DEFAULT_BOARDS[slug];
+    const page = Math.max(1, Math.min(500, parseInt(params.get('page') || '1', 10) || 1));
+    let j;
+    try { j = await craftyGetCached('/hypixel/boards/' + encodeURIComponent(board) + '?page=' + page, 120000); }
+    catch (e) { return { success: false, error: 'Crafty.gg leaderboard error: ' + ((e && e.message) || e) }; }
+    const d = (j && j.data) || {};
+    const players = (d.players || []).map((p) => ({
+      uuid: dashUuid(p.uuid || ''), name: p.username || '?', position: p.position, value: p.value,
+      rank: (p.rank && p.rank.label) || '', guild: (p.guild && p.guild.name) || '', networkLevel: p.network_level
+    }));
+    const gs = await staticGames();
+    const info = gs.games.find((g) => g.slug === slug) || { boards: [], defaultBoard: GAME_DEFAULT_BOARDS[slug] };
+    const binfo = info.boards.find((b) => b.id === board);
+    return {
+      success: true, game: slug, board: board,
+      boardLabel: (binfo && (binfo.hypixelTitle || prettifyStatLabel(binfo.stat))) || prettifyStatLabel(board.split('.').slice(1).join('.')),
+      boards: info.boards, defaultBoard: info.defaultBoard, page: d.page || page, total: d.total, players: players, source: 'crafty.gg'
+    };
+  }
+
   async function staticApi(pathAndQuery) {
     const u = new URL(pathAndQuery, location.origin);
     const path = u.pathname;
     const params = u.searchParams;
     try {
-      if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, quake: { hasKey: false, browserKey: true, keyless: true, source: 'crafty.gg' }, sources: { hypixel: false, pitpanda: true, crafty: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
+      if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, quake: { hasKey: false, browserKey: true, keyless: true, source: 'crafty.gg' }, games: { keyless: true, source: 'crafty.gg', count: Object.keys(GAME_DEFAULT_BOARDS).length }, sources: { hypixel: false, pitpanda: true, crafty: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
+      if (path === '/api/games') return await staticGames();
+      if (path.indexOf('/api/game/') === 0) {
+        const rest = path.slice('/api/game/'.length);
+        const slash = rest.indexOf('/');
+        const slug = decodeURIComponent(slash === -1 ? rest : rest.slice(0, slash)).trim().toLowerCase();
+        const sub = slash === -1 ? '' : rest.slice(slash + 1);
+        if (sub === 'leaderboard') return await staticGameLeaderboard(slug, params);
+        return await staticGamePlayer(slug, decodeURIComponent(sub));
+      }
       if (path === '/api/quake') return { success: true, recent: quakeRecent(), demo: false, demoPlayers: [], boards: CRAFTY_QUAKE_BOARDS, source: 'crafty.gg' };
       if (path === '/api/quake/leaderboard') return await staticQuakeLeaderboard(params);
       if (path.indexOf('/api/quake/') === 0) return await buildStaticQuake(decodeURIComponent(path.slice('/api/quake/'.length)));

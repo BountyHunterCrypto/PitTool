@@ -830,6 +830,16 @@ SCHEMA_SQL = """
             );
             CREATE INDEX IF NOT EXISTS idx_quake_snapshots_uuid ON quake_snapshots(uuid);
             CREATE INDEX IF NOT EXISTS idx_quake_snapshots_ts ON quake_snapshots(ts);
+            CREATE TABLE IF NOT EXISTS game_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                game TEXT NOT NULL,
+                uuid TEXT NOT NULL,
+                name TEXT,
+                ts INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_game_snapshots_game_uuid ON game_snapshots(game, uuid);
+            CREATE INDEX IF NOT EXISTS idx_game_snapshots_ts ON game_snapshots(ts);
             CREATE TABLE IF NOT EXISTS item_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nonce TEXT NOT NULL,
@@ -1428,6 +1438,355 @@ def api_quake(ident: str = "", refresh: bool = False) -> dict:
         conn.commit()
         history = get_quake_history(conn, data["uuid"])
     return {"success": True, "data": data, "history": history, "keyless": data.get("source") == "crafty"}
+
+
+# ---------------------------------------------------------------------------
+# Generic Hypixel game tracker (keyless Crafty.gg public API, all games)
+# ---------------------------------------------------------------------------
+
+GAME_TYPE_MAP = {
+    "bedwars": "Bedwars", "skywars": "SkyWars", "duels": "Duels", "murder_mystery": "MurderMystery",
+    "build_battle": "BuildBattle", "uhc": "UHC", "speed_uhc": "SpeedUHC", "mega_walls": "Walls3",
+    "blitz": "HungerGames", "tnt": "TNTGames", "cops_and_crims": "MCGO", "smash": "SuperSmash",
+    "warlords": "Battleground", "wool": "WoolGames", "pit": "Pit", "arcade": "Arcade",
+    "arena": "Arena", "paintball": "Paintball", "quake": "Quake", "tkr": "GingerBread",
+    "vampirez": "VampireZ", "walls": "Walls", "crazy_walls": "TrueCombat", "skyclash": "SkyClash",
+    "network": None,
+}
+GAME_DEFAULT_BOARDS = {
+    "bedwars": "bedwars.star", "skywars": "skywars.level", "duels": "duels.wins",
+    "murder_mystery": "murder_mystery.wins", "build_battle": "build_battle.score", "uhc": "uhc.score",
+    "speed_uhc": "speed_uhc.score", "mega_walls": "mega_walls.wins", "blitz": "blitz.kills",
+    "tnt": "tnt.wins", "cops_and_crims": "cops_and_crims.score", "smash": "smash.level",
+    "warlords": "warlords.wins", "wool": "wool.level", "pit": "pit.prestige", "arcade": "arcade.wins",
+    "arena": "arena.wins", "paintball": "paintball.kills", "quake": "quake.kills",
+    "tkr": "tkr.gold_trophies", "vampirez": "vampirez.wins", "walls": "walls.wins",
+    "crazy_walls": "crazy_walls.wins", "skyclash": "skyclash.wins", "network": "network.network_level",
+}
+_CRAFTY_CACHE = {}
+_CRAFTY_SCOPES_CACHE = {"ts": 0, "data": None}
+
+
+def crafty_get_cached(path: str, ttl_ms: int = 300_000):
+    now = int(time.time() * 1000)
+    hit = _CRAFTY_CACHE.get(path)
+    if hit and now - hit[0] < ttl_ms:
+        return hit[1]
+    try:
+        data = crafty_get(path)
+    except urllib.error.HTTPError as exc:
+        if hit:
+            return hit[1]
+        if exc.code == 429:
+            raise RuntimeError("Crafty.gg rate limit reached (429) — wait a minute and try again.")
+        raise
+    except Exception:
+        if hit:
+            return hit[1]
+        raise
+    _CRAFTY_CACHE[path] = (now, data)
+    if len(_CRAFTY_CACHE) > 300:
+        oldest = sorted(_CRAFTY_CACHE.items(), key=lambda kv: kv[1][0])[:50]
+        for k, _v in oldest:
+            _CRAFTY_CACHE.pop(k, None)
+    return data
+
+
+def flatten_game_stats(obj, prefix: str = "", out: dict | None = None, depth: int = 0) -> dict:
+    """Flatten a Crafty/Hypixel game stats object into numeric dotted paths for tracking."""
+    if out is None:
+        out = {}
+    if depth > 7:
+        return out
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            key = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, bool) or v is None:
+                continue
+            if isinstance(v, (int, float)):
+                out[key] = v
+            elif isinstance(v, dict):
+                flatten_game_stats(v, key, out, depth + 1)
+            elif isinstance(v, list):
+                if not v:
+                    continue
+                if all(isinstance(x, dict) for x in v):
+                    for i, item in enumerate(v):
+                        ident = item.get("id")
+                        sub = str(ident) if ident is not None else str(i)
+                        if ident is not None and set(item.keys()) <= {"id", "value"}:
+                            val = item.get("value")
+                            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                                out[f"{key}.{sub}"] = val
+                        else:
+                            inner = {k2: v2 for k2, v2 in item.items() if k2 != "id"}
+                            flatten_game_stats(inner, f"{key}.{sub}", out, depth + 1)
+                else:
+                    for i, item in enumerate(v):
+                        if isinstance(item, (int, float)) and not isinstance(item, bool):
+                            out[f"{key}.{i}"] = item
+    return out
+
+
+def get_crafty_scopes() -> list[dict]:
+    now = int(time.time() * 1000)
+    if _CRAFTY_SCOPES_CACHE["data"] and now - _CRAFTY_SCOPES_CACHE["ts"] < 6 * 3600 * 1000:
+        return _CRAFTY_SCOPES_CACHE["data"]
+    try:
+        j = crafty_get_cached("/hypixel/boards", 6 * 3600 * 1000)
+        scopes = ((j or {}).get("data") or {}).get("scopes") or []
+        if scopes:
+            _CRAFTY_SCOPES_CACHE.update({"ts": now, "data": scopes})
+            return scopes
+    except Exception:
+        pass
+    fallback = []
+    for slug, default in GAME_DEFAULT_BOARDS.items():
+        stat = default.split(".", 1)[1] if "." in default else default
+        fallback.append({"scope": slug, "default_board": default, "boards": [{"id": default, "scope": slug, "stat": stat, "kind": "count", "source": "crafty", "has_value": True}]})
+    return fallback
+
+
+def api_games() -> dict:
+    scopes = get_crafty_scopes()
+    out = []
+    seen = set()
+    for s in scopes:
+        slug = s.get("scope")
+        if slug not in GAME_DEFAULT_BOARDS:
+            continue
+        boards = []
+        for b in s.get("boards") or []:
+            if not b.get("has_value"):
+                continue
+            boards.append({
+                "id": b.get("id"), "stat": b.get("stat"), "kind": b.get("kind"),
+                "source": b.get("source"), "hypixelTitle": b.get("hypixel_title"), "hasValue": True,
+            })
+        if not boards:
+            d = GAME_DEFAULT_BOARDS[slug]
+            boards = [{"id": d, "stat": d.split(".", 1)[1], "kind": "count", "source": "crafty", "hypixelTitle": None, "hasValue": True}]
+        default_board = s.get("default_board") if any(b["id"] == s.get("default_board") for b in boards) else boards[0]["id"]
+        out.append({"slug": slug, "scope": slug, "defaultBoard": default_board, "boards": boards})
+        seen.add(slug)
+    for slug, default in GAME_DEFAULT_BOARDS.items():
+        if slug in seen:
+            continue
+        stat = default.split(".", 1)[1]
+        out.append({"slug": slug, "scope": slug, "defaultBoard": default, "boards": [{"id": default, "stat": stat, "kind": "count", "source": "crafty", "hypixelTitle": None, "hasValue": True}]})
+    return {"success": True, "games": out, "source": "crafty.gg"}
+
+
+def save_game_snapshot(conn, game: str, uuid: str, name: str, stats: dict, ts: int | None = None):
+    ts = ts or int(time.time() * 1000)
+    flat = flatten_game_stats(stats)
+    conn.execute(
+        "INSERT INTO game_snapshots (game, uuid, name, ts, data) VALUES (?, ?, ?, ?, ?)",
+        (game, uuid, name or "", ts, json.dumps({"ts": ts, "stats": flat}, ensure_ascii=False)),
+    )
+    conn.execute(
+        """DELETE FROM game_snapshots WHERE game = ? AND uuid = ? AND id NOT IN (
+               SELECT id FROM game_snapshots WHERE game = ? AND uuid = ? ORDER BY ts DESC, id DESC LIMIT 120)""",
+        (game, uuid, game, uuid),
+    )
+
+
+def get_game_history(conn, game: str, uuid: str) -> list[dict]:
+    out = []
+    for r in conn.execute("SELECT data FROM game_snapshots WHERE game = ? AND uuid = ? ORDER BY ts ASC, id ASC", (game, uuid)):
+        try:
+            out.append(json.loads(r["data"]))
+        except Exception:
+            pass
+    return out
+
+
+def recent_game_players(conn, game: str, limit: int = 12) -> list[dict]:
+    rows = conn.execute(
+        """SELECT g.uuid, g.name, g.ts FROM game_snapshots g
+           JOIN (SELECT uuid, MAX(ts) AS mts FROM game_snapshots WHERE game = ? GROUP BY uuid) m
+             ON g.uuid = m.uuid AND g.ts = m.mts
+           WHERE g.game = ? GROUP BY g.uuid ORDER BY g.ts DESC LIMIT ?""",
+        (game, game, max(1, min(50, int(limit)))),
+    ).fetchall()
+    return [{"uuid": r["uuid"], "name": r["name"] or "?", "ts": r["ts"]} for r in rows]
+
+
+def crafty_game_rankings(uuid: str, scope: str) -> list[dict]:
+    try:
+        resp = crafty_get_cached("/players/" + urllib.parse.quote(uuid) + "/hypixel/leaderboards", 300_000)
+    except Exception:
+        return []
+    out = []
+    for row in ((resp.get("data") or {}).get("boards") or []):
+        if not isinstance(row, dict):
+            continue
+        board = row.get("board") or {}
+        if board.get("scope") != scope or row.get("value") is None:
+            continue
+        out.append({
+            "id": board.get("id"), "stat": board.get("stat"), "value": row.get("value"),
+            "position": row.get("position"), "out_of": row.get("out_of"), "ahead": row.get("ahead"),
+        })
+    return out
+
+
+def fetch_game_crafty(slug: str, ident: str, api_key: str | None = None) -> dict:
+    ident = (ident or "").strip()
+    if not ident:
+        raise RuntimeError("Enter a player name or UUID.")
+    try:
+        prof = crafty_get_cached("/players/" + urllib.parse.quote(ident), 300_000)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            raise RuntimeError(f"Player {ident!r} was not found on Crafty.gg.")
+        if exc.code == 429:
+            raise RuntimeError("Crafty.gg rate limit reached (429) — wait a minute and try again.")
+        raise RuntimeError(f"Crafty.gg lookup failed (HTTP {exc.code}).")
+    except Exception as exc:
+        raise RuntimeError(f"Could not reach Crafty.gg: {exc}")
+    pd = prof.get("data") if isinstance(prof, dict) else None
+    if not isinstance(pd, dict) or not pd.get("uuid"):
+        raise RuntimeError(f"Player {ident!r} was not found on Crafty.gg.")
+    uuid = dash_uuid(str(pd["uuid"]))
+    name = str(pd.get("username") or ident)
+    gd = {}
+    hd = {}
+    if slug == "network":
+        try:
+            hyp = crafty_get_cached("/players/" + urllib.parse.quote(uuid) + "/hypixel", 300_000)
+            hd = hyp.get("data") if isinstance(hyp, dict) and isinstance(hyp.get("data"), dict) else {}
+        except Exception as exc:
+            raise RuntimeError(f"Crafty.gg Hypixel profile lookup failed: {exc}")
+        stats = hd
+    else:
+        try:
+            game = crafty_get_cached("/players/" + urllib.parse.quote(uuid) + "/hypixel/games/" + urllib.parse.quote(slug), 300_000)
+            gd = game.get("data") if isinstance(game, dict) and isinstance(game.get("data"), dict) else {}
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                raise RuntimeError(f"Crafty.gg has no {slug} stats for this player.")
+            if exc.code == 429:
+                raise RuntimeError("Crafty.gg rate limit reached (429) — wait a minute and try again.")
+            raise RuntimeError(f"Crafty.gg {slug} lookup failed (HTTP {exc.code}).")
+        except Exception as exc:
+            raise RuntimeError(f"Crafty.gg {slug} lookup failed: {exc}")
+        stats = gd.get("stats") if isinstance(gd.get("stats"), dict) else {}
+        try:
+            hyp = crafty_get_cached("/players/" + urllib.parse.quote(uuid) + "/hypixel", 300_000)
+            hd = hyp.get("data") if isinstance(hyp, dict) and isinstance(hyp.get("data"), dict) else {}
+        except Exception:
+            hd = {}
+    sd = {}
+    try:
+        st = crafty_get_cached("/players/" + urllib.parse.quote(uuid) + "/hypixel/status", 60_000)
+        sd = st.get("data") if isinstance(st, dict) and isinstance(st.get("data"), dict) else {}
+    except Exception:
+        sd = {}
+    rankings = crafty_game_rankings(uuid, slug)
+    raw_stats = None
+    warning = None
+    if api_key and GAME_TYPE_MAP.get(slug):
+        try:
+            hp = hypixel_get(f"/v2/player?uuid={urllib.parse.quote(uuid)}", api_key)
+            player = hp.get("player") or {}
+            raw_stats = (player.get("stats") or {}).get(GAME_TYPE_MAP[slug]) or {}
+            if not isinstance(raw_stats, dict):
+                raw_stats = {}
+        except Exception as exc:
+            warning = f"Hypixel key lookup failed ({exc}) — showing keyless Crafty.gg data."
+    rank = hd.get("rank") if isinstance(hd.get("rank"), dict) else {}
+    now = int(time.time() * 1000)
+    session = sd.get("session") if isinstance(sd.get("session"), dict) else {}
+    return {
+        "uuid": uuid, "name": name, "displayname": name, "formattedName": name,
+        "game": slug, "rank": rank.get("label") or rank.get("id") or "",
+        "online": bool(sd.get("online")), "gameType": session.get("gameType") or "",
+        "lastLogin": parse_iso_ms(sd.get("last_login")) if sd.get("last_login") else None,
+        "lastLogout": parse_iso_ms(sd.get("last_logout")) if sd.get("last_logout") else None,
+        "lastSeen": parse_iso_ms(sd.get("last_seen")) if sd.get("last_seen") else None,
+        "mostRecentGameType": session.get("gameType") or None,
+        "networkLevel": hd.get("network_level"), "networkExp": None,
+        "achievementPoints": hd.get("achievement_points"), "karma": hd.get("karma"),
+        "firstLogin": hd.get("first_login"), "guild": hd.get("guild"),
+        "stats": stats, "hasPlayed": True if slug == "network" else bool(gd.get("played") or stats),
+        "source": "crafty+hypixel" if raw_stats is not None else "crafty",
+        "sources": ["crafty"] + (["hypixel"] if raw_stats is not None else []),
+        "partial": raw_stats is None, "hypixelRaw": raw_stats, "warning": warning,
+        "rankings": rankings,
+        "craftyUrl": "https://crafty.gg/@" + urllib.parse.quote(name) + "/hypixel" + ("" if slug == "network" else "?game=" + slug),
+        "updatedAt": now, "fetchedAt": gd.get("fetched_at") or hd.get("fetched_at"),
+    }
+
+
+def api_game(slug: str, ident: str = "", refresh: bool = False) -> dict:
+    slug = (slug or "").strip().lower()
+    if slug not in GAME_DEFAULT_BOARDS:
+        return {"success": False, "error": f"Unknown Hypixel game {slug!r}."}
+    ident = (ident or "").strip()
+    boards_info = next((g for g in api_games()["games"] if g["slug"] == slug), {"slug": slug, "defaultBoard": GAME_DEFAULT_BOARDS[slug], "boards": []})
+    if not ident:
+        with db_connect() as conn:
+            recent = recent_game_players(conn, slug)
+        return {"success": True, "game": slug, "recent": recent, "boards": boards_info["boards"], "defaultBoard": boards_info["defaultBoard"], "source": "crafty.gg"}
+    try:
+        data = fetch_game_crafty(slug, ident, get_api_key())
+    except Exception as exc:
+        return {"success": False, "error": str(exc)}
+    now = int(time.time() * 1000)
+    with db_connect() as conn:
+        save_game_snapshot(conn, slug, data["uuid"], data["name"], data["stats"], now)
+        conn.commit()
+        history = get_game_history(conn, slug, data["uuid"])
+    return {"success": True, "game": slug, "data": data, "history": history, "keyless": data.get("source") == "crafty"}
+
+
+def prettify_stat_label(stat: str) -> str:
+    s = str(stat or "").replace("_", " ").strip()
+    return " ".join(w.capitalize() for w in s.split()) or str(stat or "")
+
+
+def api_game_leaderboard(slug: str, board: str = "", page: int = 1) -> dict:
+    slug = (slug or "").strip().lower()
+    if slug not in GAME_DEFAULT_BOARDS:
+        return {"success": False, "error": f"Unknown Hypixel game {slug!r}."}
+    default_board = GAME_DEFAULT_BOARDS[slug]
+    board = (board or "").strip()
+    if not board.startswith(slug + "."):
+        board = default_board
+    try:
+        page = max(1, min(500, int(page or 1)))
+    except Exception:
+        page = 1
+    try:
+        j = crafty_get_cached("/hypixel/boards/" + urllib.parse.quote(board) + "?page=" + str(page), 120_000)
+    except Exception as exc:
+        return {"success": False, "error": f"Crafty.gg leaderboard error: {exc}"}
+    d = j.get("data") if isinstance(j, dict) and isinstance(j.get("data"), dict) else {}
+    players = []
+    for p in d.get("players") or []:
+        if not isinstance(p, dict):
+            continue
+        guild = p.get("guild") if isinstance(p.get("guild"), dict) else {}
+        rank = p.get("rank") if isinstance(p.get("rank"), dict) else {}
+        players.append({
+            "uuid": dash_uuid(str(p.get("uuid") or "")), "name": p.get("username") or "?",
+            "position": p.get("position"), "value": p.get("value"),
+            "rank": rank.get("label") or "", "guild": guild.get("name") or "",
+            "networkLevel": p.get("network_level"),
+        })
+    board_info = next((g for g in api_games()["games"] if g["slug"] == slug), {"boards": [], "defaultBoard": default_board})
+    label = None
+    for b in board_info["boards"]:
+        if b.get("id") == board:
+            label = b.get("hypixelTitle") or prettify_stat_label(b.get("stat") or board.split(".", 1)[1])
+            break
+    return {
+        "success": True, "game": slug, "board": board,
+        "boardLabel": label or prettify_stat_label(board.split(".", 1)[-1]),
+        "boards": board_info["boards"], "defaultBoard": board_info["defaultBoard"],
+        "page": d.get("page") or page, "total": d.get("total"), "players": players, "source": "crafty.gg",
+    }
 
 
 POSITION_STATS = [
@@ -4039,6 +4398,7 @@ STAT_LABELS_SERVER = {
 SEARCH_PAGES = [
     {"title": "Home", "href": "#/", "desc": "Search players, recent lookups, top killers and item activity."},
     {"title": "Quakecraft", "href": "#/quake", "desc": "Quakecraft tracker: ALL Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus snapshot tracking over time."},
+    {"title": "All Hypixel Games", "href": "#/games", "desc": "Every Hypixel game tracker (Bed Wars, SkyWars, Duels, Murder Mystery, Build Battle, UHC, Mega Walls, Blitz, TNT, Arcade, Warlords, Wool Wars, Paintball, Turbo Kart Racers and more) keyless via Crafty.gg."},
     {"title": "Leaderboards", "href": "#/leaderboard", "desc": "Local-cache and global top-100 leaderboards across 47 stats."},
     {"title": "Item Search", "href": "#/items", "desc": "Search cached mystic items by enchant, name, nonce or owner."},
     {"title": "Item Tracking", "href": "#/tracking", "desc": "First sightings, ownership changes and item modifications."},
@@ -5023,6 +5383,7 @@ def api_info() -> dict:
         "cachedPlayers": players,
         "itemCount": items,
         "quake": {"hasKey": bool(get_api_key()), "demo": DEMO_MODE, "keyless": True, "source": "crafty.gg"},
+        "games": {"keyless": True, "source": "crafty.gg", "count": len(GAME_DEFAULT_BOARDS)},
         "sources": {
             "hypixel": bool(get_api_key()),
             "pitpanda": True,
@@ -5669,6 +6030,23 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(204, b"", "image/x-icon")
             elif path == "/api/info":
                 self._json(200, api_info())
+            elif path == "/api/games":
+                self._json(200, api_games())
+            elif path.startswith("/api/game/"):
+                rest = path[len("/api/game/"):]
+                parts = rest.split("/", 1)
+                slug = urllib.parse.unquote(parts[0]).strip().lower()
+                sub = parts[1] if len(parts) > 1 else ""
+                if sub == "leaderboard":
+                    try:
+                        page = int(qs.get("page", ["1"])[0] or 1)
+                    except Exception:
+                        page = 1
+                    self._json(200, api_game_leaderboard(slug, qs.get("board", [""])[0], page))
+                else:
+                    ident = urllib.parse.unquote(sub).strip()
+                    refresh = (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
+                    self._json(200, api_game(slug, ident, refresh=refresh))
             elif path == "/api/quake":
                 self._json(200, api_quake(""))
             elif path == "/api/quake/leaderboard":
@@ -6266,6 +6644,29 @@ def run_tests() -> int:
     eq(CRAFTY_QUAKE_BOARDS[0]["id"], "quake.kills")
     eq(map_crafty_quake_stats({}), {})
     eq(map_crafty_quake_stats(None), {})
+
+    # Generic game flattening (Crafty shapes: modes, counters, nested maps)
+    fg = flatten_game_stats({
+        "level": 43, "coins": 100.5, "title": "amateur", "flag": True,
+        "modes": [
+            {"id": "solo", "wins": 2, "kills": 10, "kd": 1.5},
+            {"id": "doubles", "wins": 5, "kills": 95, "counters": [{"id": "blocks_placed", "value": 12}]},
+        ],
+        "zombies": {"maps": [{"id": "dead_end", "downs": 30, "deaths": 17}]},
+        "progress": {"needed": 10, "current": 3},
+    })
+    eq(fg["level"], 43)
+    eq(fg["coins"], 100.5)
+    eq(fg["modes.solo.wins"], 2)
+    eq(fg["modes.doubles.kills"], 95)
+    eq(fg["modes.doubles.counters.blocks_placed"], 12)
+    eq(fg["zombies.maps.dead_end.downs"], 30)
+    eq(fg["progress.current"], 3)
+    assert "title" not in fg and "flag" not in fg
+    eq(flatten_game_stats({}), {})
+    assert "bedwars" in GAME_DEFAULT_BOARDS and "network" in GAME_DEFAULT_BOARDS and len(GAME_DEFAULT_BOARDS) == 25
+    eq(GAME_DEFAULT_BOARDS["bedwars"], "bedwars.star")
+    eq(prettify_stat_label("final_kills"), "Final Kills")
 
     print(f"{passed} tests passed")
     return 0

@@ -1406,3 +1406,18 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 .quake-lb-controls select { background: var(--card2); color: var(--text); border: 1px solid var(--border2); border-radius: 8px; padding: 6px 8px; }
 .quake-lb-btns { display: flex; gap: 6px; }
 .quake-lb-table td, .quake-lb-table th { padding: 6px 9px; font-size: 13px; }
+
+/* All Hypixel games index + generic game tracker */
+.games-cta { margin: -8px 0 18px; }
+.games-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+.game-index-card { padding: 14px 16px; }
+.game-index-card .gc-icon { font-size: 26px; }
+.game-index-card b { font-size: 15px; }
+.game-index-card span { font-size: 12px; }
+.game-subsection { margin-top: 14px; }
+.game-subsection h3, .game-subsection h4 { margin: 0 0 8px; color: var(--accent); }
+.game-subcard { margin: 0; background: #121b15; }
+.game-subcard h3, .game-subcard h4 { font-size: 14px; margin: 0 0 8px; }
+.game-raw { margin-top: 14px; }
+.game-raw summary { cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px 0; }
+.json-pre { max-height: 360px; overflow: auto; background: #0b130d; border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-size: 11.5px; line-height: 1.4; white-space: pre; }

@@ -276,6 +276,38 @@ export async function recentQuakePlayers(db, limit = 12) {
   return (res.results || []).map((r) => ({ uuid: r.uuid, name: r.name || '?', ts: r.ts }));
 }
 
+/* ---------------- Generic game snapshots (all Hypixel games via Crafty.gg) ---------------- */
+
+export async function saveGameSnapshot(db, game, uuid, name, stats, ts) {
+  ts = ts || Date.now();
+  await db.batch([
+    db.prepare('INSERT INTO game_snapshots (game, uuid, name, ts, data) VALUES (?, ?, ?, ?, ?)').bind(game, uuid, name || '', ts, JSON.stringify({ ts, stats: stats || {} })),
+    db.prepare(
+      `DELETE FROM game_snapshots WHERE game = ? AND uuid = ? AND id NOT IN (SELECT id FROM game_snapshots WHERE game = ? AND uuid = ? ORDER BY ts DESC, id DESC LIMIT 120)`
+    ).bind(game, uuid, game, uuid),
+  ]);
+}
+
+export async function getGameHistory(db, game, uuid) {
+  const res = await db.prepare('SELECT data FROM game_snapshots WHERE game = ? AND uuid = ? ORDER BY ts ASC, id ASC').bind(game, uuid).all();
+  const out = [];
+  for (const r of res.results || []) {
+    try { out.push(JSON.parse(r.data)); } catch (e) { /* skip */ }
+  }
+  return out;
+}
+
+export async function recentGamePlayers(db, game, limit = 12) {
+  const lim = Math.max(1, Math.min(50, Number(limit) || 12));
+  const res = await db.prepare(
+    `SELECT g.uuid, g.name, g.ts FROM game_snapshots g
+     JOIN (SELECT uuid, MAX(ts) AS mts FROM game_snapshots WHERE game = ? GROUP BY uuid) m
+       ON g.uuid = m.uuid AND g.ts = m.mts
+     WHERE g.game = ? GROUP BY g.uuid ORDER BY g.ts DESC LIMIT ?`
+  ).bind(game, game, lim).all();
+  return (res.results || []).map((r) => ({ uuid: r.uuid, name: r.name || '?', ts: r.ts }));
+}
+
 const POSITION_STATS = ['kills', 'kdr', 'kadr', 'highestStreak', 'damageDealt', 'lifetimeGold', 'playtime', 'xp', 'renown', 'tierThrees', 'bounty', 'level', 'prestige'];
 
 function statOf(d, key) {
