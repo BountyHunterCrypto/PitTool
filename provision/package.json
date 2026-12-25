@@ -2,6 +2,6 @@
   "name": "provision",
   "private": true,
   "type": "module",
-  "scripts": { "go": "node run.mjs" },
+  "scripts": { "go": "node provision.mjs" },
   "devDependencies": { "playwright": "^1.49.0", "imapflow": "^1.0.166" }
 }

@@ -14,3 +14,4 @@ provision/.inbox.json
 provision/credentials.local.md
 provision/fail-*.png
 provision/node_modules/
+provision/.env
