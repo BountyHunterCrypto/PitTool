@@ -16,6 +16,20 @@ A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats s
 
 Rebuild the Pages site after changes: `python build_pages.py` then commit/push `docs/`.
 
+## Want EVERY feature online for free? (3rd-party free hosting)
+
+GitHub Pages can only serve static files, so the local-only features (item tracking DB, local cache, inventory-wide search, Hypixel key, server-side skin chain) need a place that runs Python. Free options:
+
+1. **Hugging Face Spaces (easiest — same code, no rewrite, recommended)**
+   - Create a free account at huggingface.co → New Space → name `PitTool`, SDK **Docker**, hardware **CPU basic (free)**.
+   - Upload this folder's files to the Space repo (or push with git): it already includes `Dockerfile` (runs `python server.py --host 0.0.0.0 --port 7860`).
+   - Rename/replace the Space's `README.md` with `README.hf.md` (it has the required `sdk: docker` / `app_port: 7860` frontmatter).
+   - Your full app is then at `https://<your-hf-username>-pittool.hf.space` — every feature works, no shell needed. Free Spaces sleep after 48h idle (first visit wakes it) and disk is ephemeral (SQLite item tracking resets on restart; optionally persist `data/` to a private HF Dataset/GitHub).
+2. **Cloudflare Workers/Pages + D1** — best free always-on limits (100k requests/day, D1 SQLite) and can call external APIs server-side, but requires porting `server.py` to JS/TS Workers (not done yet — big rewrite).
+3. **Vercel / Netlify serverless + free Postgres (Neon/Turso/Supabase)** — free tiers exist; needs porting the server to serverless handlers and moving SQLite to the hosted DB.
+4. **Oracle Cloud Always Free VM** — truly free 24/7 ARM VM; requires a credit card for verification and manual setup (run `python server.py --host 0.0.0.0 --port 8777` behind Caddy/Nginx).
+5. **GitHub Actions cron cache (partial only)** — a scheduled Action can pre-fetch leaderboards/players into static JSON for Pages, but cannot do on-demand lookups or item tracking for arbitrary players.
+
 ## Run it
 
 ```powershell
