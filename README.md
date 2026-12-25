@@ -1,0 +1,119 @@
+# PitPanda Local
+
+A self-contained local remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site. Python stdlib only (no `pip install`), SQLite instead of MongoDB, no Redis needed.
+
+> Not affiliated with Hypixel or the original PitPanda. Stats come from the official Hypixel API, with a keyless fallback to PitPanda's public API.
+
+## Run it
+
+```powershell
+cd pitpanda-local
+python server.py                 # http://localhost:8777 — works immediately, no API key needed
+python server.py --demo          # same, plus 3 sample players with fake history
+python server.py --port 9000
+python server.py --poll-interval 600 --poll-limit 20   # online-status poller (defaults; 0 disables)
+python server.py test            # 122 offline self-tests
+```
+
+## Multi-source aggregation (works without a key)
+
+Player lookups combine several sources, in order:
+
+| Source | Key needed | What it provides |
+| --- | --- | --- |
+| **Hypixel API** | yes (free) | Live stats, inventories, loadout, item tracking, online status |
+| **PitPanda public API** | no | `/api/bot/profile` (inventories: main, armor, ender chest, stash, well + perks, killstreaks, upgrades, renown shop + stats, progress bars, global rankings), `/api/chattriggers` (prestige history, displays/scammer flags, last logout), `/api/playerDoc` (stats fallback), `/api/leaderboard/<stat>` (global top 100), `/api/position`, `/api/randomplayers` |
+| **Mojang API** | no | Username → UUID resolution |
+| **Skin providers (13)** | no | Raw skin PNG: Mojang session server → Minetools → PlayerDB → Ashcon → mc-heads → Minotar → Visage → Mineatar → Crafthead → Laby.net → Crafatar → Starlight Skins → mcapi.ca. First valid 64×64 PNG wins and is cached in `data/skins/<uuid>.png` (6h TTL) |
+| **Avatar providers (15)** | no | Face image fallbacks in the browser: local `/api/face` first, then mc-heads, Minotar (helm/avatar/skin), Visage, Crafthead, Mineatar (face/head), mc-heads head, Minotar cube, Laby.net head, PitPal face, Crafatar (avatar/render) |
+| **Skin & name history (8)** | no | Crafty.gg (`/api/v2/players/<id>`: skins with embedded PNGs + `changed_at`, username history), names.amplitudes.me (`/api/history/<id>`: `skin_history` with texture hashes + dates, `username_history`), Mineskin (`/history/<id>.json`), MinecraftAPI.net (`/v3/profile/<id>`), MCProfiles (`/api/player/<id>`), PitPal (`/api/ign/name-history/<id>`: names; `/api/ign/playtime-history/<id>`: historical stat snapshots imported into the profile's Recent Gains charts), NameMC (attempted; Cloudflare-protected), and this server's own observations. Merged by skin pixel-content hash; each historical skin is downloadable and rendered as face/body |
+| **PitPal public API** | no | Face images, name history, playtime/stat history snapshots (its player lookup needs a client token, so it is not used as a stats source) |
+
+- **No key:** lookups fall back to PitPanda's public cache automatically — stats, inventories, ender chest, stash/well, loadout, prestige history, global ranks, scammer flags and nonce-based item tracking all work keyless. Profiles show a "PitPanda public API" source notice. Players not in PitPanda's cache need a Hypixel key for live data.
+- **With a key:** live Hypixel data is enriched with PitPanda's global ranks and scammer flag, and cached as `source: hypixel`.
+- **Leaderboards** have a toggle: *Local cache* (players you've looked up) vs *🌍 Global (PitPanda)* — top 100 global players for 41 stats, keyless. The home page falls back to global top lists when the local cache is empty.
+- **Random player** works with an empty cache via PitPanda's random players.
+
+Add a Hypixel API key for full data:
+
+- **In the UI:** Settings → paste key → Save (stored in `data/config.json`), or
+- **CLI:** `python server.py --key YOUR_KEY`, or
+- **Env:** `set HYPIXEL_API_KEY=YOUR_KEY`
+
+Get a free key at <https://developer.hypixel.net/> (create an app → API key).
+
+## Features
+
+- **Player search** — username or UUID; resolves via Mojang, fetches Hypixel `/v2/player` + `/v2/status`, caches for 10 minutes. Live autocomplete dropdown from cached players; press `/` to focus search.
+- **Profile page** — rank/prefix, level + prestige badge, gold, playtime, online status, last seen, bounty (with bump count), prestige XP/gold progress, highlights strip, full stats table (combat, economy, progression, misc).
+- **Inventories** — parses the gzipped NBT from Hypixel (`inv_contents`, `inv_armor`, `inv_enderchest`, `item_stash`, `mystic_well_item/pants`) or uses PitPanda's `bot/profile` inventories; renders Inventory (with hotbar moved to bottom), armor, ender chest, stash and mystic well; hover tooltips render Minecraft `§` color codes; click any item for a detail popup with a "Find similar items" button.
+- **Real Minecraft item textures** — items are drawn with the sprite atlas from the open-source PitPanda frontend (`static/imgs/blocks_items.png`, `blocks_items_potions.png`, `188.png`, `298-301.png`, mapped by `static/itemStyles.css`): swords, bows, armor, colored leather armor (dyed via `display.color` / meta), Tier III colored pants (e.g. `item_300_FFFF55` Yellow Pants, `item_300_FFAA00` Gold Pants), potions, heads, blocks, etc. Unknown items fall back to an emoji icon.
+- **Loadout tab** — equipped perks and killstreaks (names, descriptions, kill intervals) from the Pit tables, plus Renown Shop unlocks.
+- **Prestige tab** — timeline of completed prestiges with dates, gold earned per run, and unlocks.
+- **Leaderboard Positions card** — your rank/percentile vs every player cached on this server (kills, K/D, streak, lifetime gold, playtime, XP, renown, tier IIIs, bounty, level, prestige).
+- **Recent Gains + sparklines** — every lookup stores a snapshot in SQLite; the profile shows "+X kills / +Y gold / +Z XP since last refresh" and small charts of kills, lifetime gold, and XP over time.
+- **Stat Card** — generates a shareable 900×430 SVG card (`/api/card/<name>.svg`) with name, level, kills, K/D, streak, lifetime gold, playtime, bounty; view in a popup and download.
+- **Compare Players** — `#/compare?a=Name1&b=Name2` (or the ⚖ Compare button on a profile) puts two players head-to-head across 25 stats with the winner highlighted.
+- **Export JSON** — download the processed player object from a profile.
+- **Leaderboards** — 47 stats, computed from players cached locally, with pagination; home page shows Top Killers and Top Lifetime Gold.
+- **Mystic Item Search** — searches cached mystic items by enchant, item name, nonce, or owner, with item-type (sword/bow/pants/other) and minimum-tier filters.
+- **Find Similar Items** — similarity means the *exact same enchantments and tiers* (e.g. McSwimmer III + Assassin III). Searches the local cache **and** PitPanda's global mystic database (`/api/itemsearch/<enchant><tier>,...`) with owner names resolved via Mojang; shows local close matches (same keys, different tiers) separately. Enchants are parsed from item lore using the pitmaster mystic table when an API only provides lore.
+- **Skin history tab** — aggregates every skin a player has been seen wearing (Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles, NameMC attempt, local observations): body/face renders per skin, first seen, applied/changed date, last seen, estimated time worn, source chips, download buttons, plus name history with dates. Skin creators are not published by these APIs (noted in the UI).
+- **UUID formats** — profile card with dashed, undashed, uppercase variants, Bukkit `OfflinePlayer:` and the NBT `[I; ...]` int-array form, each with a copy button.
+- **Display modes: Names / Tags / Obscure** — a top-bar switch controls the whole page (persisted in localStorage): **Names** (default) shows player names + skin faces + nonces; **Tags** replaces names with short UUID tags (`#57f83d34`) and hides faces/skins; **Obscure** covers names, skins, faces and nonces with blocks. Every item card (similar items, item search, tracking rows, item history rows, passport) also has its own 👁 button to cycle its display mode independently of the page.
+- **Similar-item cards** show the owner's face + name, nonce, last seen, a 📜 Item history button (passport) and a per-item 👁 mode button. Owner names are resolved through Mojang → Crafty → PlayerDB and cached.
+- **Item Tracking / passports** — every mystic with a Nonce is tracked in `item_events`: first sighting, ownership changes (nonce seen on a different player between lookups), and item modifications (lore/enchant/lives changes with a line-by-line diff). Each nonce gets a passport page (`#/item/<nonce>`) with current holder, known owners, first/last seen, and timeline; a "currently appears in multiple inventories" warning flags nonces held by more than one cached player. `#/tracking` lists recent events with filters; the home page shows recent item activity; profiles get an **Item History** tab and item popups link to the passport.
+- **Real player skins** — `/api/skin/<uuid>.png` fetches the current skin through a 12-provider chain (Mojang session server first, then JSON/PNG mirrors) and caches it locally; `/api/face/<uuid>.png` and `/api/body/<uuid>.png` are rendered server-side from that PNG (pure-Python PNG decoder/encoder, no dependencies). Profiles show a full-body skin card with a "View skin" popup (body render + raw 64×64 texture + provider used + downloads); every avatar tries the local face render first and falls back through 12 external avatar services.
+- **Online sessions** — every lookup records the player's online state, and a background poller (default every 600s, up to 20 recently tracked players) checks tracked players via Hypixel `/v2/status` (if a key is set) or PitPanda's `bot/profile`. Sessions are stored in `presence_sessions` / `presence_state`: the profile's **Sessions** tab lists every tracked session (start, end, duration, source, ongoing) with total tracked online time, and the status card shows last online / tracked session count. Hypixel has no login-history API, so only sessions observed from tracking start are recorded.
+- **Settings** — save the Hypixel API key locally; demo-mode status.
+
+## Layout
+
+```
+pitpanda-local/
+  server.py          # HTTP server, API, NBT parser, stat processing, SQLite cache, demo data, tests
+  static/
+    index.html
+    style.css
+    itemStyles.css   # item id/meta -> atlas sprite mapping (from the open-source PitPanda frontend)
+    imgs/            # blocks_items.png sprite atlas + potion/leather sprites
+    app.js           # vanilla JS SPA (hash routing)
+  data/
+    skins/           # cached raw skin PNGs fetched from the provider chain
+  data/
+    pitmaster.json   # level/prestige tables + rank/leaderboard metadata (from the open-source PitPanda)
+    pitpanda.db      # created on first run: cached players + indexed mystics
+    config.json      # created when you save an API key (don't commit this)
+```
+
+## API (local)
+
+| Endpoint | What it does |
+| --- | --- |
+| `GET /api/info` | key/demo status, cached counts |
+| `GET /api/player/<name-or-uuid>[?refresh=1]` | processed player data + history + leaderboard positions |
+| `GET /api/leaderboard?stat=kills&page=1&per_page=25` | leaderboard from cache (`&scope=global` → PitPanda global top 100) |
+| `GET /api/items?q=gamble&type=sword&tier=3&limit=60` | mystic item search (type: sword/bow/pants/other, tier = min enchant tier) |
+| `GET /api/search?q=pit` | cached player autocomplete |
+| `GET /api/card/<name-or-uuid>.svg` | shareable SVG stat card |
+| `GET /api/skin/<uuid>.png[?refresh=1]` | raw skin PNG (multi-provider, cached) |
+| `GET /api/face/<uuid>.png` | 64×64 face render (base + hat overlay) |
+| `GET /api/body/<uuid>.png` | 96×192 front-facing body render |
+| `GET /api/skininfo/<uuid>` | which provider supplied the skin + dimensions |
+| `GET /api/skinhistory/<uuid-or-name>[?refresh=1]` | aggregated skin + name history with timestamps and sources |
+| `GET /api/skinhash/<hash>.png` / `facehash` / `bodyhash` | historical skin PNG and renders |
+| `GET /api/similar?e=key:tier,key:tier&nonce=...` | exact-enchant similar items (local + PitPanda global DB) |
+| `GET /api/item/<nonce>` | item passport: timeline, owners, current holders |
+| `GET /api/tracking?type=owner_change&limit=50` | recent item events (first_seen / owner_change / state_change) |
+| `GET /api/recent?limit=12` | recently cached players |
+| `GET /api/random` | random cached player |
+| `POST /api/config` `{"api_key": "..."}` | save Hypixel key |
+
+## Notes / limitations
+
+- The original site also had Discord bot integration, scammer flags / Trade Center plaques, leaderboard positions, image generation and a global indexer. This local remake focuses on the core stats site: profiles, inventories, leaderboards, and item search.
+- **Sources that could not be used automatically** (tested 2026-12-25): NameMC (Cloudflare challenge), Plancke (403 Cloudflare), namet.ag / PitMart (403), mcprofile.io (503), r3born.gay (unreachable), 25karma (uses Hypixel API key server-side), mcuuid.net (HTML form only), skinmc.net / minecraft-statistic.net / mcchecker.net (no per-player API), PitPal player lookup (requires client token; its keyless endpoints are used instead).
+- **Item history is observation-based, not a trade log.** The Hypixel API exposes no trade or creation records, so the tracker can only record what it sees when a player is looked up: the first cached player seen holding an item, later sightings on other players (ownership changes), and changes to the item's lore/enchants. Exact trade contents cannot be recovered automatically, and "first seen" means first seen by this tracker, not necessarily the creator.
+- Hypixel rate-limits API keys (roughly 300 requests / 5 min). Lookups are cached; the Refresh button bypasses the cache.
+- Crafatar avatars are used for real players; demo players show a panda placeholder.
+- `pitmaster.json` comes from the open-source PitPanda project (`PitPanda/PitPandaFrontend`).

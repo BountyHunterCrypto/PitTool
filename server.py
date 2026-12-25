@@ -1,0 +1,4092 @@
+#!/usr/bin/env python3
+"""PitPanda Local - a self-contained remake of the PitPanda Hypixel Pit stats site.
+
+Stdlib only. SQLite for persistent player data (like the original's MongoDB),
+cached lookups, leaderboards, and mystic item search.
+
+Run:
+  python server.py                 # http://localhost:8777
+  python server.py --demo          # seeds demo players so you can try it without an API key
+  python server.py --port 9000
+  python server.py test            # offline self-tests
+
+Hypixel API key: paste it into Settings in the web UI, set HYPIXEL_API_KEY,
+or put {"api_key": "..."} in data/config.json.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import gzip
+import hashlib
+import json
+import os
+import random
+import re
+import sqlite3
+import struct
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+STATIC_DIR = BASE_DIR / "static"
+DATA_DIR = BASE_DIR / "data"
+DB_PATH = DATA_DIR / "pitpanda.db"
+PITMASTER_PATH = DATA_DIR / "pitmaster.json"
+CONFIG_PATH = DATA_DIR / "config.json"
+
+USER_AGENT = "PitPandaLocal/1.0"
+CACHE_TTL_MS = 10 * 60 * 1000
+HYPIXEL_BASE = "https://api.hypixel.net"
+PITPANDA_BASE = "https://pitpanda.rocks"
+MOJANG_NAME_URL = "https://api.minecraftservices.com/minecraft/profile/lookup/name/"
+MOJANG_FALLBACK_URL = "https://api.mojang.com/users/profiles/minecraft/"
+
+PITPANDA_LB_STATS = {
+    "kills", "deaths", "assists", "damageDealt", "damageReceived", "xp", "gold",
+    "lifetimeGold", "playtime", "contracts", "gapples", "gheads", "soups", "tierThrees",
+    "darkPants", "leftClicks", "chatMessages", "wheatFarmed", "fishedAnything",
+    "blocksBroken", "blocksPlaced", "kingsQuests", "sewerTreasures", "nightQuests",
+    "renown", "lifetimeRenown", "arrowShots", "arrowHits", "bountiesClaimed",
+    "enderchestOpened", "diamondItemsPurchased", "fishingRodCasts", "vampireHealedHp",
+    "obsidianBroken", "ingotsPickedUp", "lavaBuckets", "fishedFish", "jumpsIntoPit",
+    "launcherLaunches", "hiddenJewelsTriggered", "ragePotatoesEaten",
+}
+
+_PP_CACHE: dict = {}
+_PP_TTL_MS = 5 * 60 * 1000
+
+DEMO_MODE = False
+
+RANK_PREFIXES = {
+    "NON": "\u00a77",
+    "VIP": "\u00a7a[VIP]",
+    "VIP_PLUS": "\u00a7a[VIP\u00a76+\u00a7a]",
+    "MVP": "\u00a7b[MVP]",
+    "MVP_PLUS": "\u00a7b[MVP\u00a7c+\u00a7b]",
+    "SUPERSTAR": "\u00a76[\u00a7bMVP\u00a7c++\u00a76]",
+    "HELPER": "\u00a79[HELPER]",
+    "MODERATOR": "\u00a72[MOD]",
+    "ADMIN": "\u00a7c[ADMIN]",
+    "OWNER": "\u00a7c[OWNER]",
+    "YOUTUBER": "\u00a7c[\u00a7fYOUTUBE\u00a7c]",
+}
+
+DEFAULT_ITEM_NAMES = {
+    261: "Bow", 262: "Arrow", 264: "Diamond", 265: "Iron Ingot", 266: "Gold Ingot",
+    267: "Iron Sword", 268: "Wooden Sword", 272: "Stone Sword", 276: "Diamond Sword",
+    278: "Diamond Pickaxe", 279: "Diamond Axe", 283: "Gold Sword", 292: "Iron Hoe",
+    298: "Leather Cap", 299: "Leather Tunic", 300: "Leather Pants", 301: "Leather Boots",
+    302: "Chainmail Helmet", 303: "Chainmail Chestplate", 304: "Chainmail Leggings",
+    305: "Chainmail Boots", 306: "Iron Helmet", 307: "Iron Chestplate", 308: "Iron Leggings",
+    309: "Iron Boots", 310: "Diamond Helmet", 311: "Diamond Chestplate", 312: "Diamond Leggings",
+    313: "Diamond Boots", 322: "Golden Apple", 344: "Spawn Egg", 346: "Fishing Rod",
+    349: "Cooked Fish", 357: "Cookie", 364: "Steak", 368: "Ender Pearl", 373: "Potion",
+    388: "Emerald", 397: "Player Head", 398: "Carrot on a Stick", 466: "Enchanted Golden Apple",
+}
+
+VANILLA_ENCHANTS = {
+    16: "Sharpness", 17: "Smite", 18: "Bane of Arthropods", 19: "Knockback",
+    20: "Fire Aspect", 21: "Looting", 32: "Efficiency", 33: "Silk Touch",
+    34: "Unbreaking", 35: "Fortune", 48: "Power", 49: "Punch", 50: "Flame", 51: "Infinity",
+}
+
+LEADERBOARD_STATS = [
+    "kills", "assists", "deaths", "kdr", "kadr", "highestStreak", "damageDealt",
+    "damageReceived", "damageRatio", "xp", "gold", "lifetimeGold", "playtime",
+    "contracts", "gapples", "gheads", "soups", "tierThrees", "darkPants", "leftClicks",
+    "chatMessages", "wheatFarmed", "fishedAnything", "blocksBroken", "blocksPlaced",
+    "kingsQuests", "sewerTreasures", "nightQuests", "renown", "lifetimeRenown",
+    "arrowShots", "arrowHits", "swordHits", "bountiesClaimed", "joins",
+    "enderchestOpened", "diamondItemsPurchased", "fishingRodCasts", "xpHourly",
+    "goldHourly", "killsHourly", "killAssistHourly", "vampireHealedHp",
+    "obsidianBroken", "ingotsPickedUp", "level", "prestige", "bounty",
+]
+
+
+# ---------------------------------------------------------------------------
+# NBT parsing (for Hypixel inventory data: gzip-compressed Minecraft NBT)
+# ---------------------------------------------------------------------------
+
+class NBTError(Exception):
+    pass
+
+
+class _NBTReader:
+    def __init__(self, data: bytes):
+        self.data = data
+        self.pos = 0
+
+    def read(self, n: int) -> bytes:
+        if n < 0 or self.pos + n > len(self.data):
+            raise NBTError("truncated NBT data")
+        out = self.data[self.pos:self.pos + n]
+        self.pos += n
+        return out
+
+    def unpack(self, fmt: str):
+        size = struct.calcsize(fmt)
+        return struct.unpack(fmt, self.read(size))[0]
+
+
+def _read_nbt_string(r: _NBTReader) -> str:
+    n = r.unpack(">H")
+    return r.read(n).decode("utf-8", errors="replace")
+
+
+def _read_payload(r: _NBTReader, tag: int):
+    if tag == 1:
+        return r.unpack(">b")
+    if tag == 2:
+        return r.unpack(">h")
+    if tag == 3:
+        return r.unpack(">i")
+    if tag == 4:
+        return r.unpack(">q")
+    if tag == 5:
+        return r.unpack(">f")
+    if tag == 6:
+        return r.unpack(">d")
+    if tag == 7:
+        n = r.unpack(">i")
+        return list(r.read(n))
+    if tag == 8:
+        return _read_nbt_string(r)
+    if tag == 9:
+        elem = r.unpack(">b")
+        n = r.unpack(">i")
+        if elem == 0 or n <= 0:
+            return []
+        return [_read_payload(r, elem) for _ in range(n)]
+    if tag == 10:
+        out = {}
+        while True:
+            t = r.unpack(">b")
+            if t == 0:
+                break
+            name = _read_nbt_string(r)
+            out[name] = _read_payload(r, t)
+        return out
+    if tag == 11:
+        n = r.unpack(">i")
+        if n <= 0:
+            return []
+        return list(struct.unpack(f">{n}i", r.read(4 * n)))
+    if tag == 12:
+        n = r.unpack(">i")
+        if n <= 0:
+            return []
+        return list(struct.unpack(f">{n}q", r.read(8 * n)))
+    raise NBTError(f"unknown NBT tag {tag}")
+
+
+def parse_nbt(data: bytes):
+    """Parse a root compound from big-endian Minecraft NBT bytes."""
+    r = _NBTReader(data)
+    tag = r.unpack(">b")
+    if tag == 0:
+        return {}
+    if tag != 10:
+        raise NBTError("NBT root is not a compound")
+    _read_nbt_string(r)
+    return _read_payload(r, 10)
+
+
+def decode_inventory(raw) -> list:
+    """Decode Hypixel inventory data (list of byte ints or base64 string) into NBT items."""
+    if not raw:
+        return []
+    if isinstance(raw, dict):
+        raw = raw.get("data")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        try:
+            data = base64.b64decode(raw)
+        except Exception:
+            return []
+    else:
+        try:
+            data = bytes(int(x) & 0xFF for x in raw)
+        except Exception:
+            return []
+    payload = None
+    for attempt in (lambda d: gzip.decompress(d), lambda d: zlib.decompress(d), lambda d: d):
+        try:
+            payload = attempt(data)
+            break
+        except Exception:
+            continue
+    if payload is None:
+        return []
+    try:
+        root = parse_nbt(payload)
+    except Exception:
+        return []
+    items = root.get("i") if isinstance(root, dict) else None
+    return items if isinstance(items, list) else []
+
+
+_MYSTIC_NAME_INDEX = None
+ROMAN_TIER_VALUES = {"I": 1, "II": 2, "III": 3, "IV": 4, "V": 5}
+
+
+def _mystic_name_index() -> dict:
+    """Map lowercase display names (e.g. 'mcswimmer', 'assassin') to mystic enchant keys."""
+    global _MYSTIC_NAME_INDEX
+    if _MYSTIC_NAME_INDEX is not None:
+        return _MYSTIC_NAME_INDEX
+    idx = {}
+    try:
+        pm = load_pitmaster()
+        for key, info in (pm["Pit"].get("Mystics") or {}).items():
+            name = strip_mc(info.get("Name") or "")
+            name = name.replace("RARE!", "").replace("!", "").strip().lower()
+            name = re.sub(r"\s+", " ", name)
+            if name:
+                idx[name] = key
+    except Exception:
+        pass
+    _MYSTIC_NAME_INDEX = idx
+    return idx
+
+
+def parse_enchants_from_lore(lore) -> list:
+    """Detect mystic enchants (key + tier) from item lore lines like '§9McSwimmer III'."""
+    idx = _mystic_name_index()
+    found = []
+    seen = set()
+    for line in lore or []:
+        plain = strip_mc(line).strip()
+        if not plain:
+            continue
+        m = re.match(r"^(.*?)\s+(III|II|IV|V|I)$", plain)
+        if not m:
+            continue
+        name = m.group(1).replace("RARE!", "").replace("!", "").strip().lower()
+        name = re.sub(r"\s+", " ", name)
+        tier = ROMAN_TIER_VALUES.get(m.group(2))
+        key = idx.get(name)
+        if not key and " " in name:
+            # e.g. "instaboom tnt" -> try "instaboom"
+            words = name.split(" ")
+            for cut in range(len(words) - 1, 0, -1):
+                cand = " ".join(words[:cut])
+                if cand in idx:
+                    key = idx[cand]
+                    break
+        if key and tier and (key, tier) not in seen:
+            seen.add((key, tier))
+            found.append({"key": key, "tier": tier})
+    return found
+
+
+def nbt_item_to_dict(item, slot=None, location=None):
+    """Convert a decoded NBT item compound into a plain JSON-friendly dict."""
+    if not isinstance(item, dict):
+        return None
+    item_id = item.get("id")
+    if not item_id:
+        return None
+    tag = item.get("tag") or {}
+    display = tag.get("display") or {}
+    name = display.get("Name")
+    lore = display.get("Lore") or []
+    if not isinstance(lore, list):
+        lore = []
+    lore = [str(x) for x in lore]
+    extra = tag.get("ExtraAttributes") or {}
+    enchants = []
+    for e in extra.get("CustomEnchants") or []:
+        if isinstance(e, dict) and e.get("Key") is not None:
+            enchants.append({"key": str(e.get("Key")), "tier": e.get("Level")})
+    if not enchants:
+        enchants = parse_enchants_from_lore(lore)
+    vanilla = []
+    for e in tag.get("ench") or []:
+        if isinstance(e, dict):
+            nm = VANILLA_ENCHANTS.get(e.get("id"))
+            if nm:
+                vanilla.append(f"{nm} {roman_num(int(e.get('lvl') or 1))}")
+    nonce = extra.get("Nonce")
+    meta = item.get("Damage", 0)
+    if not meta:
+        color = display.get("color")
+        if color:
+            meta = str(color).upper()
+    out = {
+        "slot": slot,
+        "location": location,
+        "id": item_id,
+        "count": item.get("Count", 1),
+        "damage": meta,
+        "name": str(name) if name else DEFAULT_ITEM_NAMES.get(item_id, f"Item {item_id}"),
+        "lore": lore,
+        "enchants": enchants,
+        "vanilla_enchants": vanilla,
+        "nonce": nonce,
+    }
+    haystack = out["name"] + " " + " ".join(lore)
+    out["mystic"] = bool(enchants) or nonce is not None or "mystic" in haystack.lower()
+    return out
+
+
+def build_inventory(raw, location, shift_main=False, reverse=False, wrap=9):
+    """Decode one inventory into a list of item dicts / None (slot preserved)."""
+    nbt_items = decode_inventory(raw)
+    if reverse:
+        nbt_items = list(reversed(nbt_items))
+    if shift_main and len(nbt_items) > 9:
+        nbt_items = nbt_items[9:] + nbt_items[:9]
+    out = []
+    for idx, it in enumerate(nbt_items):
+        out.append(nbt_item_to_dict(it, slot=idx, location=location))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Pit stat processing
+# ---------------------------------------------------------------------------
+
+ROMAN_PAIRS = [
+    (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"), (100, "C"), (90, "XC"),
+    (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+]
+
+
+def roman_num(n: int) -> str:
+    n = int(n or 0)
+    if n <= 0:
+        return ""
+    out = []
+    for val, sym in ROMAN_PAIRS:
+        while n >= val:
+            out.append(sym)
+            n -= val
+    return "".join(out)
+
+
+def load_pitmaster() -> dict:
+    with open(PITMASTER_PATH, "r", encoding="utf-8") as f:
+        return json.load(f)
+
+
+def calc_level(prestige: int, xp: int, prestiges: list, levels: list) -> dict:
+    """Port of PitPanda's Pit.calcLevel."""
+    prestige = max(0, min(int(prestige or 0), len(prestiges) - 1))
+    multiplier = prestiges[prestige].get("Multiplier", 1)
+    level = 0
+    extra = 0
+    nxt = 0
+    xp = max(0, int(xp or 0))
+    while xp > 0 and level < 120:
+        level_xp = levels[min(level // 10, len(levels) - 1)]["Xp"] * multiplier
+        if xp >= level_xp * 10:
+            xp -= level_xp * 10
+            level += 10
+            if xp == 0 and level != 120:
+                extra = levels[min(level // 10, len(levels) - 1)]["Xp"] * multiplier
+        else:
+            gain = int(xp // level_xp)
+            level += gain
+            xp -= gain * level_xp
+            nxt = level_xp - xp
+            extra = xp
+            xp = 0
+    return {"level": level, "extra": extra, "next": nxt}
+
+
+def format_level(prestige: int, level: int, pitmaster: dict) -> str:
+    levels = pitmaster["Pit"]["Levels"]
+    prestiges = pitmaster["Pit"]["Prestiges"]
+    lc = levels[min(level // 10, len(levels) - 1)]["ColorCode"]
+    if prestige <= 0:
+        return f"\u00a77[{lc}{level}\u00a77]"
+    pc = prestiges[min(prestige, len(prestiges) - 1)]["ColorCode"]
+    return f"{pc}[\u00a7e{roman_num(prestige)}{pc}-{lc}{level}\u00a7r{pc}]"
+
+
+def compute_rank(player: dict) -> str:
+    rank = player.get("newPackageRank") or player.get("packageRank") or "NON"
+    if player.get("monthlyPackageRank") == "SUPERSTAR":
+        rank = "SUPERSTAR"
+    staff = player.get("rank")
+    if staff and staff != "NORMAL":
+        rank = staff
+    return rank
+
+
+def process_player(player: dict, status: dict | None, pitmaster: dict, now_ms: int | None = None) -> dict:
+    """Turn a raw Hypixel player object into the data the frontend uses."""
+    now_ms = now_ms or int(time.time() * 1000)
+    levels = pitmaster["Pit"]["Levels"]
+    prestiges = pitmaster["Pit"]["Prestiges"]
+    pit = ((player.get("stats") or {}).get("Pit") or {})
+    profile = pit.get("profile") or {}
+    ptl = pit.get("pit_stats_ptl") or {}
+
+    xp = profile.get("xp") or 0
+    pres_raw = profile.get("prestiges") or []
+    prestige = len(pres_raw) if isinstance(pres_raw, list) else 0
+    prestige_idx = max(0, min(prestige, len(prestiges) - 1))
+    prestige_xp = xp - (prestiges[prestige - 1]["SumXp"] if prestige > 0 and prestige - 1 < len(prestiges) else 0)
+    prestige_xp = max(0, prestige_xp)
+    lvl = calc_level(prestige, prestige_xp, prestiges, levels)
+
+    prestige_gold = 0.0
+    for i in range(prestige):
+        prestige_gold += float(profile.get(f"cash_during_prestige_{i}") or 0)
+
+    def n(key):
+        try:
+            return int(ptl.get(key) or 0)
+        except Exception:
+            return 0
+
+    kills = n("kills")
+    deaths = n("deaths")
+    assists = n("assists")
+    damage_dealt = n("damage_dealt")
+    damage_received = n("damage_received")
+    melee_dealt = n("melee_damage_dealt")
+    melee_recv = n("melee_damage_received")
+    bow_dealt = n("bow_damage_dealt")
+    bow_recv = n("bow_damage_received")
+    arrows_fired = n("arrows_fired")
+    arrow_hits = n("arrow_hits")
+    playtime = n("playtime_minutes")
+    lifetime_gold = float(ptl.get("cash_earned") or 0)
+    hours = max(playtime / 60.0, 1e-9)
+    dark_pants = n("dark_pants_crated")
+    renown = profile.get("renown") or 0
+
+    stats = {
+        "kills": kills,
+        "assists": assists,
+        "deaths": deaths,
+        "kdr": round(kills / max(deaths, 1), 3),
+        "kadr": round((kills + assists) / max(deaths, 1), 3),
+        "damageDealt": damage_dealt,
+        "damageReceived": damage_received,
+        "damageRatio": round(damage_dealt / max(damage_received, 1), 3),
+        "highestStreak": n("max_streak"),
+        "xp": xp,
+        "gold": round(float(profile.get("cash") or 0), 2),
+        "lifetimeGold": round(lifetime_gold, 2),
+        "playtime": playtime,
+        "contracts": n("contracts_completed"),
+        "contractsStarted": n("contracts_started"),
+        "contractsRatio": round(n("contracts_completed") / max(n("contracts_started"), 1), 3),
+        "gapples": n("gapple_eaten"),
+        "gheads": n("ghead_eaten"),
+        "lavaBuckets": n("lava_bucket_emptied"),
+        "soups": n("soups_drank"),
+        "tierOnes": n("enchanted_tier1"),
+        "tierTwos": n("enchanted_tier2"),
+        "tierThrees": n("enchanted_tier3"),
+        "darkPants": dark_pants,
+        "darkPantsT2": n("dark_pants_t2"),
+        "leftClicks": n("left_clicks"),
+        "chatMessages": n("chat_messages"),
+        "wheatFarmed": n("wheat_farmed"),
+        "fishedAnything": n("fished_anything"),
+        "fishedFish": n("fishes_fished"),
+        "blocksBroken": n("blocks_broken"),
+        "blocksPlaced": n("blocks_placed"),
+        "kingsQuests": n("king_quest_completion"),
+        "sewerTreasures": n("sewer_treasures_found"),
+        "nightQuests": n("night_quests_completed"),
+        "renown": renown,
+        "lifetimeRenown": renown + 2 * dark_pants,
+        "arrowShots": arrows_fired,
+        "arrowHits": arrow_hits,
+        "bowAccuracy": round(arrow_hits / max(arrows_fired, 1), 3),
+        "swordHits": n("sword_hits"),
+        "meleeDamageDealt": melee_dealt,
+        "meleeDamageReceived": melee_recv,
+        "meleeDamageRatio": round(melee_dealt / max(melee_recv, 1), 3),
+        "bowDamageDealt": bow_dealt,
+        "bowDamageReceived": bow_recv,
+        "bowDamageRatio": round(bow_dealt / max(bow_recv, 1), 3),
+        "jumpsIntoPit": n("jumped_into_pit"),
+        "launcherLaunches": n("launched_by_launchers"),
+        "totalJumps": n("jumped_into_pit") + n("launched_by_launchers"),
+        "joins": n("joins"),
+        "enderchestOpened": n("enderchest_opened"),
+        "diamondItemsPurchased": n("diamond_items_purchased"),
+        "hiddenJewelsTriggered": n("hidden_jewel_triggers"),
+        "fishingRodCasts": n("fishing_rod_launched"),
+        "bountiesClaimed": n("bounties_of_500g_with_bh"),
+        "ragePotatoesEaten": n("rage_potatoes_eaten"),
+        "obsidianBroken": n("obsidian_broken"),
+        "ingotsPickedUp": n("ingots_picked_up"),
+        "ingotsGold": round(float(ptl.get("ingots_cash") or 0), 2),
+        "vampireHealedHp": n("vampire_healed_hp"),
+        "genesisPoints": profile.get("genesis_points") or 0,
+        "xpHourly": round(xp / hours, 1),
+        "goldHourly": round(lifetime_gold / hours, 1),
+        "killsHourly": round(kills / hours, 1),
+        "killAssistHourly": round((kills + assists) / hours, 1),
+    }
+
+    bounty = 0
+    for b in profile.get("bounties") or []:
+        if isinstance(b, dict):
+            try:
+                bounty += int(b.get("amount") or 0)
+            except Exception:
+                pass
+
+    inventories = {
+        "main": build_inventory(profile.get("inv_contents"), "main", shift_main=True),
+        "armor": build_inventory(profile.get("inv_armor"), "armor", reverse=True),
+        "enderchest": build_inventory(profile.get("inv_enderchest"), "enderchest"),
+        "stash": build_inventory(profile.get("item_stash"), "stash"),
+        "well": build_inventory(profile.get("mystic_well_item"), "well")
+        + build_inventory(profile.get("mystic_well_pants"), "well"),
+    }
+    mystics = []
+    for loc, items in inventories.items():
+        for it in items:
+            if it and it.get("mystic"):
+                mystics.append(it)
+
+    rank = compute_rank(player)
+    name = player.get("displayname") or player.get("playername") or "Unknown"
+    prefix = player.get("prefix") or RANK_PREFIXES.get(rank, "\u00a77")
+    session = (status or {}).get("session") or {}
+
+    # --- loadout: selected perks, killstreaks, renown unlocks, prestige history ---
+    perk_defs = pitmaster["Pit"].get("Perks") or {}
+    killstreak_defs = pitmaster["Pit"].get("Killstreaks") or {}
+    upgrade_defs = pitmaster["Pit"].get("Upgrades") or {}
+    renown_defs = pitmaster["Pit"].get("RenownUpgrades") or {}
+    renown_raw = [u for u in (profile.get("renown_unlocks") or []) if isinstance(u, dict)]
+    renown_keys = {u.get("key") for u in renown_raw}
+
+    def unlock_info(key):
+        info = upgrade_defs.get(key) or perk_defs.get(key) or killstreak_defs.get(key) or renown_defs.get(key)
+        return info.get("Name") if info else str(key or "").replace("_", " ").title()
+
+    def unlock_list(raw_list):
+        out = []
+        for u in raw_list or []:
+            if not isinstance(u, dict):
+                continue
+            key = u.get("key")
+            if key == "unlock_golden_pickaxe":
+                continue
+            out.append({
+                "key": key,
+                "name": unlock_info(key),
+                "tier": u.get("tier"),
+                "acquireDate": u.get("acquireDate"),
+            })
+        return out
+
+    perk_slots = 4 if "extra_perk_slot" in renown_keys else 3
+    killstreak_slots = 4 if "extra_killstreak_slot" in renown_keys else 3
+    perks = []
+    for i in range(perk_slots):
+        key = profile.get(f"selected_perk_{i}") or "none"
+        info = perk_defs.get(key)
+        perks.append({
+            "key": key,
+            "name": info.get("Name") if info else key.replace("_", " ").title(),
+            "description": info.get("Description") if info else [],
+        })
+    killstreaks = []
+    for i in range(killstreak_slots):
+        key = profile.get(f"selected_killstreak_{i}") or ("overdrive" if i == 0 else "none")
+        info = killstreak_defs.get(key)
+        killstreaks.append({
+            "key": key,
+            "name": info.get("Name") if info else key.replace("_", " ").title(),
+            "description": info.get("Description") if info else [],
+            "interval": info.get("Interval") if info else None,
+        })
+
+    renown_unlocks = unlock_list(renown_raw)
+
+    prestige_history = []
+    pres_entries = pres_raw if isinstance(pres_raw, list) else []
+    for i, pres in enumerate(pres_entries):
+        if not isinstance(pres, dict):
+            continue
+        idx = pres.get("index", i + 1)
+        prestige_history.append({
+            "prestige": idx,
+            "timestamp": pres.get("timestamp"),
+            "gold": round(float(profile.get(f"cash_during_prestige_{idx}") or 0), 2),
+            "unlocks": unlock_list(profile.get(f"unlocks_{idx}")),
+        })
+    if pres_entries and not any(p.get("prestige") == 0 for p in prestige_history):
+        # unlocks earned during the first (prestige 0) run
+        first = {
+            "prestige": 0,
+            "timestamp": None,
+            "gold": round(float(profile.get("cash_during_prestige_0") or 0), 2),
+            "unlocks": unlock_list(profile.get("unlocks")),
+        }
+        if first["unlocks"]:
+            prestige_history.insert(0, first)
+
+    bounty_list = []
+    for b in profile.get("bounties") or []:
+        if isinstance(b, dict):
+            try:
+                bounty_list.append({"amount": int(b.get("amount") or 0)})
+            except Exception:
+                pass
+
+    return {
+        "uuid": dash_uuid(player.get("uuid") or ""),
+        "name": name,
+        "rank": rank,
+        "prefix": prefix,
+        "formattedName": prefix + (" " if rank != "NON" else "") + name,
+        "level": lvl["level"],
+        "prestige": prestige,
+        "formattedLevel": format_level(prestige, lvl["level"], pitmaster),
+        "xp": xp,
+        "prestigeXp": prestige_xp,
+        "xpProgress": {
+            "value": prestige_xp,
+            "max": prestiges[prestige_idx]["TotalXp"],
+        },
+        "goldProgress": {
+            "value": round(prestige_gold, 2),
+            "max": prestiges[prestige_idx]["GoldReq"],
+        },
+        "gold": stats["gold"],
+        "playtime": playtime,
+        "bounty": bounty,
+        "renown": renown,
+        "online": bool(session.get("online")),
+        "gameType": session.get("gameType"),
+        "lastLogin": player.get("lastLogin"),
+        "lastLogout": player.get("lastLogout"),
+        "lastSave": profile.get("last_save"),
+        "discord": ((player.get("socialMedia") or {}).get("links") or {}).get("DISCORD"),
+        "stats": stats,
+        "inventories": inventories,
+        "mystics": mystics,
+        "perks": perks,
+        "killstreaks": killstreaks,
+        "renownUnlocks": renown_unlocks,
+        "prestigeHistory": prestige_history,
+        "bounties": bounty_list,
+        "upgrades": [],
+        "flag": None,
+        "source": "hypixel",
+        "sources": ["hypixel", "mojang"],
+        "updatedAt": now_ms,
+    }
+
+
+# ---------------------------------------------------------------------------
+# External lookups
+# ---------------------------------------------------------------------------
+
+def _http_json(url: str, headers: dict | None = None, timeout: int = 20):
+    hdrs = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+
+def dash_uuid(u: str) -> str:
+    u = (u or "").replace("-", "").lower()
+    if len(u) != 32:
+        return u
+    return f"{u[0:8]}-{u[8:12]}-{u[12:16]}-{u[16:20]}-{u[20:32]}"
+
+
+def is_uuid(s: str) -> bool:
+    c = (s or "").replace("-", "")
+    return len(c) == 32 and all(ch in "0123456789abcdefABCDEF" for ch in c)
+
+
+def resolve_uuid(ident: str) -> str:
+    ident = (ident or "").strip()
+    if is_uuid(ident):
+        return dash_uuid(ident)
+    errors = []
+    for url in (MOJANG_NAME_URL + urllib.parse.quote(ident), MOJANG_FALLBACK_URL + urllib.parse.quote(ident)):
+        try:
+            data = _http_json(url, timeout=15)
+            if data.get("id"):
+                return dash_uuid(data["id"])
+        except Exception as exc:
+            errors.append(str(exc))
+    raise LookupError(f"Could not find a Minecraft account named {ident!r}")
+
+
+def hypixel_get(path: str, api_key: str) -> dict:
+    req = urllib.request.Request(
+        HYPIXEL_BASE + path,
+        headers={"API-Key": api_key, "User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            return json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            cause = json.loads(body).get("cause") or body
+        except Exception:
+            cause = body
+        if exc.code == 403:
+            raise RuntimeError("Hypixel API rejected the key (403). Check that your API key is valid.")
+        if exc.code == 429:
+            raise RuntimeError("Hypixel API rate limit reached (429). Wait a moment and try again.")
+        raise RuntimeError(f"Hypixel API error {exc.code}: {str(cause)[:200]}")
+
+
+def get_api_key() -> str | None:
+    try:
+        if CONFIG_PATH.exists():
+            cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if cfg.get("api_key"):
+                return str(cfg["api_key"]).strip()
+    except Exception:
+        pass
+    return (os.environ.get("HYPIXEL_API_KEY") or "").strip() or None
+
+
+def save_api_key(key: str):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_PATH.write_text(json.dumps({"api_key": key.strip()}, indent=2), encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# SQLite cache
+# ---------------------------------------------------------------------------
+
+def db_connect() -> sqlite3.Connection:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(DB_PATH), timeout=15)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+SCHEMA_SQL = """
+            CREATE TABLE IF NOT EXISTS players (
+                uuid TEXT PRIMARY KEY,
+                name TEXT,
+                name_lower TEXT,
+                data TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                is_demo INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_players_name_lower ON players(name_lower);
+            CREATE TABLE IF NOT EXISTS items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL,
+                player_name TEXT,
+                location TEXT,
+                item_id INTEGER,
+                meta TEXT,
+                name TEXT,
+                lore TEXT,
+                enchants TEXT,
+                nonce TEXT,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_items_uuid ON items(uuid);
+            CREATE TABLE IF NOT EXISTS snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_snapshots_uuid ON snapshots(uuid);
+            CREATE TABLE IF NOT EXISTS item_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                nonce TEXT NOT NULL,
+                ts INTEGER NOT NULL,
+                last_seen_ts INTEGER,
+                event TEXT NOT NULL,
+                uuid TEXT,
+                player_name TEXT,
+                prev_uuid TEXT,
+                prev_player_name TEXT,
+                state TEXT,
+                prev_state TEXT,
+                state_hash TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_item_events_nonce ON item_events(nonce);
+            CREATE INDEX IF NOT EXISTS idx_item_events_uuid ON item_events(uuid);
+            CREATE INDEX IF NOT EXISTS idx_item_events_ts ON item_events(ts);
+            CREATE TABLE IF NOT EXISTS presence_sessions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL,
+                start_ts INTEGER NOT NULL,
+                end_ts INTEGER,
+                last_seen_ts INTEGER,
+                source TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_presence_sessions_uuid ON presence_sessions(uuid);
+            CREATE TABLE IF NOT EXISTS presence_state (
+                uuid TEXT PRIMARY KEY,
+                online INTEGER NOT NULL DEFAULT 0,
+                last_checked INTEGER,
+                last_online_ts INTEGER,
+                last_logout_ts INTEGER
+            );
+            CREATE TABLE IF NOT EXISTS skin_history (
+                uuid TEXT NOT NULL,
+                hash TEXT NOT NULL,
+                texture_id TEXT,
+                model TEXT,
+                first_seen INTEGER,
+                last_seen INTEGER,
+                changed_at INTEGER,
+                sources TEXT,
+                PRIMARY KEY (uuid, hash)
+            );
+            CREATE TABLE IF NOT EXISTS name_history (
+                uuid TEXT NOT NULL,
+                name TEXT NOT NULL,
+                changed_at INTEGER,
+                sources TEXT,
+                PRIMARY KEY (uuid, name)
+            );
+            CREATE TABLE IF NOT EXISTS known_names (
+                uuid TEXT PRIMARY KEY,
+                name TEXT,
+                updated_at INTEGER
+            );
+"""
+
+
+def db_init():
+    with db_connect() as conn:
+        conn.executescript(SCHEMA_SQL)
+        # migrations for databases created by older versions
+        cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
+        if "meta" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN meta TEXT")
+        conn.commit()
+
+
+def save_player(conn, data: dict, is_demo: bool = False):
+    now = int(data.get("updatedAt") or time.time() * 1000)
+    conn.execute(
+        """INSERT INTO players (uuid, name, name_lower, data, updated_at, is_demo)
+           VALUES (?, ?, ?, ?, ?, ?)
+           ON CONFLICT(uuid) DO UPDATE SET
+             name=excluded.name, name_lower=excluded.name_lower, data=excluded.data,
+             updated_at=excluded.updated_at, is_demo=excluded.is_demo""",
+        (data["uuid"], data["name"], data["name"].lower(), json.dumps(data, ensure_ascii=False), now, 1 if is_demo else 0),
+    )
+    conn.execute("DELETE FROM items WHERE uuid = ?", (data["uuid"],))
+    for it in data.get("mystics") or []:
+        conn.execute(
+            """INSERT INTO items (uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                data["uuid"], data["name"], it.get("location"), it.get("id"),
+                str(it.get("damage")) if it.get("damage") is not None else None, it.get("name"),
+                "\n".join(it.get("lore") or []),
+                json.dumps(it.get("enchants") or [], ensure_ascii=False),
+                str(it.get("nonce")) if it.get("nonce") is not None else None, now,
+            ),
+        )
+    log_item_events(conn, data)
+
+
+def item_state(it: dict) -> dict:
+    return {
+        "name": it.get("name"),
+        "lore": list(it.get("lore") or []),
+        "enchants": list(it.get("enchants") or []),
+        "itemId": it.get("id") if it.get("id") is not None else it.get("itemId"),
+        "location": it.get("location"),
+        "nonce": str(it.get("nonce")) if it.get("nonce") is not None else None,
+    }
+
+
+def item_state_hash(it: dict) -> str:
+    payload = {
+        "name": it.get("name"),
+        "lore": it.get("lore") or [],
+        "enchants": it.get("enchants") or [],
+        "id": it.get("id") if it.get("id") is not None else it.get("itemId"),
+        "count": it.get("count") or 1,
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+
+
+def log_item_events(conn, data: dict):
+    """Record first sightings, ownership changes, and item-state changes per nonce."""
+    now = int(data.get("updatedAt") or time.time() * 1000)
+    uuid = data.get("uuid")
+    name = data.get("name")
+    for it in data.get("mystics") or []:
+        nonce = it.get("nonce")
+        if nonce is None:
+            continue
+        nonce_s = str(nonce)
+        state = item_state(it)
+        shash = item_state_hash(it)
+        prev = conn.execute(
+            "SELECT * FROM item_events WHERE nonce = ? ORDER BY id DESC LIMIT 1", (nonce_s,)
+        ).fetchone()
+        state_json = json.dumps(state, ensure_ascii=False)
+        if prev is None:
+            conn.execute(
+                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                   VALUES (?, ?, ?, 'first_seen', ?, ?, NULL, NULL, ?, NULL, ?)""",
+                (nonce_s, now, now, uuid, name, state_json, shash),
+            )
+        elif prev["uuid"] != uuid:
+            conn.execute(
+                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                   VALUES (?, ?, ?, 'owner_change', ?, ?, ?, ?, ?, ?, ?)""",
+                (nonce_s, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
+            )
+        elif prev["state_hash"] != shash:
+            conn.execute(
+                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                   VALUES (?, ?, ?, 'state_change', ?, ?, ?, ?, ?, ?, ?)""",
+                (nonce_s, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
+            )
+        else:
+            conn.execute("UPDATE item_events SET last_seen_ts = ? WHERE id = ?", (now, prev["id"]))
+            continue
+        conn.execute(
+            """DELETE FROM item_events WHERE nonce = ? AND id NOT IN (
+                   SELECT id FROM item_events WHERE nonce = ? ORDER BY id DESC LIMIT 100)""",
+            (nonce_s, nonce_s),
+        )
+
+
+def player_item_history(conn, data: dict) -> dict:
+    """Summarise tracked history for each mystic currently held by this player."""
+    out = {}
+    for it in data.get("mystics") or []:
+        nonce = it.get("nonce")
+        if nonce is None:
+            continue
+        nonce_s = str(nonce)
+        rows = conn.execute(
+            "SELECT event, uuid, player_name, ts, last_seen_ts FROM item_events WHERE nonce = ? ORDER BY id ASC",
+            (nonce_s,),
+        ).fetchall()
+        owners = []
+        seen = set()
+        for r in rows:
+            if r["uuid"] not in seen:
+                seen.add(r["uuid"])
+                owners.append({"uuid": r["uuid"], "name": r["player_name"]})
+        out[nonce_s] = {
+            "firstSeen": rows[0]["ts"] if rows else None,
+            "lastSeen": max((r["last_seen_ts"] or r["ts"]) for r in rows) if rows else None,
+            "owners": owners,
+            "ownersCount": len(owners),
+            "events": len(rows),
+            "traded": any(r["event"] == "owner_change" for r in rows),
+            "changed": any(r["event"] == "state_change" for r in rows),
+            "previousOwners": [o for o in owners if o["uuid"] != data.get("uuid")],
+        }
+    return out
+
+
+SNAPSHOT_KEYS = [
+    "kills", "deaths", "assists", "xp", "gold", "lifetimeGold", "playtime",
+    "highestStreak", "damageDealt", "renown", "tierThrees", "bounty",
+]
+
+
+def make_snapshot(data: dict, ts: int, factor: float = 1.0) -> dict:
+    st = data.get("stats") or {}
+    snap = {"ts": ts}
+    for k in SNAPSHOT_KEYS:
+        v = data.get("bounty") if k == "bounty" else st.get(k)
+        try:
+            snap[k] = round(float(v or 0) * factor, 2)
+        except Exception:
+            snap[k] = 0
+    snap["level"] = data.get("level")
+    snap["prestige"] = data.get("prestige")
+    return snap
+
+
+def save_snapshot(conn, data: dict, ts: int | None = None):
+    ts = ts or int(time.time() * 1000)
+    snap = make_snapshot(data, ts)
+    conn.execute(
+        "INSERT INTO snapshots (uuid, ts, data) VALUES (?, ?, ?)",
+        (data["uuid"], ts, json.dumps(snap)),
+    )
+    conn.execute(
+        """DELETE FROM snapshots WHERE uuid = ? AND id NOT IN (
+               SELECT id FROM snapshots WHERE uuid = ? ORDER BY ts DESC, id DESC LIMIT 60)""",
+        (data["uuid"], data["uuid"]),
+    )
+
+
+def get_history(conn, uuid: str) -> list[dict]:
+    out = []
+    for r in conn.execute("SELECT data FROM snapshots WHERE uuid = ? ORDER BY ts ASC, id ASC", (uuid,)):
+        try:
+            out.append(json.loads(r["data"]))
+        except Exception:
+            pass
+    return out
+
+
+POSITION_STATS = [
+    "kills", "kdr", "kadr", "highestStreak", "damageDealt", "lifetimeGold",
+    "playtime", "xp", "renown", "tierThrees", "bounty", "level", "prestige",
+]
+
+
+def _stat_of(d: dict, key: str):
+    if key in ("level", "prestige", "bounty"):
+        return d.get(key)
+    return (d.get("stats") or {}).get(key)
+
+
+def compute_positions(conn, data: dict) -> dict:
+    """Rank the player against all cached players for a handful of stats."""
+    players = []
+    for r in conn.execute("SELECT data FROM players"):
+        try:
+            players.append(json.loads(r["data"]))
+        except Exception:
+            pass
+    positions = {}
+    for key in POSITION_STATS:
+        vals = [v for v in (_stat_of(d, key) for d in players) if isinstance(v, (int, float))]
+        mine = _stat_of(data, key)
+        if not vals or not isinstance(mine, (int, float)):
+            continue
+        better = sum(1 for v in vals if v > mine)
+        total = len(vals)
+        positions[key] = {
+            "rank": better + 1,
+            "total": total,
+            "percentile": round(100.0 * (total - better) / total, 1),
+        }
+    return positions
+
+
+def strip_mc(s) -> str:
+    return re.sub("\u00a7.", "", str(s or ""))
+
+
+def xml_escape(s) -> str:
+    return (str(s or "").replace("&", "&amp;").replace("<", "&lt;")
+            .replace(">", "&gt;").replace('"', "&quot;"))
+
+
+def fmt_playtime_py(minutes) -> str:
+    m = int(minutes or 0)
+    return f"{m // 60}h {m % 60}m"
+
+
+def build_card_svg(d: dict) -> str:
+    """Render a shareable 900x430 stat card as SVG."""
+    st = d.get("stats") or {}
+    name = xml_escape(strip_mc(d.get("formattedName") or d.get("name") or "?"))
+    level = xml_escape(strip_mc(d.get("formattedLevel") or ""))
+    boxes = [
+        ("Kills", f"{int(st.get('kills') or 0):,}"),
+        ("K/D", f"{float(st.get('kdr') or 0):.2f}"),
+        ("Best Streak", f"{int(st.get('highestStreak') or 0):,}"),
+        ("Lifetime Gold", f"{float(st.get('lifetimeGold') or 0):,.0f}g"),
+        ("Playtime", fmt_playtime_py(d.get("playtime"))),
+        ("Bounty", f"{int(d.get('bounty') or 0):,}g"),
+    ]
+    out = [
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 430" width="900" height="430" font-family="Segoe UI, Arial, sans-serif">',
+        '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0" stop-color="#16251a"/><stop offset="1" stop-color="#0b100c"/></linearGradient></defs>',
+        '<rect x="0" y="0" width="900" height="430" rx="26" fill="url(#bg)"/>',
+        '<rect x="1" y="1" width="898" height="428" rx="25" fill="none" stroke="#2f4a38" stroke-width="2"/>',
+        '<text x="42" y="92" font-size="58">\U0001F43C</text>',
+        f'<text x="122" y="74" font-size="34" font-weight="700" fill="#e4efe6">{name}</text>',
+        f'<text x="122" y="108" font-size="20" fill="#6fe07d">{level}</text>',
+    ]
+    coords = [(44, 150), (330, 150), (616, 150), (44, 258), (330, 258), (616, 258)]
+    for (label, value), (x, y) in zip(boxes, coords):
+        out.append(f'<rect x="{x}" y="{y}" width="240" height="90" rx="16" fill="#16201a" stroke="#26382c" stroke-width="1.5"/>')
+        out.append(f'<text x="{x + 20}" y="{y + 32}" font-size="13" fill="#8ea595" letter-spacing="1">{xml_escape(label.upper())}</text>')
+        out.append(f'<text x="{x + 20}" y="{y + 70}" font-size="29" font-weight="700" fill="#ffcc66">{xml_escape(value)}</text>')
+    out.append('<text x="44" y="398" font-size="13" fill="#5f7466">PitPanda Local · Hypixel Pit stats</text>')
+    out.append('<text x="856" y="398" font-size="13" fill="#5f7466" text-anchor="end">pitpanda.rocks remake</text>')
+    out.append('</svg>')
+    return "\n".join(out)
+
+
+def get_cached_player(conn, ident: str):
+    ident = (ident or "").strip()
+    if is_uuid(ident):
+        row = conn.execute("SELECT * FROM players WHERE uuid = ?", (dash_uuid(ident),)).fetchone()
+        if row:
+            return row
+    row = conn.execute("SELECT * FROM players WHERE name_lower = ?", (ident.lower(),)).fetchone()
+    if row:
+        return row
+    # also try the dashed uuid form
+    return conn.execute("SELECT * FROM players WHERE uuid = ?", (ident,)).fetchone()
+
+
+# ---------------------------------------------------------------------------
+# PitPanda public API (keyless fallback source: cached stats, global
+# leaderboards, global positions, scammer flags, random players)
+# ---------------------------------------------------------------------------
+
+def pitpanda_get(path: str, ttl_ms: int = _PP_TTL_MS):
+    now = int(time.time() * 1000)
+    hit = _PP_CACHE.get(path)
+    if hit and now - hit[0] < ttl_ms:
+        return hit[1]
+    req = urllib.request.Request(
+        PITPANDA_BASE + path,
+        headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        try:
+            msg = json.loads(body).get("error") or body
+        except Exception:
+            msg = body
+        raise RuntimeError(f"PitPanda API error {exc.code}: {str(msg)[:160]}")
+    if len(_PP_CACHE) > 400:
+        _PP_CACHE.clear()
+    _PP_CACHE[path] = (now, data)
+    return data
+
+
+def roman_to_int(s: str) -> int:
+    vals = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100, "D": 500, "M": 1000}
+    total = 0
+    prev = 0
+    for ch in reversed(str(s or "").upper()):
+        v = vals.get(ch, 0)
+        if v < prev:
+            total -= v
+        else:
+            total += v
+            prev = v
+    return total
+
+
+def parse_formatted_level(text: str):
+    """Parse '§5[§eXXI§5-§4§l82§r§5]' -> (prestige, level); '[42]' -> (0, 42)."""
+    plain = strip_mc(text)
+    m = re.search(r"\[([IVXLCDM]+)-(\d+)\]", plain)
+    if m:
+        return roman_to_int(m.group(1)), int(m.group(2))
+    m = re.search(r"\[(\d+)\]", plain)
+    if m:
+        return 0, int(m.group(1))
+    return 0, 0
+
+
+def parse_iso_ms(value):
+    if not value:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    s = str(value).strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def pitpanda_doc_to_player(doc: dict, pitmaster: dict, now_ms: int | None = None) -> dict:
+    """Convert a PitPanda playerDoc into the same shape as process_player()."""
+    now_ms = now_ms or int(time.time() * 1000)
+    prestiges = pitmaster["Pit"]["Prestiges"]
+    levels = pitmaster["Pit"]["Levels"]
+
+    uuid = dash_uuid(str(doc.get("_id") or ""))
+    name = doc.get("name") or "Unknown"
+    formatted_level = doc.get("formattedLevel") or ""
+    formatted_rank = doc.get("formattedRank") or "\u00a77"
+    coloured = doc.get("colouredName") or ("\u00a7a" + name)
+    rank = doc.get("rank") or "NON"
+    formatted_name = (formatted_rank + " " + coloured) if rank not in (None, "", "NON") else coloured
+
+    prestige_times = doc.get("prestigeTimes") if isinstance(doc.get("prestigeTimes"), list) else []
+    parsed_prestige, parsed_level = parse_formatted_level(formatted_level)
+    prestige = parsed_prestige or len(prestige_times)
+    prestige_idx = max(0, min(prestige, len(prestiges) - 1))
+    xp = int(doc.get("xp") or 0)
+    prestige_xp = xp - (prestiges[prestige - 1]["SumXp"] if prestige > 0 and prestige - 1 < len(prestiges) else 0)
+    prestige_xp = max(0, prestige_xp)
+    lvl = calc_level(prestige, prestige_xp, prestiges, levels)
+    level = parsed_level or lvl["level"]
+
+    def num(key, default=0.0):
+        v = doc.get(key)
+        if v is None:
+            return default
+        try:
+            return float(v)
+        except Exception:
+            return default
+
+    def integer(key):
+        return int(num(key))
+
+    kills = integer("kills")
+    deaths = integer("deaths")
+    assists = integer("assists")
+    damage_dealt = integer("damageDealt")
+    damage_received = integer("damageReceived")
+    melee_dealt = integer("meleeDamageDealt")
+    melee_recv = integer("meleeDamageReceived")
+    bow_dealt = integer("bowDamageDealt")
+    bow_recv = integer("bowDamageReceived")
+    arrows_fired = integer("arrowShots")
+    arrow_hits = integer("arrowHits")
+    playtime = integer("playtime")
+    lifetime_gold = num("lifetimeGold")
+    hours = max(playtime / 60.0, 1e-9)
+    dark_pants = integer("darkPants")
+    renown = integer("renown")
+
+    stats = {
+        "kills": kills, "assists": assists, "deaths": deaths,
+        "kdr": round(num("kdr", kills / max(deaths, 1)), 3),
+        "kadr": round(num("kadr", (kills + assists) / max(deaths, 1)), 3),
+        "damageDealt": damage_dealt, "damageReceived": damage_received,
+        "damageRatio": round(num("damageRatio", damage_dealt / max(damage_received, 1)), 3),
+        "highestStreak": integer("highestStreak"),
+        "xp": xp, "gold": round(num("gold"), 2), "lifetimeGold": round(lifetime_gold, 2),
+        "playtime": playtime,
+        "contracts": integer("contracts"), "contractsStarted": integer("contractsStarted"),
+        "contractsRatio": round(num("contractsRatio", integer("contracts") / max(integer("contractsStarted"), 1)), 3),
+        "gapples": integer("gapples"), "gheads": integer("gheads"),
+        "lavaBuckets": integer("lavaBuckets"), "soups": integer("soups"),
+        "tierOnes": integer("tierOnes"), "tierTwos": integer("tierTwos"), "tierThrees": integer("tierThrees"),
+        "darkPants": dark_pants, "darkPantsT2": integer("darkPantsT2"),
+        "leftClicks": integer("leftClicks"), "chatMessages": integer("chatMessages"),
+        "wheatFarmed": integer("wheatFarmed"), "fishedAnything": integer("fishedAnything"),
+        "fishedFish": integer("fishedFish"), "blocksBroken": integer("blocksBroken"),
+        "blocksPlaced": integer("blocksPlaced"), "kingsQuests": integer("kingsQuests"),
+        "sewerTreasures": integer("sewerTreasures"), "nightQuests": integer("nightQuests"),
+        "renown": renown, "lifetimeRenown": integer("lifetimeRenown") or (renown + 2 * dark_pants),
+        "arrowShots": arrows_fired, "arrowHits": arrow_hits,
+        "bowAccuracy": round(num("bowAccuracy", arrow_hits / max(arrows_fired, 1)), 3),
+        "swordHits": integer("swordHits"),
+        "meleeDamageDealt": melee_dealt, "meleeDamageReceived": melee_recv,
+        "meleeDamageRatio": round(num("meleeDamageRatio", melee_dealt / max(melee_recv, 1)), 3),
+        "bowDamageDealt": bow_dealt, "bowDamageReceived": bow_recv,
+        "bowDamageRatio": round(num("bowDamageRatio", bow_dealt / max(bow_recv, 1)), 3),
+        "jumpsIntoPit": integer("jumpsIntoPit"), "launcherLaunches": integer("launcherLaunches"),
+        "totalJumps": integer("totalJumps") or (integer("jumpsIntoPit") + integer("launcherLaunches")),
+        "joins": integer("joins"), "enderchestOpened": integer("enderchestOpened"),
+        "diamondItemsPurchased": integer("diamondItemsPurchased"),
+        "hiddenJewelsTriggered": integer("hiddenJewelsTriggered"),
+        "fishingRodCasts": integer("fishingRodCasts"), "bountiesClaimed": integer("bountiesClaimed"),
+        "ragePotatoesEaten": integer("ragePotatoesEaten"), "obsidianBroken": integer("obsidianBroken"),
+        "ingotsPickedUp": integer("ingotsPickedUp"), "ingotsGold": round(num("ingotsGold"), 2),
+        "vampireHealedHp": integer("vampireHealedHp"), "genesisPoints": integer("genesisPoints"),
+        "xpHourly": round(num("xpHourly", xp / hours), 1),
+        "goldHourly": round(num("goldHourly", lifetime_gold / hours), 1),
+        "killsHourly": round(num("killsHourly", kills / hours), 1),
+        "killAssistHourly": round(num("killAssistHourly", (kills + assists) / hours), 1),
+    }
+
+    history = []
+    for i, ts in enumerate(prestige_times):
+        history.append({"prestige": i + 1, "timestamp": parse_iso_ms(ts), "gold": 0, "unlocks": []})
+
+    flag = doc.get("flag") if isinstance(doc.get("flag"), dict) else None
+    return {
+        "uuid": uuid, "name": name, "rank": rank, "prefix": formatted_rank,
+        "formattedName": formatted_name,
+        "level": level, "prestige": prestige,
+        "formattedLevel": formatted_level or format_level(prestige, level, pitmaster),
+        "xp": xp, "prestigeXp": prestige_xp,
+        "xpProgress": {"value": prestige_xp, "max": prestiges[prestige_idx]["TotalXp"]},
+        "goldProgress": {"value": 0, "max": prestiges[prestige_idx]["GoldReq"]},
+        "gold": stats["gold"], "playtime": playtime, "bounty": integer("bounty"),
+        "renown": renown, "bounties": [],
+        "online": False, "gameType": None,
+        "lastLogin": None, "lastLogout": None, "lastSave": parse_iso_ms(doc.get("lastsave")),
+        "discord": doc.get("discord"),
+        "flag": flag,
+        "allegiance": doc.get("allegiance"),
+        "stats": stats,
+        "inventories": {"main": [], "armor": [], "enderchest": [], "stash": [], "well": []},
+        "mystics": [], "perks": [], "killstreaks": [], "renownUnlocks": [], "upgrades": [],
+        "prestigeHistory": history,
+        "globalPositions": {},
+        "source": "pitpanda",
+        "sources": ["pitpanda"],
+        "providerVersion": 4,
+        "updatedAt": now_ms,
+    }
+
+
+def fetch_hypixel_player(ident: str, api_key: str, pitmaster: dict, now: int) -> dict:
+    uuid = resolve_uuid(ident)
+    player_resp = hypixel_get(f"/v2/player?uuid={urllib.parse.quote(uuid)}", api_key)
+    if not player_resp.get("success"):
+        raise RuntimeError(str(player_resp.get("cause") or "Hypixel API request failed."))
+    player = player_resp.get("player")
+    if not player:
+        raise RuntimeError("Player not found on Hypixel.")
+    if not ((player.get("stats") or {}).get("Pit")):
+        raise RuntimeError("This player has never played The Pit.")
+    try:
+        status = hypixel_get(f"/v2/status?uuid={urllib.parse.quote(uuid)}", api_key)
+    except Exception:
+        status = None
+    data = process_player(player, status, pitmaster, now_ms=now)
+    data["source"] = "hypixel"
+    data["sources"] = ["hypixel", "mojang"]
+    return data
+
+
+def enrich_with_pitpanda(data: dict):
+    """Non-fatal enrichment: global rankings and scammer flag from PitPanda's public API."""
+    key = urllib.parse.quote(data.get("uuid") or data.get("name") or "")
+    try:
+        pos = pitpanda_get("/api/position/" + key)
+        if isinstance(pos, dict) and pos.get("success"):
+            ranks = pos.get("rankings") or {}
+            data["globalPositions"] = {k: v for k, v in ranks.items() if isinstance(v, (int, float))}
+    except Exception:
+        pass
+    try:
+        doc_resp = pitpanda_get("/api/playerDoc/" + key)
+        doc = doc_resp.get("Doc") if isinstance(doc_resp, dict) else None
+        if isinstance(doc, dict):
+            if isinstance(doc.get("flag"), dict):
+                data["flag"] = doc["flag"]
+            if doc.get("searches"):
+                data["pitpandaSearches"] = doc.get("searches")
+    except Exception:
+        pass
+    if "pitpanda" not in data.get("sources", []):
+        data.setdefault("sources", ["hypixel"]).append("pitpanda")
+
+
+def _pp_item_to_ours(it, slot: int, location: str):
+    """Convert a PitPanda SimpleItem ({name,id,desc,meta,count,nonce,mysticEnchants,vanillaEnchants})."""
+    if not isinstance(it, dict) or not it.get("name") or not it.get("id"):
+        return None
+    enchants = []
+    for e in it.get("mysticEnchants") or []:
+        if isinstance(e, dict) and e.get("key") is not None:
+            enchants.append({"key": str(e.get("key")), "tier": e.get("tier")})
+    vanilla = [str(x) for x in (it.get("vanillaEnchants") or [])]
+    nonce = it.get("nonce")
+    lore = [str(x) for x in (it.get("desc") or [])]
+    name = str(it.get("name"))
+    if not enchants:
+        enchants = parse_enchants_from_lore(lore)
+    out = {
+        "slot": slot, "location": location, "id": it.get("id"),
+        "count": it.get("count", 1), "damage": it.get("meta", 0),
+        "name": name, "lore": lore, "enchants": enchants,
+        "vanilla_enchants": vanilla, "nonce": nonce,
+    }
+    haystack = (name + " " + " ".join(lore)).lower()
+    out["mystic"] = bool(enchants) or nonce is not None or "mystic" in haystack
+    return out
+
+
+def _pp_inv_list(items, location: str) -> list:
+    return [_pp_item_to_ours(it, idx, location) for idx, it in enumerate(items or [])]
+
+
+def _pp_interval_from_desc(desc) -> int | None:
+    for line in desc or []:
+        plain = strip_mc(line)
+        if "Triggers on:" in plain:
+            m = re.search(r"(\d+)\s*kills", plain)
+            if m:
+                return int(m.group(1))
+    return None
+
+
+def _pp_built_list(items) -> list:
+    out = []
+    for it in items or []:
+        if isinstance(it, dict) and it.get("name"):
+            out.append({
+                "key": "",
+                "name": strip_mc(it.get("name")),
+                "description": [str(x) for x in (it.get("desc") or [])],
+            })
+    return out
+
+
+def _pp_renown_unlocks(renown_shop) -> list:
+    out = []
+    for it in renown_shop or []:
+        if isinstance(it, dict) and it.get("name") and (it.get("count") or 0) > 0:
+            out.append({"key": None, "name": strip_mc(it.get("name")).strip(), "tier": None, "acquireDate": None})
+    return out
+
+
+def _fetch_pitpanda_doc_only(ident: str, pitmaster: dict, now: int) -> dict:
+    resp = pitpanda_get("/api/playerDoc/" + urllib.parse.quote(ident))
+    doc = resp.get("Doc") if isinstance(resp, dict) else None
+    if not (isinstance(resp, dict) and resp.get("success") and isinstance(doc, dict)):
+        raise RuntimeError("Player not in PitPanda's cache.")
+    return pitpanda_doc_to_player(doc, pitmaster, now_ms=now)
+
+
+def fetch_pitpanda_player(ident: str, pitmaster: dict, now: int) -> dict:
+    """Keyless PitPanda aggregation: bot/profile (inventories+stats) + chattriggers (prestige history)."""
+    key = urllib.parse.quote(ident)
+    bot = None
+    ct = None
+    errors = []
+
+    try:
+        resp = pitpanda_get("/api/bot/profile/" + key)
+        if isinstance(resp, dict) and resp.get("success") and isinstance(resp.get("data"), dict):
+            bot = resp["data"]
+    except Exception as exc:
+        errors.append(f"bot/profile: {exc}")
+
+    try:
+        resp = pitpanda_get("/api/chattriggers/" + key)
+        if isinstance(resp, dict) and resp.get("success") and isinstance(resp.get("data"), dict):
+            ct = resp["data"]
+    except Exception as exc:
+        errors.append(f"chattriggers: {exc}")
+
+    doc = None
+    if bot and isinstance(bot.get("doc"), dict):
+        doc = bot["doc"]
+    elif ct and isinstance(ct.get("doc"), dict):
+        doc = ct["doc"]
+    if doc is None:
+        try:
+            data = _fetch_pitpanda_doc_only(ident, pitmaster, now)
+            data["sources"] = ["pitpanda"]
+            return data
+        except Exception as exc:
+            errors.append(f"playerDoc: {exc}")
+            raise RuntimeError("; ".join(errors) or "Player not in PitPanda's cache.")
+
+    data = pitpanda_doc_to_player(doc, pitmaster, now_ms=now)
+    data["sources"] = ["pitpanda"]
+
+    if bot:
+        if bot.get("online") is not None:
+            data["online"] = bool(bot.get("online"))
+        if bot.get("lastSave"):
+            data["lastSave"] = int(bot["lastSave"])
+        if bot.get("gold") is not None:
+            data["gold"] = round(float(bot.get("gold") or 0), 2)
+            data["stats"]["gold"] = data["gold"]
+        if bot.get("playtime") is not None:
+            data["playtime"] = int(bot.get("playtime") or 0)
+            data["stats"]["playtime"] = data["playtime"]
+        if bot.get("renown") is not None:
+            data["renown"] = int(bot.get("renown") or 0)
+            data["stats"]["renown"] = data["renown"]
+        if bot.get("lifetimeRenown") is not None:
+            data["stats"]["lifetimeRenown"] = int(bot.get("lifetimeRenown") or 0)
+        if bot.get("kills") is not None:
+            data["stats"]["kills"] = int(bot.get("kills") or 0)
+        if bot.get("deaths") is not None:
+            data["stats"]["deaths"] = int(bot.get("deaths") or 0)
+        if bot.get("kdr") is not None:
+            data["stats"]["kdr"] = round(float(bot.get("kdr") or 0), 3)
+        if bot.get("xp") is not None:
+            data["xp"] = int(bot.get("xp") or 0)
+            data["stats"]["xp"] = data["xp"]
+
+        for src_key, dst in (("xpProgress", "xpProgress"), ("goldProgress", "goldProgress"), ("renownProgress", "renownProgress")):
+            prog = bot.get(src_key)
+            if isinstance(prog, dict) and prog.get("displayGoal"):
+                data[dst] = {"value": prog.get("displayCurrent") or 0, "max": prog.get("displayGoal") or 1}
+
+        rankings = bot.get("rankings") or {}
+        data["globalPositions"] = {k: v for k, v in rankings.items() if isinstance(v, (int, float))}
+        if isinstance(bot.get("tradelimit"), dict):
+            data["tradeLimit"] = bot["tradelimit"]
+
+        inv = bot.get("inventories") or {}
+        inventories = {
+            "main": _pp_inv_list(inv.get("main"), "main"),
+            "armor": _pp_inv_list(inv.get("armor"), "armor"),
+            "enderchest": _pp_inv_list(inv.get("enderchest"), "enderchest"),
+            "stash": _pp_inv_list(inv.get("stash"), "stash"),
+            "well": _pp_inv_list(inv.get("well"), "well"),
+        }
+        data["inventories"] = inventories
+        data["mystics"] = [it for items in inventories.values() for it in items if it and it.get("mystic")]
+
+        killstreaks = []
+        for it in inv.get("killstreaks") or []:
+            if isinstance(it, dict) and it.get("name"):
+                desc = [str(x) for x in (it.get("desc") or [])]
+                killstreaks.append({
+                    "key": "",
+                    "name": strip_mc(it.get("name")),
+                    "description": desc,
+                    "interval": _pp_interval_from_desc(desc),
+                })
+        data["perks"] = _pp_built_list(inv.get("perks"))
+        data["killstreaks"] = killstreaks
+        data["upgrades"] = _pp_built_list(inv.get("upgrades"))
+        data["renownUnlocks"] = _pp_renown_unlocks(inv.get("renownShop"))
+
+    if ct:
+        if ct.get("formattedName"):
+            data["formattedName"] = ct["formattedName"]
+        if ct.get("formattedLevel"):
+            data["formattedLevel"] = ct["formattedLevel"]
+        if ct.get("level") is not None:
+            data["level"] = int(ct.get("level") or 0)
+        if ct.get("prestige") is not None:
+            data["prestige"] = int(ct.get("prestige") or 0)
+        if ct.get("lastLogout"):
+            data["lastLogout"] = int(ct["lastLogout"])
+        if ct.get("lastSave"):
+            data["lastSave"] = int(ct["lastSave"])
+        if ct.get("online") is not None:
+            data["online"] = bool(ct.get("online"))
+
+        for disp in ct.get("displays") or []:
+            if isinstance(disp, dict) and disp.get("display_type") == "flag":
+                data["flag"] = {"type": disp.get("type"), "notes": disp.get("notes")}
+                break
+
+        history = []
+        for i, pres in enumerate(ct.get("prestiges") or []):
+            if not isinstance(pres, dict):
+                continue
+            unlocks = []
+            for u in pres.get("unlocks") or []:
+                if isinstance(u, dict):
+                    unlocks.append({
+                        "key": u.get("key"),
+                        "name": u.get("displayName") or str(u.get("key") or "").replace("_", " ").title(),
+                        "tier": u.get("tier"),
+                        "acquireDate": u.get("timestamp"),
+                        "type": u.get("type"),
+                    })
+            history.append({
+                "prestige": i,
+                "timestamp": pres.get("timestamp"),
+                "gold": round(float(pres.get("gold") or 0), 2),
+                "unlocks": unlocks,
+            })
+        if history:
+            data["prestigeHistory"] = history
+
+        # NBT inventories as fallback if bot/profile was unavailable
+        if not bot and isinstance(ct.get("nbtInventories"), dict):
+            nbt_inv = ct["nbtInventories"]
+            inventories = {
+                "main": build_inventory(nbt_inv.get("inventory"), "main", shift_main=True),
+                "armor": build_inventory(nbt_inv.get("armor"), "armor", reverse=True),
+                "enderchest": build_inventory(nbt_inv.get("enderchest"), "enderchest"),
+                "stash": build_inventory(nbt_inv.get("stash"), "stash"),
+                "well": [],
+            }
+            data["inventories"] = inventories
+            data["mystics"] = [it for items in inventories.values() for it in items if it and it.get("mystic")]
+            built = ct.get("builtInventories") or {}
+            killstreaks = []
+            for it in built.get("killstreaks") or []:
+                if isinstance(it, dict) and it.get("name"):
+                    desc = [str(x) for x in (it.get("desc") or [])]
+                    killstreaks.append({"key": "", "name": strip_mc(it.get("name")), "description": desc, "interval": _pp_interval_from_desc(desc)})
+            data["perks"] = _pp_built_list(built.get("perks"))
+            data["killstreaks"] = killstreaks
+            data["upgrades"] = _pp_built_list(built.get("upgrades"))
+            data["renownUnlocks"] = _pp_renown_unlocks(built.get("renownShop"))
+
+    return data
+
+
+def lookup_player(ident: str, refresh: bool = False) -> dict:
+    """Aggregate from Hypixel (if a key is set) -> PitPanda public API -> local cache."""
+    ident = (ident or "").strip()
+    if not ident:
+        raise RuntimeError("Enter a player name or UUID.")
+    pitmaster = load_pitmaster()
+    now = int(time.time() * 1000)
+    with db_connect() as conn:
+        row = get_cached_player(conn, ident)
+        api_key = get_api_key()
+        if row and not refresh:
+            if row["is_demo"] and DEMO_MODE:
+                return json.loads(row["data"])
+            cached = json.loads(row["data"])
+            fresh = (now - int(row["updated_at"])) < CACHE_TTL_MS
+            # a lean PitPanda fallback row should be upgraded once a Hypixel key exists
+            # or once the richer PitPanda aggregation (v2) is available
+            if fresh and not (cached.get("source") == "pitpanda" and (api_key or cached.get("providerVersion", 0) < 4)):
+                return cached
+
+        errors = []
+        data = None
+
+        if api_key:
+            try:
+                data = fetch_hypixel_player(ident, api_key, pitmaster, now)
+            except (RuntimeError, LookupError) as exc:
+                errors.append(f"Hypixel: {exc}")
+
+        if data is None:
+            # keep a stale rich Hypixel record rather than downgrading to a leaner PitPanda record
+            if row and not api_key:
+                cached = json.loads(row["data"])
+                if cached.get("source") != "pitpanda":
+                    return cached
+            try:
+                data = fetch_pitpanda_player(ident, pitmaster, now)
+            except Exception as exc:
+                errors.append(f"PitPanda: {exc}")
+
+        if data is None:
+            if row:
+                return json.loads(row["data"])
+            if not api_key:
+                raise RuntimeError(
+                    "This player isn't in PitPanda's public cache, and no Hypixel API key is set. "
+                    "Add a free Hypixel API key in Settings for live lookups. (" + "; ".join(errors) + ")"
+                )
+            raise RuntimeError("; ".join(errors) or "Could not load player.")
+
+        if data.get("source") == "hypixel":
+            enrich_with_pitpanda(data)
+
+        record_presence(conn, data.get("uuid"), bool(data.get("online")), now,
+                        source=str(data.get("source") or ""), last_logout_ts=data.get("lastLogout"))
+        save_player(conn, data, is_demo=False)
+        save_snapshot(conn, data, now)
+        conn.commit()
+        return data
+
+
+# ---------------------------------------------------------------------------
+# Demo data
+# ---------------------------------------------------------------------------
+
+def demo_item(slot, location, item_id, name, lore, enchants=None, nonce=None):
+    return {
+        "slot": slot,
+        "location": location,
+        "id": item_id,
+        "count": 1,
+        "damage": 0,
+        "name": name,
+        "lore": lore,
+        "enchants": enchants or [],
+        "vanilla_enchants": [],
+        "nonce": nonce,
+        "mystic": bool(enchants) or nonce is not None,
+    }
+
+
+def make_demo_player(uuid, name, prestige, xp_into, cash, ptl, rank="MVP_PLUS", bounties=None, inventories=None, renown=0,
+                     perks=None, killstreaks=None, renown_unlocks=None):
+    pitmaster = load_pitmaster()
+    prestiges = pitmaster["Pit"]["Prestiges"]
+    now = int(time.time() * 1000)
+    base_xp = prestiges[min(prestige, len(prestiges)) - 1]["SumXp"] if prestige > 0 else 0
+    profile = {
+        "xp": base_xp + xp_into,
+        "cash": cash,
+        "renown": renown,
+        "prestiges": [{"index": i + 1, "timestamp": now - (prestige - i) * 86400_000} for i in range(prestige)],
+        **{("cash_during_prestige_%d" % i): 5000 + i * 1000 for i in range(prestige)},
+        "bounties": bounties or [],
+        "renown_unlocks": renown_unlocks or [],
+        "unlocks": ([{"key": "xp_boost", "tier": 1, "acquireDate": now - prestige * 86400_000 - 1000}] if prestige else []),
+    }
+    for i, k in enumerate(perks or []):
+        profile[f"selected_perk_{i}"] = k
+    for i, k in enumerate(killstreaks or []):
+        profile[f"selected_killstreak_{i}"] = k
+    unlock_pool = ["xp_boost", "gold_boost", "golden_heads", "strength_chaining", "lava_bucket", "fishing_rod", "extra_perk_slot", "tenacity", "autobuy"]
+    for i in range(1, prestige + 1):
+        key = unlock_pool[(i - 1) % len(unlock_pool)]
+        profile[f"unlocks_{i}"] = [{"key": key, "tier": 1, "acquireDate": now - (prestige - i + 1) * 86400_000}]
+        profile[f"cash_during_prestige_{i}"] = 5000 + i * 1000
+    fake = {
+        "uuid": uuid,
+        "displayname": name,
+        "newPackageRank": rank,
+        "lastLogin": now - 3 * 3600 * 1000,
+        "lastLogout": now - 2 * 3600 * 1000,
+        "stats": {
+            "Pit": {
+                "profile": profile,
+                "pit_stats_ptl": ptl,
+            }
+        },
+    }
+    data = process_player(fake, {"session": {"online": False}}, pitmaster, now_ms=now)
+    if inventories:
+        for key, items in inventories.items():
+            data["inventories"][key] = items
+        mystics = []
+        for loc, items in data["inventories"].items():
+            for it in items:
+                if it and it.get("mystic"):
+                    mystics.append(it)
+        data["mystics"] = mystics
+    data["isDemo"] = True
+    return data
+
+
+def demo_players() -> list[dict]:
+    sword_lore = [
+        "\u00a77Lives: \u00a7a5\u00a77/5",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Melee Enchants",
+        "\u00a7cGamble III",
+        "\u00a7cCombo: Heal III",
+        "\u00a77Nonce: \u00a7e100001",
+        "\u00a79\u00a7l\u00a7oRare!",
+    ]
+    bow_lore = [
+        "\u00a77Lives: \u00a7a3\u00a77/3",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Bow Enchants",
+        "\u00a7cVolley III",
+        "\u00a7cPcts III",
+        "\u00a77Nonce: \u00a7e100002",
+    ]
+    pants_lore = [
+        "\u00a77Lives: \u00a7a5\u00a77/5",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Pants Enchants",
+        "\u00a7cSweaty III",
+        "\u00a7cCritically Funky III",
+        "\u00a77Nonce: \u00a7e100003",
+    ]
+    perun_lore = [
+        "\u00a77Lives: \u00a7a2\u00a77/2",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Melee Enchants",
+        "\u00a7cPerun's Wrath III",
+        "\u00a7cExecutioner III",
+        "\u00a77Nonce: \u00a7e100004",
+    ]
+
+    inv_a = {
+        "main": [None] * 36,
+        "armor": [None] * 4,
+        "enderchest": [None] * 27,
+        "stash": [None] * 18,
+        "well": [],
+    }
+    inv_a["main"][0] = demo_item(0, "main", 276, "\u00a7cMystic Sword", sword_lore,
+                                 [{"key": "melee_gamble", "tier": 3}, {"key": "melee_combo_heal", "tier": 3}], 100001)
+    inv_a["main"][1] = demo_item(1, "main", 261, "\u00a7cMystic Bow", bow_lore,
+                                 [{"key": "bow_volley", "tier": 3}, {"key": "bow_pcts", "tier": 3}], 100002)
+    inv_a["main"][2] = demo_item(2, "main", 300, "\u00a7cMystic Pants", pants_lore,
+                                 [{"key": "pants_sweaty", "tier": 3}, {"key": "pants_critically_funky", "tier": 3}], 100003)
+    inv_a["main"][9] = demo_item(9, "main", 322, "\u00a76Golden Apple", ["\u00a77Restores health."])
+    inv_a["main"][10] = demo_item(10, "main", 373, "\u00a7dPotion", ["\u00a77Instant Health II"])
+    inv_a["armor"][3] = demo_item(3, "armor", 310, "\u00a7bDiamond Helmet", ["\u00a77Protection IV"])
+    inv_a["armor"][2] = demo_item(2, "armor", 311, "\u00a7bDiamond Chestplate", ["\u00a77Protection IV"])
+    inv_a["armor"][1] = demo_item(1, "armor", 312, "\u00a7bDiamond Leggings", ["\u00a77Protection IV"])
+    inv_a["armor"][0] = demo_item(0, "armor", 313, "\u00a7bDiamond Boots", ["\u00a77Protection IV"])
+    inv_a["enderchest"][0] = demo_item(0, "enderchest", 276, "\u00a7cMystic Sword", perun_lore,
+                                       [{"key": "melee_peruns_wrath", "tier": 3}, {"key": "melee_executioner", "tier": 3}], 100004)
+
+    p1 = make_demo_player(
+        "11111111-1111-4111-8111-111111111111", "PitPandaFan", 12, 52000, 48250.5,
+        {
+            "playtime_minutes": 91230, "kills": 48210, "deaths": 15230, "assists": 9210,
+            "max_streak": 87, "damage_dealt": 912400, "damage_received": 512300,
+            "melee_damage_dealt": 620100, "melee_damage_received": 388000,
+            "bow_damage_dealt": 292300, "bow_damage_received": 124300,
+            "arrows_fired": 41200, "arrow_hits": 19300, "sword_hits": 152300,
+            "cash_earned": 2984120.75, "contracts_completed": 412, "contracts_started": 480,
+            "gapple_eaten": 1220, "ghead_eaten": 88, "soups_drank": 640, "lava_bucket_emptied": 95,
+            "enchanted_tier1": 112, "enchanted_tier2": 64, "enchanted_tier3": 18,
+            "dark_pants_crated": 14, "dark_pants_t2": 3, "left_clicks": 1293412,
+            "chat_messages": 4120, "wheat_farmed": 88210, "fishes_fished": 3010,
+            "fished_anything": 4210, "blocks_broken": 18220, "blocks_placed": 9120,
+            "king_quest_completion": 31, "sewer_treasures_found": 215, "night_quests_completed": 44,
+            "jumped_into_pit": 410, "launched_by_launchers": 210, "joins": 1320,
+            "enderchest_opened": 912, "diamond_items_purchased": 220,
+            "hidden_jewel_triggers": 3, "fishing_rod_launched": 4120,
+            "bounties_of_500g_with_bh": 190, "rage_potatoes_eaten": 88,
+            "obsidian_broken": 412, "ingots_picked_up": 3120, "ingots_cash": 41200,
+            "vampire_healed_hp": 8820,
+        },
+        rank="MVP_PLUS",
+        bounties=[{"amount": 500}, {"amount": 250}],
+        inventories=inv_a,
+        renown=42,
+        perks=["golden_heads", "strength_chaining", "lava_bucket", "fishing_rod"],
+        killstreaks=["overdrive", "second_gapple", "extra_xp", "counter_strike"],
+        renown_unlocks=[
+            {"key": "extra_perk_slot", "tier": 0, "acquireDate": int(time.time() * 1000) - 40 * 86400_000},
+            {"key": "extra_killstreak_slot", "tier": 0, "acquireDate": int(time.time() * 1000) - 35 * 86400_000},
+            {"key": "tenacity", "tier": 1, "acquireDate": int(time.time() * 1000) - 30 * 86400_000},
+            {"key": "autobuy", "tier": 0, "acquireDate": int(time.time() * 1000) - 20 * 86400_000},
+        ],
+    )
+
+    inv_b = {
+        "main": [None] * 36, "armor": [None] * 4, "enderchest": [None] * 27,
+        "stash": [None] * 18, "well": [],
+    }
+    sword_lore_b = [
+        "\u00a77Lives: \u00a7a4\u00a77/5",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Melee Enchants",
+        "\u00a7cGamble III",
+        "\u00a7cCombo: Heal III",
+        "\u00a77Nonce: \u00a7e100005",
+    ]
+    inv_b["main"][0] = demo_item(0, "main", 276, "\u00a7cMystic Sword", sword_lore_b,
+                                 [{"key": "melee_gamble", "tier": 3}, {"key": "melee_combo_heal", "tier": 3}], 100005)
+    inv_b["main"][1] = demo_item(1, "main", 267, "\u00a77Iron Sword", ["\u00a77A basic sword."])
+
+    p2 = make_demo_player(
+        "22222222-2222-4222-8222-222222222222", "DemoKnight", 3, 18000, 3120.25,
+        {
+            "playtime_minutes": 18420, "kills": 9120, "deaths": 4210, "assists": 1120,
+            "max_streak": 22, "damage_dealt": 182400, "damage_received": 142300,
+            "melee_damage_dealt": 120100, "melee_damage_received": 108000,
+            "bow_damage_dealt": 62300, "bow_damage_received": 34300,
+            "arrows_fired": 9200, "arrow_hits": 3300, "sword_hits": 32300,
+            "cash_earned": 298120.75, "contracts_completed": 41, "contracts_started": 60,
+            "gapple_eaten": 220, "ghead_eaten": 8, "soups_drank": 140, "lava_bucket_emptied": 15,
+            "enchanted_tier1": 12, "enchanted_tier2": 4, "enchanted_tier3": 1,
+            "dark_pants_crated": 2, "dark_pants_t2": 0, "left_clicks": 129312,
+            "chat_messages": 420, "wheat_farmed": 8210, "fishes_fished": 310,
+            "fished_anything": 410, "blocks_broken": 1820, "blocks_placed": 920,
+            "king_quest_completion": 3, "sewer_treasures_found": 15, "night_quests_completed": 4,
+            "jumped_into_pit": 40, "launched_by_launchers": 20, "joins": 120,
+            "enderchest_opened": 92, "diamond_items_purchased": 20,
+            "fishing_rod_launched": 410, "bounties_of_500g_with_bh": 12,
+            "obsidian_broken": 42, "ingots_picked_up": 320, "ingots_cash": 4200,
+            "vampire_healed_hp": 820,
+        },
+        rank="VIP",
+        inventories=inv_b,
+        renown=4,
+        perks=["golden_heads", "fishing_rod", "lava_bucket"],
+        killstreaks=["overdrive", "second_gapple"],
+        renown_unlocks=[],
+    )
+
+    inv_c = {
+        "main": [None] * 36, "armor": [None] * 4, "enderchest": [None] * 27,
+        "stash": [None] * 18, "well": [],
+    }
+    bow_lore_c = [
+        "\u00a77Lives: \u00a7a3\u00a77/3",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Bow Enchants",
+        "\u00a7cVolley III",
+        "\u00a7cPcts III",
+        "\u00a77Nonce: \u00a7e100006",
+    ]
+    pants_lore_c = [
+        "\u00a77Lives: \u00a7a5\u00a77/5",
+        "\u00a77Tier: \u00a7dIII",
+        "\u00a79Pants Enchants",
+        "\u00a7cSweaty III",
+        "\u00a7cCritically Funky III",
+        "\u00a77Nonce: \u00a7e100007",
+    ]
+    inv_c["main"][0] = demo_item(0, "main", 261, "\u00a7cMystic Bow", bow_lore_c,
+                                 [{"key": "bow_volley", "tier": 3}, {"key": "bow_pcts", "tier": 3}], 100006)
+    inv_c["main"][1] = demo_item(1, "main", 300, "\u00a7cMystic Pants", pants_lore_c,
+                                 [{"key": "pants_sweaty", "tier": 3}, {"key": "pants_critically_funky", "tier": 3}], 100007)
+
+    p3 = make_demo_player(
+        "33333333-3333-4333-8333-333333333333", "MysticCollector", 25, 90000, 812345.75,
+        {
+            "playtime_minutes": 312400, "kills": 182400, "deaths": 48210, "assists": 22100,
+            "max_streak": 142, "damage_dealt": 3124400, "damage_received": 1812300,
+            "melee_damage_dealt": 2120100, "melee_damage_received": 1188000,
+            "bow_damage_dealt": 1004300, "bow_damage_received": 624300,
+            "arrows_fired": 141200, "arrow_hits": 69300, "sword_hits": 512300,
+            "cash_earned": 9984120.75, "contracts_completed": 1412, "contracts_started": 1480,
+            "gapple_eaten": 4220, "ghead_eaten": 288, "soups_drank": 2640, "lava_bucket_emptied": 395,
+            "enchanted_tier1": 512, "enchanted_tier2": 264, "enchanted_tier3": 78,
+            "dark_pants_crated": 44, "dark_pants_t2": 13, "left_clicks": 5293412,
+            "chat_messages": 14120, "wheat_farmed": 288210, "fishes_fished": 13010,
+            "fished_anything": 14210, "blocks_broken": 68220, "blocks_placed": 39120,
+            "king_quest_completion": 131, "sewer_treasures_found": 1215, "night_quests_completed": 144,
+            "jumped_into_pit": 1410, "launched_by_launchers": 1210, "joins": 3320,
+            "enderchest_opened": 2912, "diamond_items_purchased": 1220,
+            "hidden_jewel_triggers": 13, "fishing_rod_launched": 14120,
+            "bounties_of_500g_with_bh": 1190, "rage_potatoes_eaten": 288,
+            "obsidian_broken": 1412, "ingots_picked_up": 13120, "ingots_cash": 141200,
+            "vampire_healed_hp": 18820,
+        },
+        rank="MVP_PLUS",
+        bounties=[{"amount": 1000}],
+        inventories=inv_c,
+        renown=120,
+        perks=["golden_heads", "strength_chaining", "lava_bucket", "fishing_rod"],
+        killstreaks=["overdrive", "second_gapple", "extra_xp", "counter_strike"],
+        renown_unlocks=[
+            {"key": "extra_perk_slot", "tier": 0, "acquireDate": int(time.time() * 1000) - 90 * 86400_000},
+            {"key": "extra_killstreak_slot", "tier": 0, "acquireDate": int(time.time() * 1000) - 80 * 86400_000},
+            {"key": "tenacity", "tier": 1, "acquireDate": int(time.time() * 1000) - 70 * 86400_000},
+            {"key": "autobuy", "tier": 0, "acquireDate": int(time.time() * 1000) - 60 * 86400_000},
+            {"key": "golden_hearts", "tier": 0, "acquireDate": int(time.time() * 1000) - 50 * 86400_000},
+        ],
+    )
+
+    return [p1, p2, p3]
+
+
+def seed_demo(conn):
+    now = int(time.time() * 1000)
+    players = demo_players()
+    for data in players:
+        save_player(conn, data, is_demo=True)
+        conn.execute("DELETE FROM snapshots WHERE uuid = ?", (data["uuid"],))
+        for factor, ago in ((0.84, 3 * 86400_000), (0.91, 2 * 86400_000), (0.97, 86400_000), (1.0, 0)):
+            snap = make_snapshot(data, now - ago, factor=factor)
+            conn.execute(
+                "INSERT INTO snapshots (uuid, ts, data) VALUES (?, ?, ?)",
+                (data["uuid"], snap["ts"], json.dumps(snap)),
+            )
+    seed_demo_events(conn, players, now)
+    seed_demo_presence(conn, players, now)
+    conn.commit()
+
+
+def seed_demo_presence(conn, players, now):
+    """Give demo players a few plausible online sessions."""
+    day = 86400_000
+    for i, p in enumerate(players):
+        uuid = p["uuid"]
+        conn.execute("DELETE FROM presence_sessions WHERE uuid = ?", (uuid,))
+        conn.execute("DELETE FROM presence_state WHERE uuid = ?", (uuid,))
+        sessions = [
+            (now - 2 * day - 3 * 3600_000, now - 2 * day - 1 * 3600_000, "demo"),
+            (now - day - 5 * 3600_000, now - day - 2 * 3600_000, "demo"),
+        ]
+        if i == 0:
+            sessions.append((now - 4 * 3600_000, now - 2 * 3600_000, "demo"))
+        for s, e, src in sessions:
+            conn.execute(
+                "INSERT INTO presence_sessions (uuid, start_ts, end_ts, last_seen_ts, source) VALUES (?, ?, ?, ?, ?)",
+                (uuid, s, e, e, src),
+            )
+        last_online = max(e for _s, e, _src in sessions)
+        conn.execute(
+            "INSERT INTO presence_state (uuid, online, last_checked, last_online_ts, last_logout_ts) VALUES (?, 0, ?, ?, ?)",
+            (uuid, now, last_online, last_online),
+        )
+
+
+def seed_demo_events(conn, players, now):
+    """Craft a believable item-history timeline for the demo items."""
+    by_nonce = {}
+    uuid_by_name = {}
+    for p in players:
+        uuid_by_name[p["name"]] = p["uuid"]
+        for it in p.get("mystics") or []:
+            if it.get("nonce") is not None:
+                by_nonce[str(it["nonce"])] = it
+    day = 86400_000
+
+    def state_for(nonce, lore=None, enchants=None):
+        base = item_state(by_nonce[nonce])
+        if lore is not None:
+            base["lore"] = lore
+        if enchants is not None:
+            base["enchants"] = enchants
+        return base, item_state_hash(base)
+
+    for nonce in by_nonce:
+        conn.execute("DELETE FROM item_events WHERE nonce = ?", (nonce,))
+
+    def add(nonce, ts, event, owner, state, shash, prev_state=None, prev_owner=None, last_seen=None):
+        conn.execute(
+            """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (
+                nonce, ts, last_seen if last_seen is not None else ts, event,
+                uuid_by_name[owner], owner,
+                uuid_by_name[prev_owner] if prev_owner else None, prev_owner,
+                json.dumps(state, ensure_ascii=False),
+                json.dumps(prev_state, ensure_ascii=False) if prev_state else None,
+                shash,
+            ),
+        )
+
+    # 100001: upgraded by DemoKnight, then traded to PitPandaFan
+    old_sword = [
+        "\u00a77Lives: \u00a7a5\u00a77/5", "\u00a77Tier: \u00a7dII", "\u00a79Melee Enchants",
+        "\u00a7cGamble II", "\u00a7cCombo: Heal II", "\u00a77Nonce: \u00a7e100001",
+    ]
+    s_old, h_old = state_for(
+        "100001", lore=old_sword,
+        enchants=[{"key": "melee_gamble", "tier": 2}, {"key": "melee_combo_heal", "tier": 2}],
+    )
+    s_now, h_now = state_for("100001")
+    add("100001", now - 6 * day, "first_seen", "DemoKnight", s_old, h_old, last_seen=now - 5 * day - 1000)
+    add("100001", now - 5 * day, "state_change", "DemoKnight", s_now, h_now, prev_state=s_old, prev_owner="DemoKnight", last_seen=now - 2 * day - 1000)
+    add("100001", now - 2 * day, "owner_change", "PitPandaFan", s_now, h_now, prev_state=s_now, prev_owner="DemoKnight", last_seen=now)
+
+    # 100002: traded from MysticCollector to PitPandaFan
+    s_bow, h_bow = state_for("100002")
+    add("100002", now - 4 * day, "first_seen", "MysticCollector", s_bow, h_bow, last_seen=now - day - 1000)
+    add("100002", now - day, "owner_change", "PitPandaFan", s_bow, h_bow, prev_state=s_bow, prev_owner="MysticCollector", last_seen=now)
+
+    # 100003: used by PitPandaFan (lives dropped)
+    s_pants_now, h_pants_now = state_for("100003")
+    pants_old = list(s_pants_now["lore"])
+    pants_old[0] = "\u00a77Lives: \u00a7a3\u00a77/5"
+    s_pants_old, h_pants_old = state_for("100003", lore=pants_old)
+    add("100003", now - 8 * day, "first_seen", "PitPandaFan", s_pants_old, h_pants_old, last_seen=now - 3 * day - 1000)
+    add("100003", now - 3 * day, "state_change", "PitPandaFan", s_pants_now, h_pants_now, prev_state=s_pants_old, prev_owner="PitPandaFan", last_seen=now)
+
+    # 100004: perun sword sitting in PitPandaFan's ender chest (lives dropped)
+    s_perun_now, h_perun_now = state_for("100004")
+    perun_old = list(s_perun_now["lore"])
+    perun_old[0] = "\u00a77Lives: \u00a7a5\u00a77/2"
+    s_perun_old, h_perun_old = state_for("100004", lore=perun_old)
+    add("100004", now - 10 * day, "first_seen", "PitPandaFan", s_perun_old, h_perun_old, last_seen=now - 7 * day - 1000)
+    add("100004", now - 7 * day, "state_change", "PitPandaFan", s_perun_now, h_perun_now, prev_state=s_perun_old, prev_owner="PitPandaFan", last_seen=now)
+
+    # 100005..100007: single-owner items
+    for nonce, owner, age in (("100005", "DemoKnight", 3), ("100006", "MysticCollector", 4), ("100007", "MysticCollector", 5)):
+        st, sh = state_for(nonce)
+        add(nonce, now - age * day, "first_seen", owner, st, sh, last_seen=now)
+
+
+# ---------------------------------------------------------------------------
+# Online presence tracking (sessions observed while this server is running)
+# ---------------------------------------------------------------------------
+
+def record_presence(conn, uuid: str, online: bool, ts: int | None = None, source: str = "", last_logout_ts=None):
+    if not uuid:
+        return
+    ts = ts or int(time.time() * 1000)
+    open_row = conn.execute(
+        "SELECT * FROM presence_sessions WHERE uuid = ? AND end_ts IS NULL ORDER BY id DESC LIMIT 1",
+        (uuid,),
+    ).fetchone()
+    if online:
+        if open_row:
+            conn.execute("UPDATE presence_sessions SET last_seen_ts = ? WHERE id = ?", (ts, open_row["id"]))
+        else:
+            conn.execute(
+                "INSERT INTO presence_sessions (uuid, start_ts, end_ts, last_seen_ts, source) VALUES (?, ?, NULL, ?, ?)",
+                (uuid, ts, ts, source),
+            )
+        conn.execute(
+            """INSERT INTO presence_state (uuid, online, last_checked, last_online_ts, last_logout_ts)
+               VALUES (?, 1, ?, ?, NULL)
+               ON CONFLICT(uuid) DO UPDATE SET online = 1, last_checked = excluded.last_checked,
+                   last_online_ts = excluded.last_online_ts""",
+            (uuid, ts, ts),
+        )
+    else:
+        end = None
+        if open_row:
+            end = max(int(open_row["last_seen_ts"] or ts), int(open_row["start_ts"]))
+            conn.execute("UPDATE presence_sessions SET end_ts = ? WHERE id = ?", (end, open_row["id"]))
+        conn.execute(
+            """INSERT INTO presence_state (uuid, online, last_checked, last_online_ts, last_logout_ts)
+               VALUES (?, 0, ?, ?, ?)
+               ON CONFLICT(uuid) DO UPDATE SET online = 0, last_checked = excluded.last_checked,
+                   last_logout_ts = COALESCE(excluded.last_logout_ts, presence_state.last_logout_ts),
+                   last_online_ts = COALESCE(presence_state.last_online_ts, excluded.last_online_ts)""",
+            (uuid, ts, end if open_row else None, last_logout_ts or (end if open_row else None)),
+        )
+
+
+def get_presence(conn, uuid: str) -> dict:
+    st = conn.execute("SELECT * FROM presence_state WHERE uuid = ?", (uuid,)).fetchone()
+    rows = conn.execute(
+        "SELECT * FROM presence_sessions WHERE uuid = ? ORDER BY start_ts DESC LIMIT 100", (uuid,)
+    ).fetchall()
+    sessions = []
+    total = 0
+    for r in rows:
+        start = int(r["start_ts"])
+        end = r["end_ts"]
+        dur = max(0, int(end if end is not None else (r["last_seen_ts"] or start)) - start)
+        total += dur
+        sessions.append({
+            "id": r["id"], "start": start, "end": end, "lastSeen": r["last_seen_ts"],
+            "duration": dur, "source": r["source"], "ongoing": end is None,
+        })
+    return {
+        "online": bool(st["online"]) if st else False,
+        "tracked": bool(st),
+        "lastChecked": st["last_checked"] if st else None,
+        "lastOnline": st["last_online_ts"] if st else None,
+        "lastLogout": st["last_logout_ts"] if st else None,
+        "sessions": sessions,
+        "sessionCount": len(sessions),
+        "totalTrackedMs": total,
+    }
+
+
+def poll_online_statuses(limit: int = 20):
+    """Check online status of recently tracked players and record sessions."""
+    now = int(time.time() * 1000)
+    with db_connect() as conn:
+        rows = conn.execute(
+            """SELECT p.uuid, p.name FROM players p
+               LEFT JOIN presence_state s ON s.uuid = p.uuid
+               WHERE p.is_demo = 0
+               ORDER BY COALESCE(s.last_checked, 0) ASC, p.updated_at DESC
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+    api_key = get_api_key()
+    for r in rows:
+        uuid = r["uuid"]
+        online = None
+        source = ""
+        last_logout = None
+        try:
+            if api_key:
+                st = hypixel_get(f"/v2/status?uuid={urllib.parse.quote(uuid)}", api_key)
+                session = st.get("session") or {}
+                online = bool(session.get("online"))
+                source = "hypixel-status"
+            else:
+                resp = pitpanda_get("/api/bot/profile/" + urllib.parse.quote(uuid), ttl_ms=0)
+                data = resp.get("data") if isinstance(resp, dict) else None
+                if isinstance(data, dict) and data.get("online") is not None:
+                    online = bool(data.get("online"))
+                    source = "pitpanda-bot"
+                    last_logout = data.get("lastLogout")
+        except Exception:
+            continue
+        if online is None:
+            continue
+        with db_connect() as conn:
+            record_presence(conn, uuid, online, now, source=source, last_logout_ts=last_logout)
+            conn.commit()
+
+
+def start_poller(interval_s: int, limit: int = 20):
+    if interval_s <= 0:
+        return None
+
+    def loop():
+        while True:
+            time.sleep(interval_s)
+            try:
+                poll_online_statuses(limit)
+            except Exception as exc:
+                print(f"[poller] error: {exc}", file=sys.stderr)
+
+    t = threading.Thread(target=loop, daemon=True, name="pitpanda-poller")
+    t.start()
+    return t
+
+
+# ---------------------------------------------------------------------------
+# Skins: PNG codec, face/body renderer, multi-provider fetch chain
+# ---------------------------------------------------------------------------
+
+MOJANG_SESSION_URL = "https://sessionserver.mojang.com/session/minecraft/profile/"
+SKINS_DIR = DATA_DIR / "skins"
+SKIN_TTL_MS = 6 * 3600 * 1000
+_SKIN_MEM: dict = {}
+_RENDER_MEM: dict = {}
+
+# (name, kind, url template). {u} = undashed uuid, {d} = dashed uuid
+SKIN_PROVIDERS = [
+    ("mojang", "json_mojang", MOJANG_SESSION_URL + "{u}"),
+    ("minetools", "json_minetools", "https://api.minetools.eu/profile/{u}"),
+    ("playerdb", "json_playerdb", "https://playerdb.co/api/player/minecraft/{u}"),
+    ("ashcon", "json_ashcon", "https://api.ashcon.app/mojang/v2/user/{u}"),
+    ("mc-heads", "png", "https://mc-heads.net/skin/{u}"),
+    ("minotar", "png", "https://minotar.net/skin/{u}"),
+    ("visage", "png", "https://visage.surgeplay.com/skin/{u}"),
+    ("mineatar", "png", "https://api.mineatar.io/skin/{u}"),
+    ("crafthead", "png", "https://crafthead.net/skin/{u}"),
+    ("laby", "png", "https://laby.net/texture/profile/skin/{d}.png"),
+    ("crafatar", "png", "https://crafatar.com/skins/{u}"),
+    ("starlight", "png", "https://starlightskins.lunareclipse.st/api/player/skin/{u}"),
+    ("mcapi-ca", "png", "https://mcapi.ca/skin/{u}"),
+]
+
+# (name, url template) — image URLs usable directly in an <img> tag
+AVATAR_PROVIDERS = [
+    ("mc-heads", "https://mc-heads.net/avatar/{u}/{s}"),
+    ("minotar-helm", "https://minotar.net/helm/{u}/{s}"),
+    ("minotar-avatar", "https://minotar.net/avatar/{u}/{s}"),
+    ("visage-face", "https://visage.surgeplay.com/face/{u}"),
+    ("crafthead", "https://crafthead.net/avatar/{u}/{s}"),
+    ("mineatar-face", "https://api.mineatar.io/face/{u}?scale=4"),
+    ("mineatar-head", "https://api.mineatar.io/head/{u}?scale=4"),
+    ("mc-heads-head", "https://mc-heads.net/head/{u}/{s}"),
+    ("minotar-cube", "https://minotar.net/cube/{u}/{s}"),
+    ("laby-head", "https://laby.net/texture/profile/head/{d}.png?size={s}"),
+    ("pitpal-face", "https://pitpal.rocks/api/ign/face/{u}"),
+    ("crafatar", "https://crafatar.com/avatars/{u}?overlay=true&size={s}"),
+    ("crafatar-render", "https://crafatar.com/renders/head/{u}?overlay=true&scale=4"),
+    ("minotar-skin", "https://minotar.net/skin/{u}"),
+]
+
+
+def png_decode(data: bytes):
+    """Decode an 8-bit non-interlaced PNG into (width, height, [rgba rows])."""
+    if data[:8] != b"\x89PNG\r\n\x1a\n":
+        raise ValueError("not a PNG")
+    pos = 8
+    width = height = color_type = None
+    idat = bytearray()
+    palette = None
+    trns = None
+    while pos + 8 <= len(data):
+        length = struct.unpack(">I", data[pos:pos + 4])[0]
+        ctype = data[pos + 4:pos + 8]
+        chunk = data[pos + 8:pos + 8 + length]
+        pos += 12 + length
+        if ctype == b"IHDR":
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(">IIBBBBB", chunk)
+            if bit_depth != 8 or interlace != 0:
+                raise ValueError("unsupported PNG format")
+        elif ctype == b"PLTE":
+            palette = [chunk[i:i + 3] for i in range(0, len(chunk), 3)]
+        elif ctype == b"tRNS":
+            trns = chunk
+        elif ctype == b"IDAT":
+            idat += chunk
+        elif ctype == b"IEND":
+            break
+    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
+    if channels is None:
+        raise ValueError("unsupported PNG color type")
+    raw = zlib.decompress(bytes(idat))
+    stride = width * channels
+    rows = []
+    prev = bytearray(stride)
+    p = 0
+    for _y in range(height):
+        f = raw[p]
+        p += 1
+        line = bytearray(raw[p:p + stride])
+        p += stride
+        if f == 1:
+            for i in range(channels, stride):
+                line[i] = (line[i] + line[i - channels]) & 0xFF
+        elif f == 2:
+            for i in range(stride):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif f == 3:
+            for i in range(stride):
+                left = line[i - channels] if i >= channels else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif f == 4:
+            for i in range(stride):
+                a = line[i - channels] if i >= channels else 0
+                b = prev[i]
+                c = prev[i - channels] if i >= channels else 0
+                pp = a + b - c
+                pa, pb, pc = abs(pp - a), abs(pp - b), abs(pp - c)
+                pr = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pr) & 0xFF
+        elif f != 0:
+            raise ValueError("bad PNG filter")
+        prev = line
+        if color_type == 6:
+            rows.append(bytes(line))
+        elif color_type == 2:
+            rgba = bytearray()
+            for i in range(0, stride, 3):
+                rgba += bytes((line[i], line[i + 1], line[i + 2], 255))
+            rows.append(bytes(rgba))
+        elif color_type == 0:
+            rgba = bytearray()
+            for i in range(stride):
+                rgba += bytes((line[i], line[i], line[i], 255))
+            rows.append(bytes(rgba))
+        elif color_type == 4:
+            rgba = bytearray()
+            for i in range(0, stride, 2):
+                rgba += bytes((line[i], line[i], line[i], line[i + 1]))
+            rows.append(bytes(rgba))
+        elif color_type == 3:
+            rgba = bytearray()
+            for i in range(stride):
+                idx = line[i]
+                r, g, b = palette[idx] if palette and idx < len(palette) else (0, 0, 0)
+                a = trns[idx] if trns and idx < len(trns) else 255
+                rgba += bytes((r, g, b, a))
+            rows.append(bytes(rgba))
+    return width, height, rows
+
+
+def png_encode(width: int, height: int, rows) -> bytes:
+    def chunk(ctype: bytes, payload: bytes) -> bytes:
+        c = struct.pack(">I", len(payload)) + ctype + payload
+        return c + struct.pack(">I", zlib.crc32(ctype + payload) & 0xFFFFFFFF)
+
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
+
+
+def _skin_pixel(rows, w, h, x, y):
+    if y < 0 or y >= h or x < 0 or x >= w:
+        return (0, 0, 0, 0)
+    row = rows[y]
+    i = x * 4
+    return row[i], row[i + 1], row[i + 2], row[i + 3]
+
+
+def _blend(base, over):
+    if over[3] <= 0:
+        return (base[0], base[1], base[2], base[3] if base[3] else 255)
+    a = over[3] / 255.0
+    return (
+        int(over[0] * a + base[0] * (1 - a)),
+        int(over[1] * a + base[1] * (1 - a)),
+        int(over[2] * a + base[2] * (1 - a)),
+        255,
+    )
+
+
+def render_skin_face(skin_bytes: bytes, scale: int = 8) -> bytes:
+    """Crop the 8x8 face (+ hat overlay) from a 64x64 skin and scale it up."""
+    w, h, rows = png_decode(skin_bytes)
+    out = []
+    for y in range(8):
+        line = bytearray()
+        for x in range(8):
+            base = _skin_pixel(rows, w, h, 8 + x, 8 + y)
+            hat = _skin_pixel(rows, w, h, 40 + x, 8 + y) if (w >= 64 and h >= 64) else (0, 0, 0, 0)
+            px = _blend(base, hat)
+            line += bytes(px) * scale
+        for _ in range(scale):
+            out.append(bytes(line))
+    return png_encode(8 * scale, 8 * scale, out)
+
+
+def render_skin_body(skin_bytes: bytes, scale: int = 6) -> bytes:
+    """Compose a front-facing full-body render (16x32) from a 64x64/64x32 skin."""
+    w, h, rows = png_decode(skin_bytes)
+    legacy = h < 64
+    grid = [[(0, 0, 0, 0)] * 16 for _ in range(32)]
+
+    def place(base, over, dx, dy, mirror_from=None):
+        for y in range(base[3]):
+            for x in range(base[2]):
+                if mirror_from is not None:
+                    src_x = mirror_from[0] + (mirror_from[2] - 1 - x)
+                    b = _skin_pixel(rows, w, h, src_x, mirror_from[1] + y)
+                    o = (0, 0, 0, 0)
+                else:
+                    b = _skin_pixel(rows, w, h, base[0] + x, base[1] + y)
+                    o = _skin_pixel(rows, w, h, over[0] + x, over[1] + y) if (not legacy and over) else (0, 0, 0, 0)
+                grid[dy + y][dx + x] = _blend(b, o)
+
+    # head
+    place((8, 8, 8, 8), (40, 8, 8, 8), 4, 0)
+    # body
+    place((20, 20, 8, 12), (20, 36, 8, 12), 4, 8)
+    # right arm (viewer left) + left arm (viewer right)
+    place((44, 20, 4, 12), (44, 36, 4, 12), 0, 8)
+    if legacy:
+        place((44, 20, 4, 12), None, 12, 8, mirror_from=(44, 20, 4, 12))
+    else:
+        place((36, 52, 4, 12), (52, 52, 4, 12), 12, 8)
+    # right leg + left leg
+    place((4, 20, 4, 12), (4, 36, 4, 12), 4, 20)
+    if legacy:
+        place((4, 20, 4, 12), None, 8, 20, mirror_from=(4, 20, 4, 12))
+    else:
+        place((20, 52, 4, 12), (4, 52, 4, 12), 8, 20)
+
+    out = []
+    for y in range(32):
+        line = bytearray()
+        for x in range(16):
+            r, g, b, a = grid[y][x]
+            line += bytes((r, g, b, a)) * scale
+        for _ in range(scale):
+            out.append(bytes(line))
+    return png_encode(16 * scale, 32 * scale, out)
+
+
+def _http_bytes(url: str, timeout: int = 8) -> bytes:
+    req = urllib.request.Request(
+        url, headers={"User-Agent": USER_AGENT, "Accept": "image/png,application/json,*/*"}
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def _valid_skin_png(data: bytes) -> bool:
+    if not data or len(data) < 100 or data[:8] != b"\x89PNG\r\n\x1a\n":
+        return False
+    try:
+        w, h, _rows = png_decode(data)
+        return w >= 64 and h >= 32
+    except Exception:
+        return False
+
+
+def _extract_skin_url(kind: str, j: dict):
+    if kind == "json_mojang":
+        for prop in j.get("properties") or []:
+            if prop.get("name") == "textures":
+                tex = json.loads(base64.b64decode(prop.get("value") or "").decode("utf-8", "replace"))
+                return ((tex.get("textures") or {}).get("SKIN") or {}).get("url")
+    elif kind == "json_minetools":
+        return (((j.get("decoded") or {}).get("textures") or {}).get("SKIN") or {}).get("url")
+    elif kind == "json_playerdb":
+        return ((j.get("data") or {}).get("player") or {}).get("skin_texture")
+    elif kind == "json_ashcon":
+        return ((j.get("textures") or {}).get("skin") or {}).get("url")
+    return None
+
+
+def fetch_skin(uuid: str, refresh: bool = False):
+    """Return (png_bytes, provider_name) using a chain of providers, cached on disk."""
+    u = (uuid or "").replace("-", "").lower()
+    now = int(time.time() * 1000)
+    cache_path = SKINS_DIR / f"{u}.png"
+    if not refresh and u in _SKIN_MEM:
+        ts, prov, data = _SKIN_MEM[u]
+        if now - ts < SKIN_TTL_MS:
+            return data, prov
+    if not refresh and cache_path.exists():
+        try:
+            if now - int(cache_path.stat().st_mtime * 1000) < SKIN_TTL_MS:
+                data = cache_path.read_bytes()
+                if _valid_skin_png(data):
+                    _SKIN_MEM[u] = (now, "cache", data)
+                    return data, "cache"
+        except Exception:
+            pass
+    errors = []
+    for name, kind, tmpl in SKIN_PROVIDERS:
+        url = tmpl.format(u=u, d=dash_uuid(u))
+        try:
+            if kind == "png":
+                data = _http_bytes(url)
+            else:
+                j = json.loads(_http_bytes(url).decode("utf-8", "replace"))
+                tex_url = _extract_skin_url(kind, j)
+                if not tex_url:
+                    raise RuntimeError("no texture url")
+                data = _http_bytes(tex_url)
+            if not _valid_skin_png(data):
+                raise RuntimeError("not a valid skin PNG")
+            try:
+                SKINS_DIR.mkdir(parents=True, exist_ok=True)
+                cache_path.write_bytes(data)
+            except Exception:
+                pass
+            _SKIN_MEM[u] = (now, name, data)
+            try:
+                with db_connect() as conn:
+                    record_own_skin(conn, u, data, source=f"local:{name}")
+            except Exception:
+                pass
+            return data, name
+        except Exception as exc:
+            errors.append(f"{name}: {type(exc).__name__}")
+            continue
+    if cache_path.exists():
+        try:
+            data = cache_path.read_bytes()
+            if _valid_skin_png(data):
+                return data, "stale-cache"
+        except Exception:
+            pass
+    raise RuntimeError("Could not fetch skin from any provider (" + ", ".join(errors) + ")")
+
+
+def get_face_png(uuid: str) -> bytes:
+    key = ("face", uuid.replace("-", "").lower())
+    if key in _RENDER_MEM:
+        return _RENDER_MEM[key]
+    skin, _prov = fetch_skin(uuid)
+    png = render_skin_face(skin)
+    _RENDER_MEM[key] = png
+    return png
+
+
+def get_body_png(uuid: str) -> bytes:
+    key = ("body", uuid.replace("-", "").lower())
+    if key in _RENDER_MEM:
+        return _RENDER_MEM[key]
+    skin, _prov = fetch_skin(uuid)
+    png = render_skin_body(skin)
+    _RENDER_MEM[key] = png
+    return png
+
+
+# ---------------------------------------------------------------------------
+# Skin history aggregation (Mojang + Mineskin + MinecraftAPI.net + MCProfiles + local observations)
+# ---------------------------------------------------------------------------
+
+SKIN_HISTORY_DIR = DATA_DIR / "skins" / "history"
+HISTORY_TTL_MS = 60 * 60 * 1000
+_HISTORY_LAST_REFRESH: dict = {}
+
+
+def _hash_hex(data: bytes) -> str:
+    """Content hash of a skin: hash of decoded pixels, so re-encoded PNGs of the same skin merge."""
+    try:
+        w, h, rows = png_decode(data)
+        hsh = hashlib.sha256()
+        hsh.update(f"{w}x{h}:".encode())
+        for row in rows:
+            hsh.update(row)
+        return hsh.hexdigest()
+    except Exception:
+        return hashlib.sha256(data).hexdigest()
+
+
+def _store_history_skin(png: bytes) -> str:
+    h = _hash_hex(png)
+    try:
+        SKIN_HISTORY_DIR.mkdir(parents=True, exist_ok=True)
+        path = SKIN_HISTORY_DIR / f"{h}.png"
+        if not path.exists():
+            path.write_bytes(png)
+    except Exception:
+        pass
+    return h
+
+
+def load_history_skin(h: str) -> bytes | None:
+    if not re.fullmatch(r"[0-9a-f]{64}", h or ""):
+        return None
+    path = SKIN_HISTORY_DIR / f"{h}.png"
+    if path.exists():
+        return path.read_bytes()
+    return None
+
+
+def upsert_skin_history(conn, uuid: str, h: str, texture_id=None, model=None,
+                        first_seen=None, last_seen=None, changed_at=None, source=None):
+    uuid = dash_uuid(uuid)
+    row = conn.execute("SELECT * FROM skin_history WHERE uuid = ? AND hash = ?", (uuid, h)).fetchone()
+    if row is None:
+        conn.execute(
+            """INSERT INTO skin_history (uuid, hash, texture_id, model, first_seen, last_seen, changed_at, sources)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (uuid, h, texture_id, model, first_seen, last_seen, changed_at,
+             json.dumps([source] if source else [])),
+        )
+        return
+    try:
+        sources = set(json.loads(row["sources"] or "[]"))
+    except Exception:
+        sources = set()
+    if source:
+        sources.add(source)
+
+    def pick_min(a, b):
+        vals = [v for v in (a, b) if v is not None]
+        return min(vals) if vals else None
+
+    def pick_max(a, b):
+        vals = [v for v in (a, b) if v is not None]
+        return max(vals) if vals else None
+
+    conn.execute(
+        """UPDATE skin_history SET texture_id = COALESCE(?, texture_id), model = COALESCE(?, model),
+               first_seen = ?, last_seen = ?, changed_at = COALESCE(?, changed_at), sources = ?
+           WHERE uuid = ? AND hash = ?""",
+        (
+            texture_id, model,
+            pick_min(row["first_seen"], first_seen),
+            pick_max(row["last_seen"], last_seen),
+            changed_at, json.dumps(sorted(sources)), uuid, h,
+        ),
+    )
+
+
+def upsert_name_history(conn, uuid: str, name: str, changed_at=None, source=None):
+    if not name:
+        return
+    uuid = dash_uuid(uuid)
+    row = conn.execute("SELECT * FROM name_history WHERE uuid = ? AND name = ?", (uuid, name)).fetchone()
+    if row is None:
+        conn.execute(
+            "INSERT INTO name_history (uuid, name, changed_at, sources) VALUES (?, ?, ?, ?)",
+            (uuid, name, changed_at, json.dumps([source] if source else [])),
+        )
+        return
+    try:
+        sources = set(json.loads(row["sources"] or "[]"))
+    except Exception:
+        sources = set()
+    if source:
+        sources.add(source)
+    conn.execute(
+        "UPDATE name_history SET changed_at = COALESCE(changed_at, ?), sources = ? WHERE uuid = ? AND name = ?",
+        (changed_at, json.dumps(sorted(sources)), uuid, name),
+    )
+
+
+def record_own_skin(conn, uuid: str, png: bytes, source: str = "local"):
+    try:
+        h = _store_history_skin(png)
+        now = int(time.time() * 1000)
+        upsert_skin_history(conn, uuid, h, first_seen=now, last_seen=now, changed_at=now, source=source)
+        conn.commit()
+    except Exception:
+        pass
+
+
+def _download_skin_bytes(url: str) -> bytes:
+    data = _http_bytes(url, timeout=10)
+    if not _valid_skin_png(data):
+        raise RuntimeError("not a valid skin PNG")
+    return data
+
+
+def _texture_id_from_url(url: str) -> str | None:
+    if not url:
+        return None
+    m = re.search(r"/texture/([0-9a-fA-F]{20,64})", url)
+    return m.group(1).lower() if m else None
+
+
+def refresh_skin_history(conn, uuid: str, refresh: bool = False) -> dict:
+    """Aggregate skin history from external sources + local observations into SQLite."""
+    uuid = dash_uuid(uuid)
+    now = int(time.time() * 1000)
+    last = _HISTORY_LAST_REFRESH.get(uuid, 0)
+    if not refresh and now - last < HISTORY_TTL_MS:
+        return {"refreshed": False, "used": [], "failed": []}
+
+    used = []
+    failed = []
+
+    # current skin from our provider chain (also records a local observation)
+    current_png = None
+    try:
+        current_png, prov = fetch_skin(uuid)
+        record_own_skin(conn, uuid, current_png, source=f"local:{prov}")
+        used.append("local")
+    except Exception as exc:
+        failed.append(f"local: {type(exc).__name__}")
+
+    und = uuid.replace("-", "")
+
+    # 0. Crafty.gg (skins with embedded base64 PNGs + changed_at timestamps, username history)
+    try:
+        req = urllib.request.Request("https://api.crafty.gg/api/v2/players/" + uuid,
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            cj = json.loads(resp.read().decode("utf-8", "replace"))
+        cd = cj.get("data") if isinstance(cj, dict) else None
+        if isinstance(cd, dict):
+            for sk in cd.get("skins") or []:
+                tex = sk.get("texture")
+                if not tex:
+                    continue
+                try:
+                    png = base64.b64decode(tex)
+                    if not _valid_skin_png(png):
+                        continue
+                except Exception:
+                    continue
+                h = _store_history_skin(png)
+                upsert_skin_history(
+                    conn, uuid, h, texture_id=sk.get("hash"),
+                    model="slim" if sk.get("slim") else "classic",
+                    first_seen=parse_iso_ms(sk.get("created_at")),
+                    changed_at=parse_iso_ms(sk.get("changed_at")),
+                    source="crafty.gg",
+                )
+            for nm in cd.get("usernames") or []:
+                upsert_name_history(conn, uuid, nm.get("username"), parse_iso_ms(nm.get("changed_at")), "crafty.gg")
+            used.append("crafty.gg")
+        else:
+            failed.append("crafty.gg: no data")
+    except Exception as exc:
+        failed.append(f"crafty.gg: {type(exc).__name__}")
+
+    # 1. Mineskin
+    try:
+        req = urllib.request.Request("https://mineskin.eu/history/" + und + ".json",
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        for sk in data.get("skins") or []:
+            url = sk.get("url")
+            if not url:
+                continue
+            try:
+                png = _download_skin_bytes(url)
+            except Exception:
+                continue
+            h = _store_history_skin(png)
+            upsert_skin_history(
+                conn, uuid, h, texture_id=sk.get("texture"),
+                model="slim" if sk.get("slim") else "classic",
+                first_seen=parse_iso_ms(sk.get("first_seen")),
+                last_seen=parse_iso_ms(sk.get("last_seen")),
+                source="mineskin.eu",
+            )
+        for nm in data.get("names") or []:
+            upsert_name_history(conn, uuid, nm.get("name"), parse_iso_ms(nm.get("changed_at")), "mineskin.eu")
+        used.append("mineskin.eu")
+    except Exception as exc:
+        failed.append(f"mineskin.eu: {type(exc).__name__}")
+
+    # 2. MinecraftAPI.net
+    try:
+        req = urllib.request.Request("https://api.minecraftapi.net/v3/profile/" + uuid,
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        for sk in data.get("skin_history") or []:
+            url = sk.get("url")
+            if not url:
+                continue
+            try:
+                png = _download_skin_bytes(url)
+            except Exception:
+                continue
+            h = _store_history_skin(png)
+            upsert_skin_history(
+                conn, uuid, h, model=sk.get("model"),
+                first_seen=parse_iso_ms(sk.get("first_seen_at")),
+                changed_at=parse_iso_ms(sk.get("changed_at")),
+                last_seen=now if sk.get("active") else None,
+                source="minecraftapi.net",
+            )
+        for nm in data.get("name_history") or []:
+            upsert_name_history(conn, uuid, nm.get("name"), parse_iso_ms(nm.get("changed_at")), "minecraftapi.net")
+        used.append("minecraftapi.net")
+    except Exception as exc:
+        failed.append(f"minecraftapi.net: {type(exc).__name__}")
+
+    # 3. MCProfiles
+    try:
+        req = urllib.request.Request("https://mcprofiles.me/api/player/" + uuid,
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = (json.loads(resp.read().decode("utf-8", "replace")) or {}).get("data") or {}
+        for sk in data.get("skinHistory") or []:
+            url = sk.get("skinTextureUrl")
+            if not url:
+                continue
+            try:
+                png = _download_skin_bytes(url)
+            except Exception:
+                continue
+            h = _store_history_skin(png)
+            upsert_skin_history(
+                conn, uuid, h, texture_id=_texture_id_from_url(url),
+                model=sk.get("modelType"),
+                first_seen=parse_iso_ms(sk.get("observedAt")),
+                source="mcprofiles.me",
+            )
+        for nm in data.get("usernameHistory") or []:
+            upsert_name_history(conn, uuid, nm.get("username"), parse_iso_ms(nm.get("observedAt")), "mcprofiles.me")
+        used.append("mcprofiles.me")
+    except Exception as exc:
+        failed.append(f"mcprofiles.me: {type(exc).__name__}")
+
+    # 5. NameMC (Cloudflare-protected; attempted best-effort)
+    try:
+        req = urllib.request.Request("https://namemc.com/profile/" + uuid, headers={
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+            "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9",
+        })
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            html = resp.read().decode("utf-8", "replace")
+        if "Just a moment" in html or "challenge" in html[:2000].lower():
+            raise RuntimeError("Cloudflare challenge")
+        tex_ids = re.findall(r"/texture/([0-9a-fA-F]{20,64})", html)
+        for tid in dict.fromkeys(tex_ids):
+            try:
+                png = _download_skin_bytes("https://textures.minecraft.net/texture/" + tid)
+            except Exception:
+                continue
+            h = _store_history_skin(png)
+            upsert_skin_history(conn, uuid, h, texture_id=tid, source="namemc.com")
+        used.append("namemc.com")
+    except Exception as exc:
+        failed.append(f"namemc.com: {type(exc).__name__}")
+
+    # 6. names.amplitudes.me (username + skin history with texture hashes and dates)
+    try:
+        req = urllib.request.Request("https://names.amplitudes.me/api/history/" + uuid,
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            aj = json.loads(resp.read().decode("utf-8", "replace"))
+        for sk in aj.get("skin_history") or []:
+            tid = sk.get("hash")
+            if not tid:
+                continue
+            try:
+                png = _download_skin_bytes("https://textures.minecraft.net/texture/" + tid)
+            except Exception:
+                continue
+            h = _store_history_skin(png)
+            upsert_skin_history(
+                conn, uuid, h, texture_id=tid,
+                model="slim" if sk.get("slim") else "classic",
+                changed_at=parse_iso_ms(sk.get("changed_at")),
+                source="names.amplitudes.me",
+            )
+        for nm in aj.get("username_history") or []:
+            upsert_name_history(conn, uuid, nm.get("username"), parse_iso_ms(nm.get("changed_at")), "names.amplitudes.me")
+        used.append("names.amplitudes.me")
+    except Exception as exc:
+        failed.append(f"names.amplitudes.me: {type(exc).__name__}")
+
+    # 7. PitPal name history (names only, no dates)
+    try:
+        req = urllib.request.Request("https://pitpal.rocks/api/ign/name-history/" + uuid,
+                                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            pj = json.loads(resp.read().decode("utf-8", "replace"))
+        for nm in pj.get("data") or []:
+            if isinstance(nm, str):
+                upsert_name_history(conn, uuid, nm, None, "pitpal.rocks")
+        used.append("pitpal.rocks")
+    except Exception as exc:
+        failed.append(f"pitpal.rocks: {type(exc).__name__}")
+
+    conn.commit()
+    _HISTORY_LAST_REFRESH[uuid] = now
+    return {"refreshed": True, "used": used, "failed": failed}
+
+
+def api_skin_history(ident: str, refresh: bool = False) -> dict:
+    ident = (ident or "").strip()
+    if not ident:
+        return {"success": False, "error": "No player given."}
+    uuid = None
+    if is_uuid(ident):
+        uuid = dash_uuid(ident)
+    else:
+        try:
+            uuid = resolve_uuid(ident)
+        except Exception:
+            uuid = None
+    with db_connect() as conn:
+        if uuid is None:
+            row = conn.execute("SELECT uuid FROM players WHERE name_lower = ?", (ident.lower(),)).fetchone()
+            if row:
+                uuid = row["uuid"]
+        if uuid is None:
+            return {"success": False, "error": f"Could not resolve player {ident!r}."}
+
+        meta = refresh_skin_history(conn, uuid, refresh=refresh)
+
+        current_hash = None
+        try:
+            cur_png, _prov = fetch_skin(uuid)
+            current_hash = _hash_hex(cur_png)
+        except Exception:
+            pass
+
+        rows = conn.execute("SELECT * FROM skin_history WHERE uuid = ?", (uuid,)).fetchall()
+        skins = []
+        for r in rows:
+            try:
+                sources = json.loads(r["sources"] or "[]")
+            except Exception:
+                sources = []
+            skins.append({
+                "hash": r["hash"],
+                "textureId": r["texture_id"],
+                "model": r["model"],
+                "firstSeen": r["first_seen"],
+                "lastSeen": r["last_seen"],
+                "changedAt": r["changed_at"],
+                "active": bool(current_hash and r["hash"] == current_hash),
+                "sources": sources,
+                "skinUrl": "/api/skinhash/" + r["hash"] + ".png",
+                "faceUrl": "/api/facehash/" + r["hash"] + ".png",
+                "bodyUrl": "/api/bodyhash/" + r["hash"] + ".png",
+            })
+        skins.sort(key=lambda s: (s["firstSeen"] or s["changedAt"] or 0), reverse=True)
+
+        names = []
+        for r in conn.execute("SELECT * FROM name_history WHERE uuid = ?", (uuid,)).fetchall():
+            try:
+                sources = json.loads(r["sources"] or "[]")
+            except Exception:
+                sources = []
+            names.append({"name": r["name"], "changedAt": r["changed_at"], "sources": sources})
+        names.sort(key=lambda n: (n["changedAt"] or 0))
+
+    return {
+        "success": True,
+        "uuid": uuid,
+        "currentHash": current_hash,
+        "skins": skins,
+        "names": names,
+        "providers": {"used": meta.get("used", []), "failed": meta.get("failed", [])},
+        "refreshed": meta.get("refreshed", False),
+    }
+
+
+_PITPAL_HIST_LAST: dict = {}
+
+
+def import_pitpal_history(conn, uuid: str, name: str | None = None):
+    """Import PitPal's public playtime-history records as extra snapshot points (1h throttle)."""
+    if not uuid or not name:
+        return
+    now = int(time.time() * 1000)
+    if now - _PITPAL_HIST_LAST.get(uuid, 0) < 3600 * 1000:
+        return
+    _PITPAL_HIST_LAST[uuid] = now
+    try:
+        req = urllib.request.Request(
+            "https://pitpal.rocks/api/ign/playtime-history/" + urllib.parse.quote(uuid),
+            headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            pj = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return
+    rows = pj.get("data") or []
+    existing = {r["ts"] for r in conn.execute("SELECT ts FROM snapshots WHERE uuid = ?", (uuid,)).fetchall()}
+    added = 0
+    for rec in rows:
+        if not isinstance(rec, dict):
+            continue
+        ts = parse_iso_ms(rec.get("recordedAt"))
+        if not ts or ts in existing:
+            continue
+        snap = {
+            "ts": ts,
+            "kills": int(rec.get("kills") or 0),
+            "deaths": 0, "assists": 0,
+            "xp": int(rec.get("xp") or 0),
+            "gold": round(float(rec.get("gold") or 0), 2),
+            "lifetimeGold": None,
+            "playtime": int(rec.get("playtime_minutes") or 0),
+            "highestStreak": 0, "damageDealt": 0,
+            "renown": int(rec.get("current_renown") or 0),
+            "tierThrees": 0, "bounty": 0,
+            "level": None, "prestige": None,
+            "source": "pitpal.rocks",
+        }
+        conn.execute("INSERT INTO snapshots (uuid, ts, data) VALUES (?, ?, ?)", (uuid, ts, json.dumps(snap)))
+        existing.add(ts)
+        added += 1
+    if added:
+        conn.commit()
+
+
+def get_history_face(h: str) -> bytes:
+    key = ("facehash", h)
+    if key in _RENDER_MEM:
+        return _RENDER_MEM[key]
+    png = load_history_skin(h)
+    if png is None:
+        raise RuntimeError("Unknown skin hash")
+    out = render_skin_face(png)
+    _RENDER_MEM[key] = out
+    return out
+
+
+def get_history_body(h: str) -> bytes:
+    key = ("bodyhash", h)
+    if key in _RENDER_MEM:
+        return _RENDER_MEM[key]
+    png = load_history_skin(h)
+    if png is None:
+        raise RuntimeError("Unknown skin hash")
+    out = render_skin_body(png)
+    _RENDER_MEM[key] = out
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Similar items (exact enchant match): local cache + PitPanda global item DB
+# ---------------------------------------------------------------------------
+
+def _enchant_pairs(enchants) -> frozenset:
+    out = set()
+    for e in enchants or []:
+        if isinstance(e, dict) and e.get("key"):
+            try:
+                out.add((str(e["key"]), int(e.get("tier") or 0)))
+            except Exception:
+                out.add((str(e["key"]), 0))
+    return frozenset(out)
+
+
+def _lookup_name_one(u: str):
+    """Resolve one UUID to a username: Mojang session server -> Crafty.gg -> PlayerDB."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    try:
+        req = urllib.request.Request(
+            "https://sessionserver.mojang.com/session/minecraft/profile/" + u.replace("-", ""),
+            headers=headers,
+        )
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        if data.get("name"):
+            return u, data["name"]
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request("https://api.crafty.gg/api/v2/players/" + u, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        name = ((data.get("data") or {}).get("username")) if isinstance(data, dict) else None
+        if name:
+            return u, name
+    except Exception:
+        pass
+    try:
+        req = urllib.request.Request("https://playerdb.co/api/player/minecraft/" + u, headers=headers)
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        name = (((data.get("data") or {}).get("player") or {}).get("username")) if isinstance(data, dict) else None
+        if name:
+            return u, name
+    except Exception:
+        pass
+    return u, None
+
+
+def resolve_uuids_to_names(uuids) -> dict:
+    """Resolve UUIDs to current usernames (Mojang -> Crafty -> PlayerDB), cached in known_names."""
+    now = int(time.time() * 1000)
+    out = {}
+    missing = []
+    with db_connect() as conn:
+        for u in uuids:
+            if not u:
+                continue
+            row = conn.execute("SELECT name, updated_at FROM known_names WHERE uuid = ?", (u,)).fetchone()
+            if row and row["name"] and now - int(row["updated_at"] or 0) < 24 * 3600 * 1000:
+                out[u] = row["name"]
+                continue
+            prow = conn.execute("SELECT name FROM players WHERE uuid = ?", (u,)).fetchone()
+            if prow and prow["name"]:
+                out[u] = prow["name"]
+                continue
+            missing.append(u)
+
+    if missing:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            results = list(pool.map(_lookup_name_one, missing[:60]))
+        with db_connect() as conn:
+            for u, name in results:
+                if name:
+                    out[u] = name
+                    conn.execute(
+                        """INSERT INTO known_names (uuid, name, updated_at) VALUES (?, ?, ?)
+                           ON CONFLICT(uuid) DO UPDATE SET name=excluded.name, updated_at=excluded.updated_at""",
+                        (u, name, now),
+                    )
+            conn.commit()
+    return out
+
+
+def _parse_enchant_param(value: str) -> list:
+    out = []
+    for part in (value or "").split(","):
+        part = part.strip()
+        if not part or ":" not in part:
+            continue
+        key, _sep, tier = part.rpartition(":")
+        try:
+            t = int(tier)
+        except Exception:
+            continue
+        if key:
+            out.append({"key": key, "tier": t})
+    return out
+
+
+def _item_row_to_dict(r) -> dict:
+    try:
+        ench = json.loads(r["enchants"] or "[]")
+    except Exception:
+        ench = []
+    try:
+        meta = r["meta"]
+    except Exception:
+        meta = None
+    return {
+        "uuid": r["uuid"],
+        "player": r["player_name"],
+        "location": r["location"],
+        "itemId": r["item_id"],
+        "damage": meta,
+        "name": r["name"],
+        "lore": (r["lore"] or "").split("\n") if r["lore"] else [],
+        "enchants": ench,
+        "nonce": r["nonce"],
+        "updatedAt": r["updated_at"],
+        "source": "local",
+    }
+
+
+def api_similar(enchants_param: str, exclude_nonce: str = "", limit: int = 40) -> dict:
+    target = _parse_enchant_param(enchants_param)
+    if not target:
+        return {"success": False, "error": "No enchants given."}
+    limit = max(1, min(100, int(limit or 40)))
+    target_set = frozenset((e["key"], int(e["tier"])) for e in target)
+    target_keys = frozenset(k for k, _t in target_set)
+    exclude_nonce = str(exclude_nonce or "").strip()
+
+    local = []
+    close = []
+    with db_connect() as conn:
+        rows = conn.execute(
+            """SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, updated_at
+               FROM items ORDER BY updated_at DESC"""
+        ).fetchall()
+    for r in rows:
+        try:
+            ench = json.loads(r["enchants"] or "[]")
+        except Exception:
+            ench = []
+        pairs = _enchant_pairs(ench)
+        if not pairs:
+            continue
+        if exclude_nonce and str(r["nonce"] or "") == exclude_nonce:
+            continue
+        if pairs == target_set:
+            local.append(_item_row_to_dict(r))
+        elif frozenset(k for k, _t in pairs) == target_keys:
+            item = _item_row_to_dict(r)
+            item["matchNote"] = "same enchants, different tiers"
+            close.append(item)
+
+    external = []
+    external_error = None
+    external_query = ",".join(f"{k}{t}" for k, t in sorted(target_set))
+    try:
+        resp = pitpanda_get("/api/itemsearch/" + urllib.parse.quote(external_query, safe=","), ttl_ms=10 * 60 * 1000)
+        # cached player names for owner display
+        with db_connect() as conn:
+            name_rows = conn.execute("SELECT uuid, name FROM players").fetchall()
+        names_by_uuid = {r["uuid"]: r["name"] for r in name_rows}
+        for raw in resp.get("items") or []:
+            it = raw.get("item") or {}
+            nonce = str(raw.get("nonce") or it.get("nonce") or "")
+            if exclude_nonce and nonce == exclude_nonce:
+                continue
+            owner_uuid = dash_uuid(str(raw.get("owner") or ""))
+            lore = [str(x) for x in (it.get("desc") or [])]
+            ench = parse_enchants_from_lore(lore)
+            last_seen = raw.get("lastseen")
+            external.append({
+                "uuid": owner_uuid,
+                "player": names_by_uuid.get(owner_uuid) or (owner_uuid[:8] if owner_uuid else "unknown"),
+                "location": None,
+                "itemId": it.get("id"),
+                "damage": it.get("meta"),
+                "name": it.get("name") or "Mystic item",
+                "lore": lore,
+                "enchants": ench or target,
+                "nonce": nonce,
+                "lastSeen": int(last_seen) * 1000 if isinstance(last_seen, (int, float)) else None,
+                "source": "pitpanda",
+            })
+            if len(external) >= limit:
+                break
+        if external:
+            owner_names = resolve_uuids_to_names([e["uuid"] for e in external if e.get("uuid")])
+            for e in external:
+                nm = owner_names.get(e["uuid"])
+                if nm:
+                    e["player"] = nm
+    except Exception as exc:
+        external_error = str(exc)
+
+    return {
+        "success": True,
+        "enchants": target,
+        "query": external_query,
+        "local": local[:limit],
+        "close": close[:limit],
+        "external": external,
+        "externalError": external_error,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HTTP API
+# ---------------------------------------------------------------------------
+
+def api_info() -> dict:
+    with db_connect() as conn:
+        players = conn.execute("SELECT COUNT(*) AS c FROM players").fetchone()["c"]
+        items = conn.execute("SELECT COUNT(*) AS c FROM items").fetchone()["c"]
+        demo = conn.execute("SELECT COUNT(*) AS c FROM players WHERE is_demo = 1").fetchone()["c"]
+    return {
+        "success": True,
+        "hasKey": bool(get_api_key()),
+        "demo": DEMO_MODE,
+        "demoPlayers": demo,
+        "cachedPlayers": players,
+        "itemCount": items,
+        "sources": {
+            "hypixel": bool(get_api_key()),
+            "pitpanda": True,
+            "mojang": True,
+            "skins": True,
+        },
+        "avatarProviders": [{"name": n, "url": t} for n, t in AVATAR_PROVIDERS],
+        "skinProviders": [n for n, _k, _t in SKIN_PROVIDERS],
+    }
+
+
+def api_leaderboard(stat: str, page: int = 1, per_page: int = 25, scope: str = "local") -> dict:
+    scope = (scope or "local").strip().lower()
+    page = max(1, int(page))
+    per_page = max(1, min(100, int(per_page)))
+
+    if scope == "global":
+        pp_stat = stat if stat in PITPANDA_LB_STATS else "kills"
+        try:
+            resp = pitpanda_get("/api/leaderboard/" + pp_stat, ttl_ms=10 * 60 * 1000)
+        except Exception as exc:
+            return {"success": False, "error": str(exc)}
+        rows = []
+        for r in resp.get("leaderboard") or []:
+            rows.append({
+                "uuid": dash_uuid(str(r.get("uuid") or "")),
+                "name": strip_mc(r.get("name") or ""),
+                "formattedName": r.get("name") or "",
+                "value": r.get("score"),
+            })
+        total = len(rows)
+        start = (page - 1) * per_page
+        return {
+            "success": True,
+            "stat": pp_stat,
+            "scope": "global",
+            "source": "pitpanda",
+            "total": total,
+            "page": page,
+            "perPage": per_page,
+            "rows": rows[start:start + per_page],
+        }
+
+    stat = stat if stat in LEADERBOARD_STATS else "kills"
+    rows = []
+    with db_connect() as conn:
+        for r in conn.execute("SELECT uuid, name, data FROM players"):
+            try:
+                d = json.loads(r["data"])
+            except Exception:
+                continue
+            if stat in ("level", "prestige", "bounty"):
+                val = d.get(stat)
+            else:
+                val = (d.get("stats") or {}).get(stat)
+            if val is None:
+                continue
+            rows.append({"uuid": r["uuid"], "name": r["name"], "value": val})
+    rows.sort(key=lambda x: x["value"], reverse=True)
+    total = len(rows)
+    start = (page - 1) * per_page
+    return {
+        "success": True,
+        "stat": stat,
+        "scope": "local",
+        "source": "local",
+        "total": total,
+        "page": page,
+        "perPage": per_page,
+        "rows": rows[start:start + per_page],
+    }
+
+
+ITEM_TYPE_MAP = {
+    "sword": {276, 267, 272, 268, 283},
+    "bow": {261},
+    "pants": {300},
+}
+
+
+def api_items(q: str, limit: int = 60, item_type: str = "", tier: int = 0) -> dict:
+    limit = max(1, min(200, int(limit)))
+    q = (q or "").strip()
+    item_type = (item_type or "").strip().lower()
+    tier = int(tier or 0)
+    like = f"%{q}%"
+    with db_connect() as conn:
+        rows = conn.execute(
+            """SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, updated_at
+               FROM items
+               WHERE ? = '' OR name LIKE ? OR lore LIKE ? OR enchants LIKE ? OR player_name LIKE ? OR nonce LIKE ?
+               ORDER BY updated_at DESC""",
+            (q, like, like, like, like, like),
+        ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            ench = json.loads(r["enchants"] or "[]")
+        except Exception:
+            ench = []
+        if item_type:
+            if item_type == "other":
+                if any(r["item_id"] in ids for ids in ITEM_TYPE_MAP.values()):
+                    continue
+            elif r["item_id"] not in ITEM_TYPE_MAP.get(item_type, set()):
+                continue
+        if tier:
+            if not any(isinstance(e, dict) and int(e.get("tier") or 0) >= tier for e in ench):
+                continue
+        out.append({
+            "uuid": r["uuid"],
+            "player": r["player_name"],
+            "location": r["location"],
+            "itemId": r["item_id"],
+            "damage": r["meta"],
+            "name": r["name"],
+            "lore": (r["lore"] or "").split("\n") if r["lore"] else [],
+            "enchants": ench,
+            "nonce": r["nonce"],
+            "updatedAt": r["updated_at"],
+        })
+        if len(out) >= limit:
+            break
+    return {"success": True, "query": q, "type": item_type, "tier": tier, "count": len(out), "items": out}
+
+
+def api_search(q: str, limit: int = 8) -> dict:
+    q = (q or "").strip().lower()
+    if not q:
+        return {"success": True, "players": []}
+    limit = max(1, min(20, int(limit)))
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT uuid, name, data FROM players WHERE name_lower LIKE ? ORDER BY name_lower LIMIT ?",
+            (q + "%", limit),
+        ).fetchall()
+    players = []
+    for r in rows:
+        try:
+            d = json.loads(r["data"])
+        except Exception:
+            continue
+        players.append({
+            "uuid": r["uuid"], "name": r["name"],
+            "formattedName": d.get("formattedName"), "isDemo": bool(d.get("isDemo")),
+        })
+    return {"success": True, "players": players}
+
+
+def _event_row_to_dict(r) -> dict:
+    try:
+        state = json.loads(r["state"] or "{}")
+    except Exception:
+        state = {}
+    try:
+        prev_state = json.loads(r["prev_state"]) if r["prev_state"] else None
+    except Exception:
+        prev_state = None
+    return {
+        "id": r["id"],
+        "nonce": r["nonce"],
+        "ts": r["ts"],
+        "lastSeenTs": r["last_seen_ts"] or r["ts"],
+        "event": r["event"],
+        "uuid": r["uuid"],
+        "playerName": r["player_name"],
+        "prevUuid": r["prev_uuid"],
+        "prevPlayerName": r["prev_player_name"],
+        "state": state,
+        "prevState": prev_state,
+    }
+
+
+def api_item_history(nonce: str) -> dict:
+    nonce = str(nonce or "").strip()
+    if not nonce:
+        return {"success": False, "error": "No nonce given."}
+    with db_connect() as conn:
+        rows = conn.execute("SELECT * FROM item_events WHERE nonce = ? ORDER BY id ASC", (nonce,)).fetchall()
+        holders = conn.execute(
+            "SELECT DISTINCT uuid, player_name FROM items WHERE nonce = ?", (nonce,)
+        ).fetchall()
+    if not rows:
+        return {"success": False, "error": f"No item history recorded for nonce {nonce}. Look up a player holding it first."}
+    events = [_event_row_to_dict(r) for r in rows]
+    owners = []
+    seen = set()
+    for ev in events:
+        if ev["uuid"] not in seen:
+            seen.add(ev["uuid"])
+            owners.append({"uuid": ev["uuid"], "name": ev["playerName"]})
+    latest = events[-1]
+    return {
+        "success": True,
+        "nonce": nonce,
+        "firstSeen": events[0]["ts"],
+        "lastSeen": max(ev["lastSeenTs"] for ev in events),
+        "current": latest,
+        "owners": owners,
+        "holders": [{"uuid": h["uuid"], "name": h["player_name"]} for h in holders],
+        "events": events,
+    }
+
+
+def api_tracking(event_type: str = "", limit: int = 50) -> dict:
+    limit = max(1, min(200, int(limit)))
+    event_type = (event_type or "").strip().lower()
+    with db_connect() as conn:
+        if event_type in ("first_seen", "owner_change", "state_change"):
+            rows = conn.execute(
+                "SELECT * FROM item_events WHERE event = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                (event_type, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT * FROM item_events ORDER BY ts DESC, id DESC LIMIT ?", (limit,)
+            ).fetchall()
+    events = [_event_row_to_dict(r) for r in rows]
+    return {"success": True, "type": event_type, "count": len(events), "events": events}
+
+
+def api_recent(limit: int = 12) -> dict:
+    limit = max(1, min(50, int(limit)))
+    with db_connect() as conn:
+        rows = conn.execute(
+            "SELECT uuid, name, data FROM players ORDER BY updated_at DESC LIMIT ?", (limit,)
+        ).fetchall()
+    out = []
+    for r in rows:
+        try:
+            d = json.loads(r["data"])
+        except Exception:
+            continue
+        out.append({
+            "uuid": r["uuid"], "name": r["name"], "formattedName": d.get("formattedName"),
+            "formattedLevel": d.get("formattedLevel"), "gold": d.get("gold"),
+            "playtime": d.get("playtime"), "prestige": d.get("prestige"),
+            "level": d.get("level"), "isDemo": bool(d.get("isDemo")),
+        })
+    return {"success": True, "players": out}
+
+
+def api_random() -> dict:
+    with db_connect() as conn:
+        rows = conn.execute("SELECT uuid, name FROM players ORDER BY RANDOM() LIMIT 1").fetchall()
+    if rows:
+        return {"success": True, "uuid": rows[0]["uuid"], "name": rows[0]["name"], "source": "local"}
+    try:
+        resp = pitpanda_get("/api/randomplayers")
+        players = resp.get("players") or []
+        if players:
+            p = random.choice(players)
+            return {
+                "success": True,
+                "uuid": dash_uuid(str(p.get("uuid") or "")),
+                "name": strip_mc(p.get("name") or ""),
+                "source": "pitpanda",
+            }
+    except Exception:
+        pass
+    return {"success": False, "error": "No cached players yet."}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "PitPandaLocal/1.0"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("[%s] %s\n" % (time.strftime("%H:%M:%S"), fmt % args))
+
+    def _send(self, code: int, body: bytes, ctype: str):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+
+    def _json(self, code: int, obj: dict):
+        self._send(code, json.dumps(obj, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+    def _static(self, rel: str):
+        try:
+            target = (STATIC_DIR / rel).resolve()
+            if not str(target).startswith(str(STATIC_DIR.resolve())) or not target.is_file():
+                self._send(404, b"Not found", "text/plain; charset=utf-8")
+                return
+            ctype = {
+                ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8", ".json": "application/json; charset=utf-8",
+                ".png": "image/png", ".svg": "image/svg+xml", ".ico": "image/x-icon",
+            }.get(target.suffix.lower(), "application/octet-stream")
+            self._send(200, target.read_bytes(), ctype)
+        except Exception as exc:
+            self._send(500, str(exc).encode("utf-8"), "text/plain; charset=utf-8")
+
+    def do_GET(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        qs = urllib.parse.parse_qs(parsed.query)
+        try:
+            if path in ("/", "/index.html"):
+                self._static("index.html")
+            elif path.startswith("/static/"):
+                self._static(urllib.parse.unquote(path[len("/static/"):]))
+            elif path == "/favicon.ico":
+                self._send(204, b"", "image/x-icon")
+            elif path == "/api/info":
+                self._json(200, api_info())
+            elif path.startswith("/api/player/"):
+                ident = urllib.parse.unquote(path[len("/api/player/"):]).strip()
+                refresh = (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
+                try:
+                    data = lookup_player(ident, refresh=refresh)
+                    with db_connect() as conn:
+                        import_pitpal_history(conn, data["uuid"], data.get("name"))
+                        history = get_history(conn, data["uuid"])
+                        positions = compute_positions(conn, data)
+                        item_history = player_item_history(conn, data)
+                        presence = get_presence(conn, data["uuid"])
+                    self._json(200, {
+                        "success": True, "data": data, "history": history,
+                        "positions": positions, "itemHistory": item_history,
+                        "presence": presence,
+                    })
+                except RuntimeError as exc:
+                    self._json(200, {"success": False, "error": str(exc)})
+                except LookupError as exc:
+                    self._json(200, {"success": False, "error": str(exc)})
+            elif path == "/api/leaderboard":
+                stat = qs.get("stat", ["kills"])[0]
+                page = int(qs.get("page", ["1"])[0] or 1)
+                per_page = int(qs.get("per_page", ["25"])[0] or 25)
+                scope = qs.get("scope", ["local"])[0]
+                self._json(200, api_leaderboard(stat, page, per_page, scope))
+            elif path == "/api/items":
+                q = qs.get("q", [""])[0]
+                limit = int(qs.get("limit", ["60"])[0] or 60)
+                item_type = qs.get("type", [""])[0]
+                tier = int(qs.get("tier", ["0"])[0] or 0)
+                self._json(200, api_items(q, limit, item_type, tier))
+            elif path == "/api/search":
+                q = qs.get("q", [""])[0]
+                self._json(200, api_search(q))
+            elif path.startswith("/api/item/"):
+                nonce = urllib.parse.unquote(path[len("/api/item/"):]).strip()
+                self._json(200, api_item_history(nonce))
+            elif path == "/api/tracking":
+                event_type = qs.get("type", [""])[0]
+                limit = int(qs.get("limit", ["50"])[0] or 50)
+                self._json(200, api_tracking(event_type, limit))
+            elif path.startswith("/api/face/"):
+                ident = urllib.parse.unquote(path[len("/api/face/"):])
+                if ident.lower().endswith(".png"):
+                    ident = ident[:-4]
+                try:
+                    png = get_face_png(ident)
+                    self._send(200, png, "image/png")
+                except Exception as exc:
+                    self._json(404, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/body/"):
+                ident = urllib.parse.unquote(path[len("/api/body/"):])
+                if ident.lower().endswith(".png"):
+                    ident = ident[:-4]
+                try:
+                    png = get_body_png(ident)
+                    self._send(200, png, "image/png")
+                except Exception as exc:
+                    self._json(404, {"success": False, "error": str(exc)})
+            elif path == "/api/similar":
+                e = qs.get("e", [""])[0]
+                nonce = qs.get("nonce", [""])[0]
+                limit = int(qs.get("limit", ["40"])[0] or 40)
+                self._json(200, api_similar(e, nonce, limit))
+            elif path.startswith("/api/skinhistory/"):
+                ident = urllib.parse.unquote(path[len("/api/skinhistory/"):]).strip()
+                refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                try:
+                    self._json(200, api_skin_history(ident, refresh))
+                except Exception as exc:
+                    self._json(200, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/skinhash/"):
+                h = urllib.parse.unquote(path[len("/api/skinhash/"):])
+                if h.lower().endswith(".png"):
+                    h = h[:-4]
+                png = load_history_skin(h)
+                if png:
+                    self._send(200, png, "image/png")
+                else:
+                    self._json(404, {"success": False, "error": "Unknown skin hash"})
+            elif path.startswith("/api/facehash/"):
+                h = urllib.parse.unquote(path[len("/api/facehash/"):])
+                if h.lower().endswith(".png"):
+                    h = h[:-4]
+                try:
+                    self._send(200, get_history_face(h), "image/png")
+                except Exception as exc:
+                    self._json(404, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/bodyhash/"):
+                h = urllib.parse.unquote(path[len("/api/bodyhash/"):])
+                if h.lower().endswith(".png"):
+                    h = h[:-4]
+                try:
+                    self._send(200, get_history_body(h), "image/png")
+                except Exception as exc:
+                    self._json(404, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/skininfo/"):
+                ident = urllib.parse.unquote(path[len("/api/skininfo/"):]).strip()
+                try:
+                    skin, prov = fetch_skin(ident)
+                    w, h, _ = png_decode(skin)
+                    self._json(200, {
+                        "success": True, "provider": prov, "width": w, "height": h,
+                        "skinUrl": "/api/skin/" + urllib.parse.quote(ident) + ".png",
+                        "faceUrl": "/api/face/" + urllib.parse.quote(ident) + ".png",
+                        "bodyUrl": "/api/body/" + urllib.parse.quote(ident) + ".png",
+                    })
+                except Exception as exc:
+                    self._json(200, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/skin/"):
+                ident = urllib.parse.unquote(path[len("/api/skin/"):])
+                if ident.lower().endswith(".png"):
+                    ident = ident[:-4]
+                refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                try:
+                    skin, _prov = fetch_skin(ident, refresh=refresh)
+                    self._send(200, skin, "image/png")
+                except Exception as exc:
+                    self._json(404, {"success": False, "error": str(exc)})
+            elif path.startswith("/api/card/") and path.endswith(".svg"):
+                ident = urllib.parse.unquote(path[len("/api/card/"):-len(".svg")]).strip()
+                try:
+                    data = lookup_player(ident)
+                    svg = build_card_svg(data)
+                    self._send(200, svg.encode("utf-8"), "image/svg+xml; charset=utf-8")
+                except Exception as exc:
+                    self._json(200, {"success": False, "error": str(exc)})
+            elif path == "/api/recent":
+                limit = int(qs.get("limit", ["12"])[0] or 12)
+                self._json(200, api_recent(limit))
+            elif path == "/api/random":
+                self._json(200, api_random())
+            else:
+                self._json(404, {"success": False, "error": "Not found"})
+        except Exception as exc:
+            try:
+                self._json(500, {"success": False, "error": f"Server error: {exc}"})
+            except Exception:
+                pass
+
+    def do_POST(self):
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == "/api/config":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+                key = str(body.get("api_key") or "").strip()
+                if not key:
+                    self._json(200, {"success": False, "error": "API key is empty."})
+                    return
+                save_api_key(key)
+                self._json(200, {"success": True, "hasKey": True})
+            except Exception as exc:
+                self._json(200, {"success": False, "error": str(exc)})
+            return
+        self._json(404, {"success": False, "error": "Not found"})
+
+
+# ---------------------------------------------------------------------------
+# Self-tests
+# ---------------------------------------------------------------------------
+
+def run_tests() -> int:
+    passed = 0
+
+    def eq(a, b):
+        nonlocal passed
+        assert a == b, f"{a!r} != {b!r}"
+        passed += 1
+
+    # NBT parser on a hand-built compound: {hello: "world"}
+    raw = bytes.fromhex("0a000008000568656c6c6f0005776f726c6400")
+    eq(parse_nbt(raw), {"hello": "world"})
+
+    # roman numerals
+    eq(roman_num(4), "IV")
+    eq(roman_num(9), "IX")
+    eq(roman_num(31), "XXXI")
+    eq(roman_num(0), "")
+
+    # level calc against real pitmaster tables
+    pm = load_pitmaster()
+    lv = calc_level(0, 0, pm["Pit"]["Prestiges"], pm["Pit"]["Levels"])
+    eq(lv["level"], 0)
+    lv2 = calc_level(0, 15 * 10, pm["Pit"]["Prestiges"], pm["Pit"]["Levels"])
+    eq(lv2["level"], 10)
+
+    # item conversion
+    nbt_item = {
+        "id": 276, "Count": 1, "Damage": 0,
+        "tag": {
+            "display": {"Name": "\u00a7cMystic Sword", "Lore": ["\u00a77Lives: \u00a7a5\u00a77/5"]},
+            "ExtraAttributes": {"CustomEnchants": [{"Key": "melee_gamble", "Level": 3}], "Nonce": 12345},
+            "ench": [{"id": 16, "lvl": 5}],
+        },
+    }
+    it = nbt_item_to_dict(nbt_item, slot=0, location="main")
+    eq(it["name"], "\u00a7cMystic Sword")
+    eq(it["enchants"], [{"key": "melee_gamble", "tier": 3}])
+    eq(it["nonce"], 12345)
+    eq(it["mystic"], True)
+    eq(it["vanilla_enchants"], ["Sharpness V"])
+    eq(nbt_item_to_dict({"Count": 1}), None)
+    plain = nbt_item_to_dict({"id": 322, "Count": 3, "tag": {"display": {"Name": "\u00a76Golden Apple"}}})
+    eq(plain["mystic"], False)
+    eq(plain["name"], "\u00a76Golden Apple")
+
+    # process_player on a synthetic raw player
+    fake = {
+        "uuid": "11111111111141118111111111111111",
+        "displayname": "Tester",
+        "newPackageRank": "MVP_PLUS",
+        "stats": {"Pit": {
+            "profile": {"xp": 100000, "cash": 1234.5, "renown": 7,
+                        "prestiges": [{"index": 1, "timestamp": 1}],
+                        "cash_during_prestige_0": 12000, "cash_during_prestige_1": 13000,
+                        "bounties": [{"amount": 100}, {"amount": 50}],
+                        "selected_perk_0": "golden_heads",
+                        "selected_perk_1": "strength_chaining",
+                        "selected_killstreak_0": "second_gapple",
+                        "renown_unlocks": [{"key": "extra_perk_slot", "tier": 0, "acquireDate": 1}],
+                        "unlocks_1": [{"key": "xp_boost", "tier": 2, "acquireDate": 2}]},
+            "pit_stats_ptl": {"kills": 100, "deaths": 50, "assists": 25, "playtime_minutes": 120,
+                              "max_streak": 9, "cash_earned": 5000, "enchanted_tier3": 2},
+        }},
+    }
+    d = process_player(fake, {"session": {"online": True}}, pm, now_ms=1)
+    eq(d["name"], "Tester")
+    eq(d["prestige"], 1)
+    eq(d["uuid"], "11111111-1111-4111-8111-111111111111")
+    eq(d["bounty"], 150)
+    eq(d["online"], True)
+    eq(d["stats"]["kdr"], 2.0)
+    eq(d["stats"]["kadr"], 2.5)
+    eq(d["stats"]["tierThrees"], 2)
+    eq(d["stats"]["lifetimeRenown"], 7)
+    eq(d["xpProgress"]["value"], 100000 - pm["Pit"]["Prestiges"][0]["SumXp"])
+    eq(d["goldProgress"]["value"], 12000)
+    assert d["formattedName"].startswith("\u00a7b[MVP\u00a7c+\u00a7b] Tester")
+    passed += 1
+    assert "\u00a7\u00a7" not in d["formattedLevel"], d["formattedLevel"]
+    assert d["formattedLevel"].endswith("]") and "Tester" not in d["formattedLevel"]
+    passed += 1
+
+    # loadout, renown unlocks, prestige history
+    eq(len(d["perks"]), 4)
+    eq(d["perks"][0]["name"], "Golden Heads")
+    eq(d["perks"][2]["key"], "none")
+    eq(d["killstreaks"][0]["name"], "Second Gapple")
+    eq(d["renownUnlocks"][0]["name"], "Extra Perk Slot")
+    eq(len(d["prestigeHistory"]), 1)
+    eq(d["prestigeHistory"][0]["prestige"], 1)
+    eq(d["prestigeHistory"][0]["gold"], 13000)
+    eq(d["prestigeHistory"][0]["unlocks"][0]["name"], "XP Boost")
+    eq(d["bounties"], [{"amount": 100}, {"amount": 50}])
+
+    # snapshot + svg card
+    snap = make_snapshot(d, 12345)
+    eq(snap["kills"], 100)
+    eq(snap["ts"], 12345)
+    eq(snap["bounty"], 150)
+    svg = build_card_svg(d)
+    assert svg.startswith("<svg") and "Tester" in svg and "KILLS" in svg
+    passed += 1
+    eq(strip_mc("\u00a7b[MVP\u00a7c+\u00a7b] Tester"), "[MVP+] Tester")
+
+    # demo players build cleanly
+    demos = demo_players()
+    eq(len(demos), 3)
+    assert all(p["mystics"] for p in demos)
+    passed += 1
+    eq(demos[0]["mystics"][0]["enchants"][0]["key"], "melee_gamble")
+
+    # PitPanda doc conversion (keyless fallback source)
+    eq(roman_to_int("XXI"), 21)
+    eq(parse_formatted_level("\u00a75[\u00a7eXXI\u00a75-\u00a74\u00a7l82\u00a7r\u00a75]"), (21, 82))
+    eq(parse_formatted_level("\u00a77[\u00a7a42\u00a77]"), (0, 42))
+    assert parse_iso_ms("2026-12-24T22:35:48.392Z") > 0
+    pp_doc = {
+        "_id": "b04ffc6496bd42939bab4370fef7ec73", "name": "ElReyCurro", "rank": "VIP",
+        "formattedRank": "\u00a7a[VIP]", "colouredName": "\u00a7aElReyCurro",
+        "formattedLevel": "\u00a75[\u00a7eXXI\u00a75-\u00a74\u00a7l82\u00a7r\u00a75]",
+        "xp": 8736971, "gold": 20772.89, "lifetimeGold": 11056789, "playtime": 43230,
+        "kills": 71764, "deaths": 6755, "assists": 80728, "highestStreak": 768,
+        "bounty": 450, "renown": 75, "tierThrees": 578, "lifetimeRenown": 1141,
+        "prestigeTimes": ["2020-12-19T01:16:42.920Z", "2021-01-08T00:24:44.084Z"],
+        "lastsave": "2026-12-24T22:35:48.392Z",
+        "flag": {"type": "scammer", "notes": "Fake feather scam."},
+    }
+    pp = pitpanda_doc_to_player(pp_doc, pm, now_ms=1)
+    eq(pp["uuid"], "b04ffc64-96bd-4293-9bab-4370fef7ec73")
+    eq(pp["name"], "ElReyCurro")
+    eq(pp["prestige"], 21)
+    eq(pp["level"], 82)
+    eq(pp["source"], "pitpanda")
+    eq(pp["stats"]["kills"], 71764)
+    eq(pp["stats"]["kdr"], 10.624)
+    eq(pp["flag"]["type"], "scammer")
+    eq(pp["prestigeHistory"][0]["prestige"], 1)
+    assert pp["lastSave"] and pp["formattedName"].startswith("\u00a7a[VIP] \u00a7aElReyCurro")
+    passed += 1
+
+    # PitPanda simple-item conversion (bot/profile inventories)
+    si = _pp_item_to_ours({
+        "name": "\u00a7cTier III Sword", "id": 283, "meta": 0, "count": 1,
+        "desc": ["\u00a77Lives: \u00a7a13\u00a77/17", "\u00a79Gamble"],
+        "nonce": 424242, "mysticEnchants": [{"key": "melee_gamble", "tier": 3}],
+        "vanillaEnchants": ["Sharpness V"],
+    }, slot=3, location="main")
+    eq(si["name"], "\u00a7cTier III Sword")
+    eq(si["lore"][0], "\u00a77Lives: \u00a7a13\u00a77/17")
+    eq(si["enchants"], [{"key": "melee_gamble", "tier": 3}])
+    eq(si["vanilla_enchants"], ["Sharpness V"])
+    eq(si["nonce"], 424242)
+    eq(si["mystic"], True)
+    eq(_pp_item_to_ours({}, 0, "main"), None)
+    plain_si = _pp_item_to_ours({"name": "Iron Sword", "id": 267, "meta": 0, "count": 1, "desc": []}, 1, "main")
+    eq(plain_si["mystic"], False)
+    eq(_pp_interval_from_desc(["\u00a77Triggers on: \u00a7c50 kills", "\u00a77On trigger:"]), 50)
+    eq(_pp_renown_unlocks([{"name": "\u00a79Tenacity II", "count": 2}, {"name": "\u00a7cAutobuy ", "count": 0}]), [{"key": None, "name": "Tenacity II", "tier": None, "acquireDate": None}])
+
+    # item tracking: first_seen -> state_change -> owner_change on an in-memory DB
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.executescript(SCHEMA_SQL)
+    item = {
+        "nonce": 777, "id": 276, "name": "\u00a7cMystic Sword",
+        "lore": ["\u00a77Lives: \u00a7a5\u00a77/5", "\u00a77Nonce: \u00a7e777"],
+        "enchants": [{"key": "melee_gamble", "tier": 2}], "location": "main",
+    }
+    p_a = {"uuid": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa", "name": "Alice", "updatedAt": 1000, "mystics": [item]}
+    log_item_events(conn, p_a)
+    rows = conn.execute("SELECT * FROM item_events WHERE nonce = '777'").fetchall()
+    eq(len(rows), 1)
+    eq(rows[0]["event"], "first_seen")
+    eq(rows[0]["uuid"], p_a["uuid"])
+
+    # same item, same owner, same state -> no new event, last_seen updated
+    p_a2 = dict(p_a, updatedAt=2000)
+    log_item_events(conn, p_a2)
+    rows = conn.execute("SELECT * FROM item_events WHERE nonce = '777'").fetchall()
+    eq(len(rows), 1)
+    eq(rows[0]["last_seen_ts"], 2000)
+
+    # same owner, upgraded enchant -> state_change
+    item_v2 = dict(item, enchants=[{"key": "melee_gamble", "tier": 3}], lore=["\u00a77Lives: \u00a7a5\u00a77/5", "\u00a7cGamble III", "\u00a77Nonce: \u00a7e777"])
+    p_a3 = dict(p_a, updatedAt=3000, mystics=[item_v2])
+    log_item_events(conn, p_a3)
+    rows = conn.execute("SELECT * FROM item_events WHERE nonce = '777' ORDER BY id").fetchall()
+    eq(len(rows), 2)
+    eq(rows[1]["event"], "state_change")
+    eq(rows[1]["uuid"], p_a["uuid"])
+
+    # different owner -> owner_change
+    p_b = {"uuid": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb", "name": "Bob", "updatedAt": 4000, "mystics": [item_v2]}
+    log_item_events(conn, p_b)
+    rows = conn.execute("SELECT * FROM item_events WHERE nonce = '777' ORDER BY id").fetchall()
+    eq(len(rows), 3)
+    eq(rows[2]["event"], "owner_change")
+    eq(rows[2]["prev_uuid"], p_a["uuid"])
+    eq(rows[2]["uuid"], p_b["uuid"])
+    hist = player_item_history(conn, p_b)
+    eq(hist["777"]["ownersCount"], 2)
+    eq(hist["777"]["traded"], True)
+    eq(hist["777"]["changed"], True)
+    eq([o["name"] for o in hist["777"]["previousOwners"]], ["Alice"])
+    conn.close()
+
+    # PNG codec + skin rendering on a synthetic 64x64 skin
+    W = H = 64
+    px = [[(0, 0, 0, 0)] * W for _ in range(H)]
+    for y in range(8, 16):
+        for x in range(8, 16):
+            px[y][x] = (255, 0, 0, 255)          # face base: red
+    for y in range(8, 16):
+        for x in range(40, 48):
+            px[y][x] = (0, 0, 255, 128)          # hat overlay: semi-transparent blue
+    for y in range(20, 32):
+        for x in range(20, 28):
+            px[y][x] = (0, 255, 0, 255)          # body front: green
+    skin_rows = [bytes(v for p in row for v in p) for row in px]
+    skin_png = png_encode(W, H, skin_rows)
+    reencoded = png_encode(W, H, [bytes(r) for r in skin_rows])
+    eq(_hash_hex(skin_png), _hash_hex(reencoded))  # content hash ignores PNG encoding differences
+    dw, dh, drows = png_decode(skin_png)
+    eq(dw, 64)
+    eq(dh, 64)
+    eq(drows[10][8 * 4:8 * 4 + 4], bytes((255, 0, 0, 255)))
+    face_png = render_skin_face(skin_png)
+    fw, fh, frows = png_decode(face_png)
+    eq(fw, 64)
+    eq(fh, 64)
+    fr, fg, fb, fa = frows[0][0:4]
+    assert fr > 100 and fb > 100 and fg < 60 and fa == 255, (fr, fg, fb, fa)
+    passed += 1
+    body_png = render_skin_body(skin_png)
+    bw, bh, brows = png_decode(body_png)
+    eq(bw, 96)
+    eq(bh, 192)
+    eq(brows[3][(4 * 6 + 3) * 4:(4 * 6 + 3) * 4 + 4], bytes((127, 0, 128, 255)))  # head pixel (red + hat overlay)
+    eq(brows[8 * 6 + 3][(4 * 6 + 3) * 4:(4 * 6 + 3) * 4 + 4], bytes((0, 255, 0, 255)))  # body pixel
+    passed += 1
+
+    # enchant parsing from lore (PitPanda bot/profile items only carry lore, not enchant keys)
+    sample_lore = [
+        "\u00a77Lives: \u00a7a12\u00a77/12", "", "\u00a79McSwimmer III",
+        "\u00a77Receive \u00a79-60% \u00a77melee damage", "",
+        "\u00a7dRARE! \u00a79Assassin III", "\u00a77Sneaking teleports you behind your",
+        "\u00a77attacker. (3s cooldown)", "", "\u00a7aAs strong as iron",
+    ]
+    eq(parse_enchants_from_lore(sample_lore),
+       [{"key": "less_damage_when_swimming", "tier": 3}, {"key": "sneak_teleport", "tier": 3}])
+    eq(parse_enchants_from_lore(["\u00a77Lives: \u00a7a5\u00a77/5"]), [])
+    eq(parse_enchants_from_lore(["\u00a7dRARE! \u00a79Instaboom TNT II"]), [{"key": "instaboom_tnt", "tier": 2}])
+    eq(_parse_enchant_param("less_damage_when_swimming:3,sneak_teleport:3"),
+       [{"key": "less_damage_when_swimming", "tier": 3}, {"key": "sneak_teleport", "tier": 3}])
+    eq(_enchant_pairs([{"key": "a", "tier": 2}, {"key": "b", "tier": 3}]), frozenset({("a", 2), ("b", 3)}))
+    eq(_texture_id_from_url("http://textures.minecraft.net/texture/34358211f49a0d31b05f128edaf5a4d8633d21d3c65ca17074c8fcd27a4ec03d"),
+       "34358211f49a0d31b05f128edaf5a4d8633d21d3c65ca17074c8fcd27a4ec03d")
+
+    # skin history merge (in-memory DB)
+    sconn = sqlite3.connect(":memory:")
+    sconn.row_factory = sqlite3.Row
+    sconn.executescript(SCHEMA_SQL)
+    su = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+    upsert_skin_history(sconn, su, "a" * 64, texture_id="tex1", model="classic", first_seen=1000, last_seen=2000, source="mineskin.eu")
+    upsert_skin_history(sconn, su, "a" * 64, model="slim", first_seen=500, last_seen=3000, changed_at=1500, source="minecraftapi.net")
+    srow = sconn.execute("SELECT * FROM skin_history WHERE uuid = ? AND hash = ?", (su, "a" * 64)).fetchone()
+    eq(srow["first_seen"], 500)
+    eq(srow["last_seen"], 3000)
+    eq(srow["changed_at"], 1500)
+    eq(srow["model"], "slim")
+    eq(srow["texture_id"], "tex1")
+    eq(json.loads(srow["sources"]), ["minecraftapi.net", "mineskin.eu"])
+    upsert_skin_history(sconn, su, "b" * 64, first_seen=4000, source="local")
+    eq(sconn.execute("SELECT COUNT(*) AS c FROM skin_history WHERE uuid = ?", (su,)).fetchone()["c"], 2)
+    upsert_name_history(sconn, su, "OldName", 100, "mineskin.eu")
+    upsert_name_history(sconn, su, "OldName", 50, "mcprofiles.me")
+    nrow = sconn.execute("SELECT * FROM name_history WHERE uuid = ? AND name = 'OldName'", (su,)).fetchone()
+    eq(nrow["changed_at"], 100)
+    eq(json.loads(nrow["sources"]), ["mcprofiles.me", "mineskin.eu"])
+    sconn.close()
+
+    # presence/session tracking
+    pconn = sqlite3.connect(":memory:")
+    pconn.row_factory = sqlite3.Row
+    pconn.executescript(SCHEMA_SQL)
+    pu = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+    record_presence(pconn, pu, True, 1000, "test")
+    record_presence(pconn, pu, True, 2000, "test")
+    record_presence(pconn, pu, False, 3000, "test")
+    pr = get_presence(pconn, pu)
+    eq(pr["online"], False)
+    eq(pr["sessionCount"], 1)
+    eq(pr["sessions"][0]["start"], 1000)
+    eq(pr["sessions"][0]["end"], 2000)
+    eq(pr["sessions"][0]["duration"], 1000)
+    eq(pr["totalTrackedMs"], 1000)
+    record_presence(pconn, pu, True, 5000, "test")
+    record_presence(pconn, pu, True, 6500, "test")
+    pr2 = get_presence(pconn, pu)
+    eq(pr2["online"], True)
+    eq(pr2["sessionCount"], 2)
+    eq(pr2["sessions"][0]["ongoing"], True)
+    eq(pr2["lastOnline"], 6500)
+    pconn.close()
+
+    print(f"{passed} tests passed")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main(argv=None) -> int:
+    global DEMO_MODE
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if argv and argv[0] == "test":
+        return run_tests()
+
+    p = argparse.ArgumentParser(description="PitPanda Local - Hypixel Pit stats site")
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8777)
+    p.add_argument("--demo", action="store_true", help="seed demo players so the site works without an API key")
+    p.add_argument("--key", default=None, help="save a Hypixel API key to data/config.json and exit-setup")
+    p.add_argument("--poll-interval", type=int, default=600,
+                   help="seconds between online-status polls of tracked players (0 disables, default 600)")
+    p.add_argument("--poll-limit", type=int, default=20, help="max players checked per poll (default 20)")
+    args = p.parse_args(argv)
+
+    if not PITMASTER_PATH.exists():
+        print(f"error: missing {PITMASTER_PATH}", file=sys.stderr)
+        return 2
+    db_init()
+    if args.key:
+        save_api_key(args.key)
+        print("Saved API key to data/config.json")
+    DEMO_MODE = bool(args.demo)
+    if DEMO_MODE:
+        with db_connect() as conn:
+            seed_demo(conn)
+        print("Demo mode: seeded 3 demo players.")
+
+    httpd = ThreadingHTTPServer((args.host, args.port), Handler)
+    print(f"PitPanda Local running at http://{args.host}:{args.port}  (Ctrl+C to stop)")
+    if not get_api_key() and not DEMO_MODE:
+        print("No Hypixel API key set - using PitPanda's public API + skin providers. Add a key in Settings for live Hypixel data.")
+    if args.poll_interval > 0:
+        start_poller(args.poll_interval, args.poll_limit)
+        print(f"Online-status poller active: every {args.poll_interval}s, up to {args.poll_limit} tracked players.")
+    else:
+        print("Online-status poller disabled (--poll-interval 0).")
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\nBye.")
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

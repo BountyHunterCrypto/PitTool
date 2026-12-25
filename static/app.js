@@ -1,0 +1,1928 @@
+/* PitPanda Local - frontend (vanilla JS, hash routing) */
+(function () {
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const MC_COLORS = {
+    0: '#000000', 1: '#0000AA', 2: '#00AA00', 3: '#00AAAA', 4: '#AA0000', 5: '#AA00AA',
+    6: '#FFAA00', 7: '#AAAAAA', 8: '#555555', 9: '#5555FF', a: '#55FF55', b: '#55FFFF',
+    c: '#FF5555', d: '#FF55FF', e: '#FFFF55', f: '#FFFFFF'
+  };
+
+  const state = {
+    info: null,
+    player: null,
+    history: [],
+    positions: {},
+    itemHistory: {},
+    presence: null,
+    activeTab: 'inventory',
+    tipItems: [],
+    refreshNext: false,
+    avatarChains: {},
+    avatarSeq: 0,
+    displayMode: 'names',
+    cardModes: {}
+  };
+  try { state.displayMode = localStorage.getItem('pt_display_mode') || 'names'; } catch (e) { /* ignore */ }
+
+  const DISPLAY_MODES = ['names', 'tags', 'obf'];
+  const MODE_LABELS = { names: 'Names', tags: 'Tags', obf: 'Obscure' };
+
+  function modeFor(key) {
+    return (key && state.cardModes[key]) || state.displayMode;
+  }
+  function tagFor(uuid) {
+    return '#' + String(uuid || '').replace(/-/g, '').slice(0, 8);
+  }
+  function obfBlocks(n) {
+    return '<span class="obf">' + new Array((n || 6) + 1).join('█') + '</span>';
+  }
+  function ownerLinkHtml(uuid, name, mode, withFace) {
+    if (mode === 'obf') return obfBlocks(6);
+    if (mode === 'tags') return '<span class="owner-tag">' + esc(tagFor(uuid)) + '</span>';
+    const face = (withFace && uuid) ? avatarHtml(uuid, 'xs', false, 32) + ' ' : '';
+    const label = esc(name || (uuid ? String(uuid).slice(0, 8) : 'unknown'));
+    if (uuid) return face + '<a href="#/players/' + encodeURIComponent(uuid) + '">' + label + '</a>';
+    return face + label;
+  }
+  function playerNameHtml(uuid, name, mode) {
+    if (mode === 'obf') return obfBlocks(6);
+    if (mode === 'tags') return '<span class="owner-tag">' + esc(tagFor(uuid)) + '</span>';
+    return esc(name || 'unknown');
+  }
+  function nonceText(nonce, mode) {
+    if (nonce === null || nonce === undefined || nonce === '') return '';
+    if (mode === 'obf') return 'nonce ' + obfBlocks(6);
+    return 'nonce ' + esc(nonce);
+  }
+  function modeButtonHtml(key) {
+    return '<button class="mode-btn card-mode" data-mode-key="' + esc(key) + '" title="Cycle display for this item: names → tags → obscure">👁 ' + esc(MODE_LABELS[modeFor(key)]) + '</button>';
+  }
+  function rerender() {
+    const y = window.scrollY;
+    Promise.resolve(route()).then(() => window.scrollTo(0, y));
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  /* Convert Minecraft '§' color codes into styled spans. */
+  function mcText(str) {
+    str = String(str == null ? '' : str);
+    let color = null, bold = false, italic = false, underline = false, strike = false;
+    const segs = [];
+    let buf = '';
+    const flush = () => {
+      if (buf) { segs.push({ text: buf, color, bold, italic, underline, strike }); buf = ''; }
+    };
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '\u00a7' && i + 1 < str.length) {
+        const code = str[i + 1].toLowerCase();
+        if (code in MC_COLORS) {
+          flush(); color = MC_COLORS[code]; bold = italic = underline = strike = false; i++; continue;
+        }
+        if (code === 'l') { flush(); bold = true; i++; continue; }
+        if (code === 'm') { flush(); strike = true; i++; continue; }
+        if (code === 'n') { flush(); underline = true; i++; continue; }
+        if (code === 'o') { flush(); italic = true; i++; continue; }
+        if (code === 'k') { i++; continue; }
+        if (code === 'r') {
+          flush(); color = null; bold = italic = underline = strike = false; i++; continue;
+        }
+      }
+      buf += ch;
+    }
+    flush();
+    return segs.map((s) => {
+      const style = [];
+      if (s.color) style.push('color:' + s.color);
+      if (s.bold) style.push('font-weight:700');
+      if (s.italic) style.push('font-style:italic');
+      if (s.underline) style.push('text-decoration:underline');
+      if (s.strike) style.push('text-decoration:line-through');
+      return '<span style="' + style.join(';') + '">' + esc(s.text) + '</span>';
+    }).join('');
+  }
+
+  function fmtInt(n) {
+    return Math.round(Number(n || 0)).toLocaleString('en-US');
+  }
+  function fmtNum(n) {
+    const v = Number(n || 0);
+    if (Math.abs(v) >= 1000) return v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+    return String(Math.round(v * 100) / 100);
+  }
+  function fmtGold(n) {
+    return Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 }) + 'g';
+  }
+  function fmtPlaytime(min) {
+    const m = Math.floor(Number(min || 0));
+    const h = Math.floor(m / 60);
+    return h.toLocaleString('en-US') + 'h ' + (m % 60) + 'm';
+  }
+  function timeAgo(ms) {
+    if (!ms) return 'unknown';
+    const s = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ' + (m % 60) + 'm';
+    const d = Math.floor(h / 24);
+    return d + 'd ' + (h % 24) + 'h';
+  }
+  function fmtDate(ms) {
+    if (!ms) return '';
+    try { return new Date(Number(ms)).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }); }
+    catch (e) { return ''; }
+  }
+  function roman(n) {
+    const map = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+    let out = '';
+    n = Number(n || 0);
+    map.forEach((pair) => { while (n >= pair[0]) { out += pair[1]; n -= pair[0]; } });
+    return out || String(n);
+  }
+
+  const RATIO_KEYS = new Set([
+    'kdr', 'kadr', 'damageRatio', 'meleeDamageRatio', 'bowDamageRatio', 'bowAccuracy', 'contractsRatio'
+  ]);
+
+  const STAT_LABELS = {
+    kills: 'Kills', assists: 'Assists', deaths: 'Deaths', kdr: 'K/D Ratio', kadr: 'K+A/D Ratio',
+    highestStreak: 'Highest Streak', damageDealt: 'Damage Dealt', damageReceived: 'Damage Received',
+    damageRatio: 'Damage Ratio', meleeDamageDealt: 'Melee Damage Dealt', meleeDamageReceived: 'Melee Damage Received',
+    meleeDamageRatio: 'Melee Damage Ratio', bowDamageDealt: 'Bow Damage Dealt', bowDamageReceived: 'Bow Damage Received',
+    bowDamageRatio: 'Bow Damage Ratio', swordHits: 'Sword Hits', arrowShots: 'Arrows Fired', arrowHits: 'Arrow Hits',
+    bowAccuracy: 'Bow Accuracy', xp: 'XP', gold: 'Gold', lifetimeGold: 'Lifetime Gold', playtime: 'Playtime',
+    contracts: 'Contracts Completed', contractsStarted: 'Contracts Started', contractsRatio: 'Contract Ratio',
+    gapples: 'Golden Apples Eaten', gheads: 'Gheads Eaten', lavaBuckets: 'Lava Buckets Emptied', soups: 'Soups Drank',
+    tierOnes: 'Tier I Mystics', tierTwos: 'Tier II Mystics', tierThrees: 'Tier III Mystics',
+    darkPants: 'Dark Pants Created', darkPantsT2: 'Tier II Dark Pants', leftClicks: 'Left Clicks',
+    chatMessages: 'Chat Messages', wheatFarmed: 'Wheat Farmed', fishedAnything: 'Things Fished', fishedFish: 'Fish Fished',
+    blocksBroken: 'Blocks Broken', blocksPlaced: 'Blocks Placed', kingsQuests: 'Kings Quests', sewerTreasures: 'Sewer Treasures',
+    nightQuests: 'Night Quests', renown: 'Renown', lifetimeRenown: 'Lifetime Renown', jumpsIntoPit: 'Jumps Into Pit',
+    launcherLaunches: 'Launcher Launches', totalJumps: 'Total Jumps', joins: 'Joins', enderchestOpened: 'Ender Chests Opened',
+    diamondItemsPurchased: 'Diamond Items Purchased', hiddenJewelsTriggered: 'Hidden Jewels Triggered',
+    fishingRodCasts: 'Fishing Rod Casts', bountiesClaimed: 'Bounties Claimed', ragePotatoesEaten: 'Rage Potatoes Eaten',
+    obsidianBroken: 'Obsidian Broken', ingotsPickedUp: 'Ingots Picked Up', ingotsGold: 'Gold From Ingots',
+    vampireHealedHp: 'Vampire HP Healed', genesisPoints: 'Genesis Points', xpHourly: 'XP / Hour',
+    goldHourly: 'Gold / Hour', killsHourly: 'Kills / Hour', killAssistHourly: 'K+A / Hour',
+    level: 'Level', prestige: 'Prestige', bounty: 'Bounty'
+  };
+
+  const STAT_GROUPS = [
+    { title: 'Combat', keys: ['kills', 'deaths', 'kdr', 'assists', 'kadr', 'highestStreak', 'damageDealt', 'damageReceived', 'damageRatio', 'meleeDamageDealt', 'meleeDamageReceived', 'meleeDamageRatio', 'bowDamageDealt', 'bowDamageReceived', 'bowDamageRatio', 'swordHits', 'arrowShots', 'arrowHits', 'bowAccuracy'] },
+    { title: 'Economy', keys: ['gold', 'lifetimeGold', 'xp', 'renown', 'lifetimeRenown', 'goldHourly', 'xpHourly', 'bountiesClaimed', 'ingotsGold', 'ingotsPickedUp', 'diamondItemsPurchased'] },
+    { title: 'Progression', keys: ['level', 'prestige', 'playtime', 'contracts', 'contractsStarted', 'contractsRatio', 'kingsQuests', 'nightQuests', 'sewerTreasures', 'hiddenJewelsTriggered', 'tierOnes', 'tierTwos', 'tierThrees', 'darkPants', 'darkPantsT2', 'gapples', 'gheads', 'soups', 'lavaBuckets', 'ragePotatoesEaten', 'obsidianBroken', 'vampireHealedHp', 'genesisPoints'] },
+    { title: 'Misc', keys: ['joins', 'leftClicks', 'chatMessages', 'blocksBroken', 'blocksPlaced', 'wheatFarmed', 'fishedFish', 'fishedAnything', 'fishingRodCasts', 'jumpsIntoPit', 'launcherLaunches', 'totalJumps', 'enderchestOpened', 'killsHourly', 'killAssistHourly'] }
+  ];
+
+  const LB_STATS = ['kills', 'deaths', 'kdr', 'kadr', 'assists', 'highestStreak', 'damageDealt', 'damageReceived', 'damageRatio', 'xp', 'gold', 'lifetimeGold', 'playtime', 'contracts', 'gapples', 'gheads', 'soups', 'tierThrees', 'darkPants', 'leftClicks', 'chatMessages', 'wheatFarmed', 'fishedAnything', 'blocksBroken', 'blocksPlaced', 'kingsQuests', 'sewerTreasures', 'nightQuests', 'renown', 'lifetimeRenown', 'arrowShots', 'arrowHits', 'swordHits', 'bountiesClaimed', 'joins', 'enderchestOpened', 'diamondItemsPurchased', 'fishingRodCasts', 'xpHourly', 'goldHourly', 'killsHourly', 'vampireHealedHp', 'obsidianBroken', 'ingotsPickedUp', 'level', 'prestige', 'bounty'];
+
+  const LOC_LABELS = { main: 'Inventory', armor: 'Armor', enderchest: 'Ender Chest', stash: 'Stash', well: 'Mystic Well' };
+
+  const GLOBAL_LB_STATS = ['kills', 'deaths', 'assists', 'damageDealt', 'damageReceived', 'xp', 'gold', 'lifetimeGold', 'playtime', 'contracts', 'gapples', 'gheads', 'soups', 'tierThrees', 'darkPants', 'leftClicks', 'chatMessages', 'wheatFarmed', 'fishedAnything', 'blocksBroken', 'blocksPlaced', 'kingsQuests', 'sewerTreasures', 'nightQuests', 'renown', 'lifetimeRenown', 'arrowShots', 'arrowHits', 'bountiesClaimed', 'enderchestOpened', 'diamondItemsPurchased', 'fishingRodCasts', 'vampireHealedHp', 'obsidianBroken', 'ingotsPickedUp', 'lavaBuckets', 'fishedFish', 'jumpsIntoPit', 'launcherLaunches', 'hiddenJewelsTriggered', 'ragePotatoesEaten'];
+
+  function statValue(p, key) {
+    if (key === 'level') return p.level;
+    if (key === 'prestige') return p.prestige;
+    if (key === 'bounty') return p.bounty;
+    return (p.stats || {})[key];
+  }
+
+  function fmtStat(key, v) {
+    if (v === null || v === undefined) return '—';
+    if (key === 'playtime') return fmtPlaytime(v);
+    if (key === 'gold' || key === 'lifetimeGold' || key === 'ingotsGold') return fmtGold(v);
+    if (RATIO_KEYS.has(key)) return Number(v).toFixed(2);
+    if (typeof v === 'number') return Number.isInteger(v) ? fmtInt(v) : fmtNum(v);
+    return String(v);
+  }
+
+  async function api(path) {
+    const res = await fetch(path, { headers: { 'Accept': 'application/json' } });
+    return res.json();
+  }
+
+  function avatarUrl(uuid, size) {
+    return 'https://crafatar.com/avatars/' + encodeURIComponent(uuid) + '?overlay=true&size=' + (size || 64);
+  }
+
+  /* Face images: local /api/face/<uuid>.png (rendered from the skin PNG fetched through a
+     multi-provider chain), then a long list of third-party avatar services as fallbacks. */
+  const AVATAR_FALLBACKS = [
+    (u, s) => 'https://mc-heads.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/helm/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://visage.surgeplay.com/face/' + u,
+    (u, s) => 'https://crafthead.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://api.mineatar.io/face/' + u + '?scale=4',
+    (u, s) => 'https://api.mineatar.io/head/' + u + '?scale=4',
+    (u, s) => 'https://mc-heads.net/head/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/cube/' + u + '/' + s,
+    (u, s) => 'https://laby.net/texture/profile/head/' + u + '.png?size=' + s,
+    (u, s) => 'https://pitpal.rocks/api/ign/face/' + u,
+    (u, s) => 'https://crafatar.com/avatars/' + u + '?overlay=true&size=' + s,
+    (u, s) => 'https://crafatar.com/renders/head/' + u + '?overlay=true&scale=4',
+    (u, s) => 'https://minotar.net/skin/' + u
+  ];
+
+  window.__avatarErr = function (img) {
+    const chain = state.avatarChains && state.avatarChains[img.dataset.av];
+    const idx = (Number(img.dataset.idx) || 0) + 1;
+    if (chain && idx < chain.length) {
+      img.dataset.idx = String(idx);
+      img.src = chain[idx];
+    } else {
+      img.style.visibility = 'hidden';
+    }
+  };
+
+  function avatarHtml(uuid, cls, isDemo, size) {
+    if (isDemo) return '<div class="avatar ' + cls + ' demo">🐼</div>';
+    const s = size || 64;
+    const u = encodeURIComponent(uuid);
+    const chain = ['/api/face/' + u + '.png'].concat(AVATAR_FALLBACKS.map((fn) => fn(u, s)));
+    const key = 'av' + (state.avatarSeq++);
+    state.avatarChains[key] = chain;
+    return '<img class="avatar ' + cls + '" data-av="' + key + '" data-idx="0" src="' + chain[0] + '" alt="" loading="lazy" onerror="window.__avatarErr&&window.__avatarErr(this)">';
+  }
+
+  /* ---------- Minecraft item textures (sprite atlas from the open-source PitPanda frontend) ---------- */
+  let ITEM_CSS_KNOWN = null;
+
+  async function loadItemCssIndex() {
+    try {
+      const css = await (await fetch('/static/itemStyles.css')).text();
+      const set = new Set();
+      const re = /\.(item_[A-Za-z0-9_]+)/g;
+      let m;
+      while ((m = re.exec(css))) set.add(m[1]);
+      ITEM_CSS_KNOWN = set;
+    } catch (err) {
+      ITEM_CSS_KNOWN = new Set();
+    }
+  }
+
+  const LEATHER_IDS = new Set([298, 299, 300, 301]);
+  const LEATHER_SPECIAL = new Set(['FFAA00', '55FF55', '5555FF', 'FFFF55', 'FF5555', '55FFFF', '7DC383', '000000']);
+
+  function itemImgHtml(it, big) {
+    it = it || {};
+    const id = Number((it.id !== undefined && it.id !== null) ? it.id : it.itemId) || 0;
+    const metaSrc = (it.damage !== undefined && it.damage !== null) ? it.damage : it.meta;
+    const rawMeta = (metaSrc !== undefined && metaSrc !== null) ? String(metaSrc) : '0';
+    const metaUpper = rawMeta.toUpperCase();
+    const known = ITEM_CSS_KNOWN || new Set();
+    let cls = null;
+    let style = '';
+    if (LEATHER_IDS.has(id) && !(id === 300 && LEATHER_SPECIAL.has(metaUpper))) {
+      let color = metaUpper.replace(/^#/, '');
+      if (!/^[0-9A-F]{6}$/.test(color)) color = 'A06540';
+      if (known.has('item_' + id)) {
+        cls = 'item_ item_' + id;
+        style = ' style="background-color:#' + color + '"';
+      }
+    } else if (known.has('item_' + id + '_' + rawMeta)) {
+      cls = 'item_ item_' + id + ' item_' + id + '_' + rawMeta;
+    } else if (known.has('item_' + id + '_' + metaUpper)) {
+      cls = 'item_ item_' + id + ' item_' + id + '_' + metaUpper;
+    } else if (known.has('item_' + id)) {
+      cls = 'item_ item_' + id;
+    }
+    if (cls) {
+      const count = Number(it.count) || 1;
+      const countHtml = count > 1 ? '<span class="item-count">' + esc(count) + '</span>' : '';
+      return '<div class="' + cls + (big ? ' big' : '') + '"' + style + '>' + countHtml + '</div>';
+    }
+    return '<span class="slot-emoji' + (big ? ' big' : '') + '">' + itemIcon(it) + '</span>';
+  }
+
+  function itemIcon(it) {
+    const id = it.id;
+    if ([276, 267, 272, 268, 283].indexOf(id) !== -1) return '⚔️';
+    if (id === 261) return '🏹';
+    if ([298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313].indexOf(id) !== -1) return '🛡️';
+    if (id === 373) return '🧪';
+    if (id === 322) return '🍎';
+    if (id === 466) return '🍏';
+    if (id === 397) return '💀';
+    if (id === 346) return '🎣';
+    if (id === 368) return '🔮';
+    if (id === 264 || id === 388) return '💎';
+    if (id === 266) return '🪙';
+    if (id === 265) return '⛓️';
+    if (id === 262) return '➶';
+    return '📦';
+  }
+
+  /* ---------------- Tooltip ---------------- */
+  function tooltipHtml(it) {
+    let html = '<div class="tip-name">' + mcText(it.name) + '</div>';
+    (it.lore || []).forEach((l) => { html += '<div class="tip-line">' + mcText(l) + '</div>'; });
+    if (it.vanilla_enchants && it.vanilla_enchants.length) {
+      html += '<div class="tip-line muted">' + esc(it.vanilla_enchants.join(', ')) + '</div>';
+    }
+    if (it.nonce != null && !(it.lore || []).some((l) => String(l).toLowerCase().indexOf('nonce') !== -1)) {
+      html += '<div class="tip-line muted">Nonce: ' + esc(it.nonce) + '</div>';
+    }
+    return html;
+  }
+
+  function positionTip(e, tip) {
+    const pad = 14;
+    let x = e.clientX + pad, y = e.clientY + pad;
+    const r = tip.getBoundingClientRect();
+    if (x + r.width > window.innerWidth - 8) x = e.clientX - r.width - pad;
+    if (y + r.height > window.innerHeight - 8) y = e.clientY - r.height - pad;
+    tip.style.left = Math.max(4, x) + 'px';
+    tip.style.top = Math.max(4, y) + 'px';
+  }
+
+  function initTooltip() {
+    const tip = document.getElementById('tooltip');
+    document.addEventListener('mouseover', (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (!el) return;
+      const it = state.tipItems[Number(el.dataset.tip)];
+      if (!it) return;
+      tip.innerHTML = tooltipHtml(it);
+      tip.style.display = 'block';
+      positionTip(e, tip);
+    });
+    document.addEventListener('mousemove', (e) => {
+      if (tip.style.display === 'block') positionTip(e, tip);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip]') : null;
+      if (el) tip.style.display = 'none';
+    });
+  }
+
+  /* ---------------- Modal ---------------- */
+  function openModal(html) {
+    const root = document.getElementById('modalRoot');
+    root.innerHTML = '<div class="modal-overlay" id="modalOverlay"><div class="modal">' +
+      '<button class="modal-close" id="modalClose" aria-label="Close">✕</button>' + html + '</div></div>';
+    document.body.classList.add('modal-open');
+    const overlay = document.getElementById('modalOverlay');
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeModal(); });
+    const close = document.getElementById('modalClose');
+    if (close) close.onclick = closeModal;
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modalRoot');
+    if (root) root.innerHTML = '';
+    document.body.classList.remove('modal-open');
+  }
+
+  function openItemModal(it) {
+    const chips = (it.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const q = (it.enchants && it.enchants.length) ? it.enchants[0].key : it.name;
+    const nonce = it.nonce;
+    let histHtml = '';
+    let actions = '';
+    if (nonce != null) {
+      const h = (state.itemHistory || {})[String(nonce)];
+      if (h) {
+        const prev = (h.previousOwners || []).map((o) => esc(o.name)).join(', ');
+        histHtml = '<div class="modal-track">' +
+          '<div class="kv"><span>First seen</span><b>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</b></div>' +
+          '<div class="kv"><span>Owners tracked</span><b>' + (h.ownersCount || 1) + '</b></div>' +
+          (prev ? '<div class="kv"><span>Previously held by</span><b class="gold">' + prev + '</b></div>' : '') +
+          '<div class="kv"><span>Events recorded</span><b>' + (h.events || 0) + '</b></div>' +
+        '</div>';
+      }
+      actions += '<button class="btn ghost sm" id="openPassport">📜 Item history</button>';
+    }
+    const hasEnchants = !!(it.enchants && it.enchants.length);
+    actions += '<button class="btn ghost sm" id="findSimilar">' + (hasEnchants ? '🔍 Find similar items' : '🔍 Search items by name') + '</button>';
+    openModal(
+      '<div class="modal-item">' +
+        '<div class="modal-item-head">' +
+          '<div class="tex-box">' + itemImgHtml(it, true) + '</div>' +
+          '<div>' +
+            '<div class="modal-item-name">' + mcText(it.name) + '</div>' +
+            (chips ? '<div class="chips">' + chips + '</div>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="modal-lore">' + lore +
+          (it.vanilla_enchants && it.vanilla_enchants.length ? '<div class="muted">' + esc(it.vanilla_enchants.join(', ')) + '</div>' : '') +
+        '</div>' +
+        histHtml +
+        '<div class="modal-meta muted small">' + esc(LOC_LABELS[it.location] || it.location || '') +
+          (it.nonce != null ? ' · ' + nonceText(it.nonce, modeFor('n' + it.nonce)) : '') + '</div>' +
+        '<div class="modal-actions">' + actions + '</div>' +
+      '</div>'
+    );
+    const findBtn = document.getElementById('findSimilar');
+    if (findBtn) findBtn.onclick = () => {
+      closeModal();
+      if (hasEnchants) {
+        const e = it.enchants.map((x) => x.key + ':' + (x.tier || 0)).join(',');
+        location.hash = '#/similar?e=' + encodeURIComponent(e) + (nonce != null ? '&nonce=' + encodeURIComponent(nonce) : '');
+      } else {
+        location.hash = '#/items?q=' + encodeURIComponent(q);
+      }
+    };
+    const passportBtn = document.getElementById('openPassport');
+    if (passportBtn) passportBtn.onclick = () => { closeModal(); location.hash = '#/item/' + encodeURIComponent(nonce); };
+  }
+
+  function openCardModal(p) {
+    const url = '/api/card/' + encodeURIComponent(p.uuid) + '.svg';
+    openModal(
+      '<h2 style="margin:0 0 12px">🖼 Stat Card</h2>' +
+      '<img class="card-img" src="' + url + '" alt="Stat card">' +
+      '<div class="modal-actions"><a class="btn" href="' + url + '" download="' + esc(p.name) + '-pitpanda-card.svg">⬇ Download SVG</a></div>'
+    );
+  }
+
+  async function openSkinModal(p) {
+    const u = encodeURIComponent(p.uuid);
+    openModal(
+      '<h2 style="margin:0 0 12px">🧍 Player Skin</h2>' +
+      '<div class="skin-modal-grid">' +
+        '<div class="skin-stage"><img src="/api/body/' + u + '.png" alt="Body render"></div>' +
+        '<div class="skin-stage"><img class="skin-raw" src="/api/skin/' + u + '.png" alt="Skin texture"></div>' +
+      '</div>' +
+      '<div id="skinInfo" class="muted small">Fetching skin info…</div>' +
+      '<div class="modal-actions">' +
+        '<a class="btn ghost sm" href="/api/skin/' + u + '.png" target="_blank" rel="noopener">Open raw skin</a>' +
+        '<a class="btn ghost sm" href="/api/skin/' + u + '.png" download="' + esc(p.name) + '-skin.png">⬇ Download skin</a>' +
+        '<a class="btn ghost sm" href="/api/body/' + u + '.png" download="' + esc(p.name) + '-body.png">⬇ Body render</a>' +
+        '<button class="btn ghost sm" id="skinHistBtn">📜 Skin history</button>' +
+      '</div>'
+    );
+    const histBtn = document.getElementById('skinHistBtn');
+    if (histBtn) histBtn.onclick = () => { closeModal(); openTabForPlayer(p, 'skins'); };
+    try {
+      const info = await api('/api/skininfo/' + u);
+      const el = document.getElementById('skinInfo');
+      if (el) {
+        el.innerHTML = info.success
+          ? 'Skin loaded from provider: <b class="ok">' + esc(info.provider) + '</b> · ' + info.width + '×' + info.height +
+            ' · cached locally in <code>data/skins</code>'
+          : '<span class="bad">' + esc(info.error || 'Could not fetch skin') + '</span>';
+      }
+    } catch (err) { /* ignore */ }
+  }
+
+  function uuidFormats(uuid) {
+    const u = String(uuid || '').toLowerCase();
+    const dashed = u.indexOf('-') !== -1 ? u : (u.slice(0, 8) + '-' + u.slice(8, 12) + '-' + u.slice(12, 16) + '-' + u.slice(16, 20) + '-' + u.slice(20));
+    const undashed = dashed.replace(/-/g, '');
+    let ints = '';
+    try {
+      const hex = dashed.replace(/-/g, '');
+      const nums = [];
+      for (let i = 0; i < 32; i += 8) {
+        let v = parseInt(hex.slice(i, i + 8), 16);
+        if (v >= 0x80000000) v -= 0x100000000;
+        nums.push(v);
+      }
+      ints = '[I; ' + nums.join(', ') + ']';
+    } catch (e) { ints = ''; }
+    return [
+      ['Dashed', dashed],
+      ['Undashed', undashed],
+      ['Dashed uppercase', dashed.toUpperCase()],
+      ['Undashed uppercase', undashed.toUpperCase()],
+      ['Bukkit OfflinePlayer', 'OfflinePlayer:' + dashed],
+      ['NBT int array', ints]
+    ];
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(() => {});
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch (e) { /* ignore */ }
+    return Promise.resolve();
+  }
+
+  function uuidCardHtml(p) {
+    if (!p.uuid || p.isDemo) return '';
+    const rows = uuidFormats(p.uuid).map((f) =>
+      '<div class="uuid-row"><span class="uuid-label">' + esc(f[0]) + '</span>' +
+      '<code class="uuid-val">' + esc(f[1]) + '</code>' +
+      '<button class="btn ghost sm uuid-copy" data-copy="' + esc(f[1]) + '">Copy</button></div>').join('');
+    return '<div class="card"><h3>UUID Formats</h3>' + rows + '</div>';
+  }
+
+  function downloadJson(p) {
+    const blob = new Blob([JSON.stringify(p, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (p.name || 'player') + '-pitpanda.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  /* ---------------- Shared bits ---------------- */
+  function playerCard(p) {
+    const mode = state.displayMode;
+    const av = mode === 'names' ? avatarHtml(p.uuid, 'sm', p.isDemo, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🏷' : '👤') + '</div>';
+    const nm = mode === 'names' ? mcText(p.formattedName || p.name)
+      : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    return '<a class="player-card" href="#/players/' + encodeURIComponent(p.uuid) + '">' +
+      av +
+      '<div class="pc-body">' +
+        '<div class="pc-name">' + nm + '</div>' +
+        '<div class="pc-meta">' + mcText(p.formattedLevel || '') + ' · ' + fmtGold(p.gold) + ' · ' + fmtPlaytime(p.playtime) + '</div>' +
+      '</div>' +
+    '</a>';
+  }
+
+  function miniStat(label, value) {
+    return '<div class="mini-stat"><div class="ms-label">' + esc(label) + '</div><div class="ms-value">' + value + '</div></div>';
+  }
+
+  function progressBar(label, value, max, cls) {
+    const pct = max ? Math.max(0, Math.min(100, (Number(value) / Number(max)) * 100)) : 0;
+    return '<div class="progress">' +
+      '<div class="progress-label"><span>' + esc(label) + '</span><span>' + fmtNum(value) + ' / ' + fmtNum(max) + '</span></div>' +
+      '<div class="progress-track"><div class="progress-fill ' + cls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+    '</div>';
+  }
+
+  function sparkline(values, color) {
+    const vals = (values || []).filter((v) => v !== null && v !== undefined && v !== '').map(Number).filter((v) => isFinite(v));
+    if (vals.length < 2) return '<div class="muted small">Need 2+ snapshots — hit Refresh later.</div>';
+    const w = 260, h = 44, pad = 5;
+    const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+    const range = (max - min) || 1;
+    const pts = vals.map((v, i) => {
+      const x = pad + (i * (w - 2 * pad)) / (vals.length - 1);
+      const y = h - pad - ((v - min) / range) * (h - 2 * pad);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    const area = pts + ' ' + (w - pad) + ',' + (h - pad) + ' ' + pad + ',' + (h - pad);
+    return '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
+      '<polygon points="' + area + '" fill="' + color + '" opacity="0.12"/>' +
+      '<polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+    '</svg>';
+  }
+
+  function historyCard(p) {
+    const h = state.history || [];
+    const latest = h[h.length - 1];
+    const prev = h.length > 1 ? h[h.length - 2] : null;
+    let deltaHtml = '<div class="muted small" style="margin-bottom:8px">No previous snapshot yet — refresh later to track gains.</div>';
+    if (prev && latest) {
+      const items = [
+        ['Kills', latest.kills - prev.kills, 'int'],
+        ['Lifetime Gold', latest.lifetimeGold - prev.lifetimeGold, 'gold'],
+        ['XP', latest.xp - prev.xp, 'int'],
+        ['Playtime', latest.playtime - prev.playtime, 'min']
+      ];
+      deltaHtml = '<div class="delta-grid">' + items.map((row) => {
+        const label = row[0], d = Number(row[1] || 0), kind = row[2];
+        const cls = d > 0 ? 'up' : d < 0 ? 'down' : 'flat';
+        const sign = d > 0 ? '+' : '';
+        let txt;
+        if (kind === 'gold') txt = sign + fmtGold(d);
+        else if (kind === 'min') txt = sign + fmtInt(d) + 'm';
+        else txt = sign + fmtInt(d);
+        return '<div class="delta"><span class="muted small">' + label + '</span><b class="' + cls + '">' + txt + '</b></div>';
+      }).join('') + '</div>';
+    }
+    const series = (key) => h.map((s) => s[key]);
+    return '<div class="card">' +
+      '<h3>Recent Gains</h3>' + deltaHtml +
+      '<div class="spark-label"><span>Kills</span><span>' + fmtInt(latest ? latest.kills : p.stats.kills) + '</span></div>' + sparkline(series('kills'), '#6fe07d') +
+      '<div class="spark-label"><span>Lifetime Gold</span><span>' + fmtGold(latest ? latest.lifetimeGold : p.stats.lifetimeGold) + '</span></div>' + sparkline(series('lifetimeGold'), '#ffcc66') +
+      '<div class="spark-label"><span>XP</span><span>' + fmtInt(latest ? latest.xp : p.stats.xp) + '</span></div>' + sparkline(series('xp'), '#7cc4ff') +
+      '<div class="muted small" style="margin-top:8px">' + h.length + ' snapshot' + (h.length === 1 ? '' : 's') + ' stored locally.</div>' +
+    '</div>';
+  }
+
+  function positionsCard(p) {
+    const gp = (p && p.globalPositions) || {};
+    const gkeys = Object.keys(gp);
+    if (gkeys.length) {
+      gkeys.sort((a, b) => gp[a] - gp[b]);
+      return '<div class="card"><h3>Global Positions</h3>' +
+        gkeys.slice(0, 8).map((k) =>
+          '<div class="pos-row"><div class="pos-top"><span>' + esc(STAT_LABELS[k] || k) + '</span>' +
+          '<b>#' + fmtInt(gp[k]) + ' <span class="muted small">global</span></b></div></div>').join('') +
+        '<div class="muted small" style="margin-top:8px">Global leaderboard ranks from PitPanda\'s public API.</div></div>';
+    }
+    const pos = state.positions || {};
+    const keys = Object.keys(pos);
+    if (!keys.length) return '';
+    keys.sort((a, b) => (pos[b].percentile - pos[a].percentile) || (pos[a].rank - pos[b].rank));
+    const shown = keys.slice(0, 7);
+    return '<div class="card"><h3>Leaderboard Positions</h3>' +
+      shown.map((k) => {
+        const x = pos[k];
+        return '<div class="pos-row">' +
+          '<div class="pos-top"><span>' + esc(STAT_LABELS[k] || k) + '</span>' +
+            '<b>#' + x.rank + ' <span class="muted small">of ' + x.total + '</span></b></div>' +
+          '<div class="pos-bar"><div class="pos-fill" style="width:' + Math.max(2, x.percentile) + '%"></div></div>' +
+        '</div>';
+      }).join('') +
+      '<div class="muted small" style="margin-top:8px">Ranked against players cached on this server.</div></div>';
+  }
+
+  /* ---------------- Home ---------------- */
+  async function renderHome(app) {
+    app.innerHTML =
+      '<section class="hero">' +
+        '<h1>🐼 PitPanda <span>Local</span></h1>' +
+        '<p>The advanced Hypixel Pit stats grabber — running on your own machine.</p>' +
+        '<form id="heroSearch" class="hero-search" autocomplete="off">' +
+          '<input id="heroInput" type="text" placeholder="Enter a Minecraft username or UUID…" aria-label="Minecraft username or UUID">' +
+          '<button class="btn" type="submit">Search</button>' +
+        '</form>' +
+      '</section>' +
+      '<div id="homeContent"><div class="spinner">Loading…</div></div>';
+
+    const heroForm = $('#heroSearch');
+    if (heroForm) {
+      heroForm.onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#heroInput').value.trim();
+        if (q) location.hash = '#/players/' + encodeURIComponent(q);
+      };
+    }
+
+    let info, recent, topKills, topGold, tracking;
+    try {
+      const results = await Promise.all([
+        api('/api/info'), api('/api/recent?limit=12'),
+        api('/api/leaderboard?stat=kills&per_page=5'),
+        api('/api/leaderboard?stat=lifetimeGold&per_page=5'),
+        api('/api/tracking?limit=6')
+      ]);
+      info = results[0]; recent = results[1]; topKills = results[2]; topGold = results[3]; tracking = results[4];
+    } catch (err) {
+      $('#homeContent').innerHTML = '<div class="error">Could not reach the local server: ' + esc(err) + '</div>';
+      return;
+    }
+    state.info = info;
+
+    let html = '';
+    if (!info.hasKey && !info.demo) {
+      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live players — ' +
+              'or restart the server with <code>--demo</code> to explore with sample data.</div>';
+    } else if (info.demo) {
+      html += '<div class="notice">Demo mode is on — sample players are loaded so you can click around without an API key. ' +
+              'Add a key in <a href="#/settings">Settings</a> to look up real players.</div>';
+    }
+    html += '<div class="section-head"><h2>Recent lookups</h2><button class="btn ghost sm" id="randomBtn">🎲 Random cached player</button></div>';
+    if (recent.players && recent.players.length) {
+      html += '<div class="player-grid">' + recent.players.map(playerCard).join('') + '</div>';
+    } else {
+      html += '<div class="card empty">No players cached yet. Search for a player above to get started.</div>';
+    }
+    if ((!topKills || topKills.total < 3) || (!topGold || topGold.total < 3)) {
+      try {
+        const g = await Promise.all([
+          api('/api/leaderboard?stat=kills&scope=global&per_page=5'),
+          api('/api/leaderboard?stat=lifetimeGold&scope=global&per_page=5')
+        ]);
+        if (g[0].success && g[0].rows.length) { topKills = g[0]; topKills.global = true; }
+        if (g[1].success && g[1].rows.length) { topGold = g[1]; topGold.global = true; }
+      } catch (e) { /* ignore */ }
+    }
+    html += '<div class="home-cols">' +
+      miniLeaderboard('Top Killers', topKills, 'kills') +
+      miniLeaderboard('Top Lifetime Gold', topGold, 'lifetimeGold') +
+    '</div>';
+    if (tracking && tracking.events && tracking.events.length) {
+      html += '<div class="card" style="margin-top:16px">' +
+        '<div class="section-head" style="margin-bottom:8px"><h2 style="font-size:16px">🔎 Recent Item Activity</h2>' +
+        '<a class="btn ghost sm" href="#/tracking">View all tracking →</a></div>' +
+        '<div class="event-list">' + tracking.events.map(trackingRow).join('') + '</div>' +
+      '</div>';
+    }
+    $('#homeContent').innerHTML = html;
+
+    const randomBtn = $('#randomBtn');
+    if (randomBtn) {
+      randomBtn.onclick = async () => {
+        const r = await api('/api/random');
+        if (r.success) location.hash = '#/players/' + encodeURIComponent(r.uuid);
+        else alert(r.error || 'No cached players yet.');
+      };
+    }
+  }
+
+  function miniLeaderboard(title, res, stat) {
+    if (!res || !res.rows || !res.rows.length) {
+      return '<div class="card"><h3>' + esc(title) + '</h3><div class="muted small">No cached players yet.</div></div>';
+    }
+    return '<div class="card"><h3>' + esc(title) + (res.global ? ' · Global' : '') + '</h3><div class="mini-lb">' +
+      res.rows.map((r, i) =>
+        '<a class="mini-lb-row" href="#/players/' + encodeURIComponent(r.uuid) + '" style="color:inherit;text-decoration:none">' +
+          '<span class="ml-rank">#' + (i + 1) + '</span>' +
+          '<span class="ml-name">' + (state.displayMode === 'names'
+            ? mcText(r.formattedName || r.name)
+            : (state.displayMode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(r.uuid)) + '</span>' : obfBlocks(6))) + '</span>' +
+          '<span class="ml-val">' + esc(fmtStat(stat, r.value)) + '</span>' +
+        '</a>').join('') +
+    '</div>' + (res.global ? '<div class="muted small" style="margin-top:8px">Global top players from PitPanda\'s public API.</div>' : '') + '</div>';
+  }
+
+  /* ---------------- Player ---------------- */
+  async function renderPlayer(app, ident) {
+    state.activeTab = 'inventory';
+    state.player = null;
+    state.history = [];
+    state.positions = {};
+    state.itemHistory = {};
+    state.presence = null;
+    app.innerHTML = '<div class="spinner">Loading ' + esc(ident) + '…</div>';
+    let res;
+    try {
+      res = await api('/api/player/' + encodeURIComponent(ident) + (state.refreshNext ? '?refresh=1' : ''));
+    } catch (err) {
+      res = { success: false, error: 'Could not reach the local server: ' + err };
+    }
+    state.refreshNext = false;
+    if (!res.success) {
+      if (!state.info) { try { state.info = await api('/api/info'); } catch (err) { /* ignore */ } }
+      renderPlayerError(app, ident, res.error);
+      return;
+    }
+    state.player = res.data;
+    state.history = res.history || [];
+    state.positions = res.positions || {};
+    state.itemHistory = res.itemHistory || {};
+    state.presence = res.presence || null;
+    renderPlayerView(app, res.data);
+  }
+
+  function renderPlayerError(app, ident, error) {
+    let extra = '';
+    const info = state.info || {};
+    if (error && /api key/i.test(error)) {
+      extra += '<p><a class="btn" href="#/settings">Open Settings</a></p>';
+    }
+    if (info.demo) {
+      extra += '<p class="muted">Demo players: ' +
+        ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) =>
+          '<a href="#/players/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '</p>';
+    }
+    app.innerHTML =
+      '<div class="card narrow">' +
+        '<h2>Couldn\'t load ' + esc(ident) + '</h2>' +
+        '<div class="error">' + esc(error || 'Unknown error') + '</div>' +
+        extra +
+        '<p><a href="#/">← Back home</a></p>' +
+      '</div>';
+  }
+
+  function renderPlayerView(app, p) {
+    const st = p.stats || {};
+    const pr = state.presence || {};
+    const onlineNow = pr.tracked ? !!pr.online : !!p.online;
+    const bountyText = p.bounty ? (p.bounty + 'g' + (p.bounties && p.bounties.length ? ' (' + p.bounties.length + ' bump' + (p.bounties.length === 1 ? '' : 's') + ')' : '')) : null;
+    const gmode = state.displayMode;
+    const nameHtml = gmode === 'names' ? mcText(p.formattedName)
+      : (gmode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    const avatarBlock = gmode === 'names' ? avatarHtml(p.uuid, 'lg', p.isDemo, 96)
+      : '<div class="avatar lg demo">' + (gmode === 'tags' ? '🏷' : '👤') + '</div>';
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card profile-card">' +
+            '<div class="profile-top">' +
+              avatarBlock +
+              '<div>' +
+                '<div class="pname">' + nameHtml + '</div>' +
+                '<div class="pmeta">' + mcText(p.formattedLevel) + '</div>' +
+                '<div class="pmeta gold">💰 ' + fmtGold(p.gold) + '</div>' +
+                '<div class="pmeta">⏱ ' + fmtPlaytime(p.playtime) + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="btn-row">' +
+              '<button class="btn ghost sm" id="refreshBtn">↻ Refresh</button>' +
+              '<button class="btn ghost sm" id="cardBtn">🖼 Card</button>' +
+              '<button class="btn ghost sm" id="compareBtn">⚖ Compare</button>' +
+              '<button class="btn ghost sm" id="exportBtn">⬇ JSON</button>' +
+            '</div>' +
+            '<div class="muted small" style="margin-top:10px">Updated ' + timeAgo(p.updatedAt) + ' ago' + (p.isDemo ? ' · demo data' : '') + '</div>' +
+          '</div>' +
+          ((!p.isDemo && gmode === 'names') ? '<div class="card skin-card">' +
+            '<h3>Skin</h3>' +
+            '<div class="skin-preview"><img class="skin-body" src="/api/body/' + encodeURIComponent(p.uuid) + '.png" alt="Player skin" onerror="this.style.display=\'none\'"></div>' +
+            '<button class="btn ghost sm" id="skinBtn">🔍 View skin</button>' +
+          '</div>' : '') +
+          '<div class="card">' +
+            '<h3>Status</h3>' +
+            '<div class="status-line"><span class="dot ' + (onlineNow ? 'on' : 'off') + '"></span>' +
+              (onlineNow ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
+            '<div class="kv"><span>Last seen in The Pit</span><b>' + (p.lastSave ? timeAgo(p.lastSave) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last on Hypixel</span><b>' + (p.lastLogout ? timeAgo(p.lastLogout) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last online (tracked)</span><b>' + (pr.lastOnline ? timeAgo(pr.lastOnline) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Tracked sessions</span><b>' + (pr.sessionCount || 0) + '</b></div>' +
+            (bountyText ? '<div class="kv"><span>Bounty</span><b class="gold">' + esc(bountyText) + '</b></div>' : '') +
+            (p.discord ? '<div class="kv"><span>Discord</span><b>' + esc(p.discord) + '</b></div>' : '') +
+            '<div class="kv"><span>Source</span><b>' + (p.source === 'pitpanda' ? 'PitPanda public API' : 'Hypixel API' + (p.sources && p.sources.indexOf('pitpanda') !== -1 ? ' + PitPanda' : '')) + '</b></div>' +
+          '</div>' +
+          uuidCardHtml(p) +
+          (p.flag ? '<div class="card flag-card">' +
+            '<h3>⚠ Scammer Flag</h3>' +
+            '<div class="flag-type">' + esc(p.flag.type || 'flagged') + '</div>' +
+            (p.flag.notes ? '<div class="flag-notes">' + esc(p.flag.notes) + '</div>' : '') +
+            '<div class="muted small" style="margin-top:6px">Source: PitPanda / Trade Center records.</div>' +
+          '</div>' : '') +
+          '<div class="card">' +
+            '<h3>Progress</h3>' +
+            progressBar('Prestige XP', p.xpProgress.value, p.xpProgress.max, 'xp') +
+            ((p.goldProgress && p.goldProgress.max && (p.source !== 'pitpanda' || Number(p.goldProgress.value) > 0))
+              ? progressBar('Prestige Gold', p.goldProgress.value, p.goldProgress.max, 'gold') : '') +
+            ((p.renownProgress && p.renownProgress.max)
+              ? progressBar('Renown Shop', p.renownProgress.value, p.renownProgress.max, 'renown')
+              : '<div class="kv"><span>Renown</span><b>' + fmtInt(p.renown) + '</b></div>') +
+          '</div>' +
+          positionsCard(p) +
+          historyCard(p) +
+        '</aside>' +
+        '<main class="main">' +
+          (p.source === 'pitpanda' ? '<div class="notice">Showing PitPanda\'s public cache (no Hypixel API key set). Stats, inventories, loadout, prestige history, global ranks and scammer flags come from PitPanda\'s public API. Add a free Hypixel API key in <a href="#/settings">Settings</a> for live refreshes, online status, and item tracking from your own lookups.</div>' : '') +
+          '<div class="stat-strip">' +
+            miniStat('Kills', fmtInt(st.kills)) +
+            miniStat('K/D', Number(st.kdr || 0).toFixed(2)) +
+            miniStat('K+A/D', Number(st.kadr || 0).toFixed(2)) +
+            miniStat('Best Streak', fmtInt(st.highestStreak)) +
+            miniStat('Lifetime Gold', fmtGold(st.lifetimeGold)) +
+            miniStat('Playtime', fmtPlaytime(st.playtime)) +
+          '</div>' +
+          '<div class="card">' +
+            '<div class="tabs" id="playerTabs">' +
+              tabBtn('inventory', 'Inventory') +
+              tabBtn('enderchest', 'Ender Chest') +
+              tabBtn('stash', 'Stash / Well') +
+              tabBtn('loadout', 'Loadout') +
+              tabBtn('itemhistory', 'Item History') +
+              tabBtn('sessions', 'Sessions') +
+              tabBtn('skins', 'Skin History') +
+              tabBtn('prestige', 'Prestige') +
+              tabBtn('stats', 'All Stats') +
+            '</div>' +
+            '<div id="tabContent"></div>' +
+          '</div>' +
+        '</main>' +
+      '</div>';
+
+    const refreshBtn = $('#refreshBtn');
+    if (refreshBtn) refreshBtn.onclick = () => { state.refreshNext = true; renderPlayer(app, p.uuid); };
+    const cardBtn = $('#cardBtn');
+    if (cardBtn) cardBtn.onclick = () => openCardModal(p);
+    const compareBtn = $('#compareBtn');
+    if (compareBtn) compareBtn.onclick = () => { location.hash = '#/compare?a=' + encodeURIComponent(p.name); };
+    const skinBtn = $('#skinBtn');
+    if (skinBtn) skinBtn.onclick = () => openSkinModal(p);
+    $$('.uuid-copy').forEach((btn) => {
+      btn.onclick = () => {
+        copyText(btn.dataset.copy).then(() => {
+          const old = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = old; }, 1200);
+        });
+      };
+    });
+    const exportBtn = $('#exportBtn');
+    if (exportBtn) exportBtn.onclick = () => downloadJson(p);
+
+    $$('#playerTabs .tab').forEach((btn) => {
+      btn.onclick = () => {
+        state.activeTab = btn.dataset.tab;
+        $$('#playerTabs .tab').forEach((b) => b.classList.toggle('active', b === btn));
+        renderPlayerTab(p);
+      };
+    });
+    renderPlayerTab(p);
+  }
+
+  function tabBtn(id, label) {
+    return '<button class="tab' + (state.activeTab === id ? ' active' : '') + '" data-tab="' + id + '">' + label + '</button>';
+  }
+
+  function slotHtml(it) {
+    if (!it) return '<div class="slot empty"></div>';
+    const idx = state.tipItems.push(it) - 1;
+    return '<div class="slot" data-tip="' + idx + '">' + itemImgHtml(it) +
+      (it.mystic ? '<span class="star">✦</span>' : '') +
+    '</div>';
+  }
+
+  function invGrid(items, cols) {
+    const list = items || [];
+    return '<div class="inv-grid" style="grid-template-columns:repeat(' + cols + ',1fr)">' +
+      list.map(slotHtml).join('') + '</div>';
+  }
+
+  function renderPlayerTab(p) {
+    const el = $('#tabContent');
+    if (!el) return;
+    state.tipItems = [];
+    const inv = p.inventories || {};
+
+    if (state.activeTab === 'stats') {
+      el.innerHTML = renderAllStats(p);
+      return;
+    }
+
+    const invTabEmpty = ['inventory', 'enderchest', 'stash'].indexOf(state.activeTab) !== -1 &&
+      !['main', 'armor', 'enderchest', 'stash', 'well'].some((k) => (inv[k] || []).some(Boolean));
+    const loadoutEmpty = state.activeTab === 'loadout' &&
+      !(p.perks && p.perks.length) && !(p.killstreaks && p.killstreaks.length);
+    if (p.source === 'pitpanda' && (invTabEmpty || loadoutEmpty)) {
+      el.innerHTML = '<div class="empty">PitPanda\'s cache didn\'t include this player\'s inventories or loadout. Add a Hypixel API key in <a href="#/settings">Settings</a> and hit Refresh for live data.</div>';
+      return;
+    }
+
+    if (state.activeTab === 'loadout') {
+      el.innerHTML = renderLoadoutTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'prestige') {
+      el.innerHTML = renderPrestigeTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'itemhistory') {
+      el.innerHTML = renderItemHistoryTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'sessions') {
+      el.innerHTML = renderSessionsTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'skins') {
+      if (state.displayMode !== 'names') {
+        el.innerHTML = '<div class="empty">Skin history is hidden in ' + esc(MODE_LABELS[state.displayMode]) + ' mode. Switch the page toggle to Names to view skins.</div>';
+        return;
+      }
+      el.innerHTML = '<div id="skinHistBody" class="spinner">Loading skin history from Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles…</div>';
+      loadSkinHistory(p);
+      return;
+    }
+
+    if (state.activeTab === 'inventory') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Inventory</div>' +
+          '<div class="inv-row">' +
+            invGrid(inv.main, 9) +
+            '<div class="inv-grid armor">' + (inv.armor || []).map(slotHtml).join('') + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<p class="muted small">Hover for lore, click an item for details. ✦ marks a mystic item.</p>';
+    } else if (state.activeTab === 'enderchest') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Ender Chest</div>' +
+          invGrid(inv.enderchest, 9) +
+        '</div>';
+    } else if (state.activeTab === 'stash') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Item Stash</div>' +
+          invGrid(inv.stash, 9) +
+        '</div>' +
+        '<div class="inv-section">' +
+          '<div class="inv-title">Mystic Well</div>' +
+          ((inv.well || []).length ? invGrid(inv.well, 9) : '<div class="empty">Nothing in the well.</div>') +
+        '</div>';
+    }
+
+    $$('#tabContent .slot[data-tip]').forEach((slot) => {
+      slot.onclick = () => {
+        const it = state.tipItems[Number(slot.dataset.tip)];
+        if (it) openItemModal(it);
+      };
+    });
+  }
+
+  function renderLoadoutTab(p) {
+    const perks = p.perks || [];
+    const ks = p.killstreaks || [];
+    const renown = p.renownUnlocks || [];
+    const itemHtml = (x, extra) =>
+      '<div class="loadout-item">' +
+        '<div class="loadout-name">' + esc(x.name) + (extra || '') + '</div>' +
+        (x.description && x.description.length
+          ? '<div class="loadout-desc">' + x.description.map((l) => '<div>' + mcText(l) + '</div>').join('') + '</div>'
+          : '') +
+      '</div>';
+    return '<div class="inv-section">' +
+        '<div class="inv-title">Equipped Perks</div>' +
+        '<div class="loadout-grid">' + perks.map((x) =>
+          x.key === 'none' ? '<div class="loadout-item empty-loadout">Empty slot</div>' : itemHtml(x)).join('') + '</div>' +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Equipped Killstreaks</div>' +
+        '<div class="loadout-grid">' + ks.map((x) =>
+          x.key === 'none' ? '<div class="loadout-item empty-loadout">Empty slot</div>' :
+          itemHtml(x, x.interval ? ' <span class="chip">every ' + esc(x.interval) + ' kills</span>' : '')).join('') + '</div>' +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Renown Shop Unlocks (' + renown.length + ')</div>' +
+        (renown.length
+          ? '<div class="chips big">' + renown.map((u) =>
+              '<span class="chip">' + esc(u.name) + (typeof u.tier === 'number' ? ' ' + roman(u.tier + 1) : '') + '</span>').join('') + '</div>'
+          : '<div class="empty">No renown unlocks.</div>') +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Upgrades</div>' +
+        ((p.upgrades && p.upgrades.length)
+          ? '<div class="chips big">' + p.upgrades.map((u) =>
+              '<span class="chip">' + esc(u.name) + '</span>').join('') + '</div>'
+          : '<div class="empty">No upgrades recorded.</div>') +
+      '</div>';
+  }
+
+  function renderPrestigeTab(p) {
+    const hist = (p.prestigeHistory || []).slice().reverse();
+    if (!hist.length) return '<div class="empty">No prestige history recorded yet.</div>';
+    return '<div class="timeline">' + hist.map((h) => {
+      const label = h.prestige === 0 ? 'First run' : 'Prestige ' + h.prestige;
+      const date = fmtDate(h.timestamp);
+      return '<div class="timeline-item">' +
+        '<div class="timeline-dot"></div>' +
+        '<div class="timeline-head">' +
+          '<b>' + esc(label) + '</b>' +
+          (date ? '<span class="muted small">' + esc(date) + '</span>' : '') +
+          (h.gold ? '<span class="gold small">' + fmtGold(h.gold) + ' earned</span>' : '') +
+        '</div>' +
+        (h.unlocks && h.unlocks.length
+          ? '<div class="chips">' + h.unlocks.map((u) =>
+              '<span class="chip">' + esc(u.name) + (typeof u.tier === 'number' ? ' ' + roman(u.tier + 1) : '') + '</span>').join('') + '</div>'
+          : '<div class="muted small">No unlocks recorded.</div>') +
+      '</div>';
+    }).join('') + '</div>';
+  }
+
+  function fmtDateTime(ms) {
+    if (!ms) return '—';
+    try {
+      return new Date(Number(ms)).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    } catch (e) { return '—'; }
+  }
+
+  function fmtDuration(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    const m = Math.floor(ms / 60000);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ' + (m % 60) + 'm';
+    const d = Math.floor(h / 24);
+    return d + 'd ' + (h % 24) + 'h';
+  }
+
+  function renderSessionsTab(p) {
+    const pr = state.presence || {};
+    const sessions = pr.sessions || [];
+    const head = '<div class="stat-strip" style="margin-bottom:16px">' +
+      miniStat('Sessions tracked', String(pr.sessionCount || 0)) +
+      miniStat('Total tracked online', fmtDuration(pr.totalTrackedMs || 0)) +
+      miniStat('Last online', pr.lastOnline ? timeAgo(pr.lastOnline) + ' ago' : '—') +
+      miniStat('Currently', pr.online ? 'Online' : 'Offline') +
+    '</div>';
+    const note = '<p class="muted small">Sessions are recorded whenever this server sees the player online — on lookups and via the background poller. ' +
+      'Hypixel does not expose login history, so sessions from before tracking started can\'t be recovered.</p>';
+    if (!sessions.length) {
+      return head + note + '<div class="empty">No sessions recorded yet. The poller checks tracked players every few minutes (see <code>--poll-interval</code>).</div>';
+    }
+    const rows = sessions.map((s) =>
+      '<tr>' +
+        '<td>' + fmtDateTime(s.start) + '</td>' +
+        '<td>' + (s.ongoing ? '<span class="chip">ongoing</span>' : fmtDateTime(s.end)) + '</td>' +
+        '<td>' + fmtDuration(s.duration) + '</td>' +
+        '<td class="muted small">' + esc(s.source || '') + '</td>' +
+      '</tr>').join('');
+    return head + note +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Started</th><th>Ended</th><th>Duration</th><th>Source</th></tr></thead><tbody>' +
+      rows + '</tbody></table></div>';
+  }
+
+  function openTabForPlayer(p, tab) {
+    state.activeTab = tab;
+    $$('#playerTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    renderPlayerTab(p);
+  }
+
+  async function loadSkinHistory(p) {
+    const el = $('#skinHistBody');
+    if (!el) return;
+    let res;
+    try {
+      res = await api('/api/skinhistory/' + encodeURIComponent(p.uuid));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    if (!el.isConnected) return;
+    if (!res.success) { el.innerHTML = '<div class="error">' + esc(res.error || 'Could not load skin history') + '</div>'; return; }
+    const skins = res.skins || [];
+    const names = res.names || [];
+    if (!skins.length) { el.innerHTML = '<div class="empty">No skin history could be retrieved.</div>'; return; }
+    const asc = skins.slice().sort((a, b) => (a.firstSeen || a.changedAt || 0) - (b.firstSeen || b.changedAt || 0));
+    const now = Date.now();
+    const durByHash = {};
+    asc.forEach((s, i) => {
+      const start = s.firstSeen || s.changedAt;
+      const next = asc[i + 1];
+      const end = next ? (next.firstSeen || next.changedAt) : (s.active ? now : (s.lastSeen || now));
+      if (start && end && end > start) durByHash[s.hash] = end - start;
+    });
+    const cards = skins.map((s) => {
+      const start = s.firstSeen || s.changedAt;
+      const dur = durByHash[s.hash];
+      return '<div class="skin-hist-card' + (s.active ? ' active' : '') + '">' +
+        '<div class="skin-hist-stage">' +
+          '<img src="' + s.bodyUrl + '" alt="Skin render" onerror="this.style.display=\'none\'">' +
+          '<img class="skin-hist-face" src="' + s.faceUrl + '" alt="Face" onerror="this.style.display=\'none\'">' +
+        '</div>' +
+        '<div class="skin-hist-info">' +
+          '<div class="skin-hist-title">' +
+            (s.active ? '<span class="chip">current</span>' : '') +
+            (s.model ? '<span class="chip">' + esc(s.model) + '</span>' : '') +
+            '<span class="muted small">' + esc(String(s.hash || '').slice(0, 12)) + '…</span>' +
+          '</div>' +
+          '<div class="kv"><span>First seen</span><b>' + (start ? fmtDateTime(start) + ' (' + timeAgo(start) + ' ago)' : '—') + '</b></div>' +
+          (s.changedAt ? '<div class="kv"><span>Applied / changed</span><b>' + fmtDateTime(s.changedAt) + '</b></div>' : '') +
+          '<div class="kv"><span>Last seen</span><b>' + (s.active ? 'currently worn' : (s.lastSeen ? fmtDateTime(s.lastSeen) : '—')) + '</b></div>' +
+          (dur ? '<div class="kv"><span>Estimated time worn</span><b>' + fmtDuration(dur) + '</b></div>' : '') +
+          '<div class="kv"><span>Sources</span><b>' + (s.sources || []).map((x) => '<span class="chip">' + esc(x) + '</span>').join(' ') + '</b></div>' +
+          '<div class="modal-actions"><a class="btn ghost sm" href="' + s.skinUrl + '" download="skin-' + esc(String(s.hash || '').slice(0, 12)) + '.png">⬇ Download skin</a></div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    const namesHtml = names.length
+      ? '<div class="inv-section" style="margin-top:18px"><div class="inv-title">Name History</div>' +
+        '<div class="table-wrap"><table class="lb"><thead><tr><th>Name</th><th>Changed</th><th>Sources</th></tr></thead><tbody>' +
+        names.map((n) => '<tr><td><b>' + esc(n.name) + '</b></td><td>' + (n.changedAt ? fmtDateTime(n.changedAt) : '—') + '</td>' +
+          '<td class="muted small">' + esc((n.sources || []).join(', ')) + '</td></tr>').join('') +
+        '</tbody></table></div></div>'
+      : '';
+    const prov = res.providers || {};
+    const activeSkin = skins.find((s) => s.active) || {};
+    const srcSet = new Set();
+    skins.forEach((s) => (s.sources || []).forEach((x) => srcSet.add(x)));
+    names.forEach((n) => (n.sources || []).forEach((x) => srcSet.add(x)));
+    const usedCount = (prov.used && prov.used.length) ? prov.used.length : srcSet.size;
+    const failedCount = (prov.failed || []).length;
+    el.innerHTML =
+      '<div class="stat-strip" style="margin-bottom:16px">' +
+        miniStat('Skins found', String(skins.length)) +
+        miniStat('Current model', esc(activeSkin.model || '—')) +
+        miniStat('Names found', String(names.length)) +
+        miniStat('Sources', String(usedCount) + (failedCount ? ' (+' + failedCount + ' down)' : '')) +
+      '</div>' +
+      '<p class="muted small">Aggregated from Crafty.gg, names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles, PitPal (name history), NameMC (when reachable), Mojang\'s session server and this server\'s own observations. ' +
+      'Mojang publishes no skin history, so dates are when a source first saw a skin and "time worn" is an estimate. Skin creators are not published by these APIs.</p>' +
+      '<div class="skin-hist-grid">' + cards + '</div>' +
+      namesHtml +
+      ((prov.failed || []).length ? '<p class="muted small">Some sources were unavailable: ' + esc(prov.failed.join(', ')) + '</p>' : '');
+  }
+
+  function renderItemHistoryTab(p) {
+    const hist = state.itemHistory || {};
+    const mystics = (p.mystics || []).filter((m) => m.nonce != null);
+    if (!mystics.length) return '<div class="empty">No mystic items with a nonce in this player\'s inventories.</div>';
+    return '<p class="muted small">Every mystic with a nonce is tracked. Click an item to open its passport — owners, modifications, first/last seen.</p>' +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Item</th><th>Nonce</th><th>Owners</th><th>Flags</th><th>First seen</th></tr></thead><tbody>' +
+      mystics.map((m) => {
+        const h = hist[String(m.nonce)] || {};
+        const mode = modeFor('n' + m.nonce);
+        const flags = [];
+        if (h.traded) flags.push('<span class="chip warn">traded</span>');
+        if (h.changed) flags.push('<span class="chip">modified</span>');
+        if (h.previousOwners && h.previousOwners.length) {
+          flags.push('<span class="chip warn">previously: ' + h.previousOwners.map((o) => playerNameHtml(o.uuid, o.name, mode)).join(', ') + '</span>');
+        }
+        return '<tr>' +
+          '<td><a href="#/item/' + encodeURIComponent(m.nonce) + '">' + mcText(m.name) + '</a> <span class="muted small">' + esc(LOC_LABELS[m.location] || '') + '</span></td>' +
+          '<td>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(m.nonce) + '</code>') + '</td>' +
+          '<td>' + esc(h.ownersCount || 1) + '</td>' +
+          '<td>' + (flags.join(' ') || '<span class="muted small">clean</span>') + ' ' + modeButtonHtml('n' + m.nonce) + '</td>' +
+          '<td>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</td>' +
+        '</tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  function renderAllStats(p) {
+    return STAT_GROUPS.map((group) => {
+      const cells = group.keys.map((key) => {
+        const v = statValue(p, key);
+        return '<div class="stat-cell"><span class="sc-label">' + esc(STAT_LABELS[key] || key) + '</span>' +
+          '<span class="sc-value">' + esc(fmtStat(key, v)) + '</span></div>';
+      }).join('');
+      return '<div class="stat-group"><h4>' + esc(group.title) + '</h4><div class="stat-grid">' + cells + '</div></div>';
+    }).join('');
+  }
+
+  /* ---------------- Compare ---------------- */
+  async function renderCompare(app, query) {
+    const a = query.get('a') || '';
+    const b = query.get('b') || '';
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>⚖ Compare Players</h2>' +
+        '<p class="muted small">Put two Pit players head-to-head. Stats come from cache or are fetched live.</p>' +
+        '<form id="cmpForm" class="inline-form" autocomplete="off">' +
+          '<input id="cmpA" placeholder="Player A" value="' + esc(a) + '">' +
+          '<input id="cmpB" placeholder="Player B" value="' + esc(b) + '">' +
+          '<button class="btn" type="submit">Compare</button>' +
+        '</form>' +
+        '<div id="cmpResults"></div>' +
+      '</div>';
+    $('#cmpForm').onsubmit = (e) => {
+      e.preventDefault();
+      const va = $('#cmpA').value.trim(), vb = $('#cmpB').value.trim();
+      if (va && vb) location.hash = '#/compare?a=' + encodeURIComponent(va) + '&b=' + encodeURIComponent(vb);
+    };
+    if (!a || !b) {
+      $('#cmpResults').innerHTML = '<div class="empty">Enter two players to compare.</div>';
+      return;
+    }
+    $('#cmpResults').innerHTML = '<div class="spinner">Loading both players…</div>';
+    const results = await Promise.all([
+      api('/api/player/' + encodeURIComponent(a)),
+      api('/api/player/' + encodeURIComponent(b))
+    ]);
+    const ra = results[0], rb = results[1];
+    if (!ra.success || !rb.success) {
+      const errs = [];
+      if (!ra.success) errs.push(a + ': ' + ra.error);
+      if (!rb.success) errs.push(b + ': ' + rb.error);
+      $('#cmpResults').innerHTML = '<div class="error">' + errs.map(esc).join('<br>') + '</div>';
+      return;
+    }
+    renderCompareResults($('#cmpResults'), ra.data, rb.data);
+  }
+
+  function renderCompareResults(el, A, B) {
+    const keys = ['prestige', 'level', 'kills', 'deaths', 'kdr', 'kadr', 'assists', 'highestStreak', 'damageDealt', 'damageRatio', 'lifetimeGold', 'gold', 'xp', 'playtime', 'renown', 'tierThrees', 'bountiesClaimed', 'contracts', 'gapples', 'gheads', 'soups', 'leftClicks', 'blocksBroken', 'wheatFarmed', 'bounty'];
+    const mode = state.displayMode;
+    const head = (p) =>
+      '<a class="cmp-head" href="#/players/' + encodeURIComponent(p.uuid) + '">' +
+        (mode === 'names' ? avatarHtml(p.uuid, 'sm', p.isDemo, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🏷' : '👤') + '</div>') +
+        '<div><div class="pc-name">' + (mode === 'names' ? mcText(p.formattedName)
+          : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8))) + '</div>' +
+        '<div class="pc-meta">' + mcText(p.formattedLevel) + ' · ' + fmtGold(p.gold) + '</div></div>' +
+      '</a>';
+    const rows = keys.map((key) => {
+      const va = Number(statValue(A, key) || 0), vb = Number(statValue(B, key) || 0);
+      const aw = va > vb, bw = vb > va;
+      return '<tr>' +
+        '<td class="cmp-val' + (aw ? ' win' : '') + '">' + esc(fmtStat(key, statValue(A, key))) + '</td>' +
+        '<td class="cmp-label">' + esc(STAT_LABELS[key] || key) + '</td>' +
+        '<td class="cmp-val' + (bw ? ' win' : '') + '">' + esc(fmtStat(key, statValue(B, key))) + '</td>' +
+      '</tr>';
+    }).join('');
+    el.innerHTML =
+      '<div class="cmp-heads">' + head(A) + '<span class="cmp-vs">VS</span>' + head(B) + '</div>' +
+      '<div class="table-wrap"><table class="lb cmp-table">' +
+        '<thead><tr><th style="text-align:right">' + (mode === 'names' ? esc(A.name) : (mode === 'tags' ? esc(tagFor(A.uuid)) : '██████')) + '</th><th style="text-align:center">Stat</th><th>' + (mode === 'names' ? esc(B.name) : (mode === 'tags' ? esc(tagFor(B.uuid)) : '██████')) + '</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+      '</table></div>';
+  }
+
+  /* ---------------- Leaderboard ---------------- */
+  async function renderLeaderboard(app, query) {
+    const scope = query.get('scope') === 'global' ? 'global' : 'local';
+    const statsList = scope === 'global' ? GLOBAL_LB_STATS : LB_STATS;
+    let stat = query.get('stat') || 'kills';
+    if (statsList.indexOf(stat) === -1) stat = 'kills';
+    const page = Math.max(1, parseInt(query.get('page') || '1', 10) || 1);
+    const perPage = 25;
+    const scopeParam = scope === 'global' ? 'scope=global&' : '';
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>Leaderboards</h2>' +
+        '<p class="muted small">' + (scope === 'global'
+          ? 'Top 100 global players from PitPanda\'s public leaderboard API — no key needed.'
+          : 'Computed from players cached on this server. Look up more players to fill them out, or switch to the global leaderboard.') + '</p>' +
+        '<div class="lb-controls">' +
+          '<div class="scope-toggle">' +
+            '<a class="btn ' + (scope === 'local' ? '' : 'ghost') + ' sm" href="#/leaderboard?stat=' + encodeURIComponent(stat) + '">Local cache</a>' +
+            '<a class="btn ' + (scope === 'global' ? '' : 'ghost') + ' sm" href="#/leaderboard?scope=global&stat=' + encodeURIComponent(stat) + '">🌍 Global (PitPanda)</a>' +
+          '</div>' +
+          '<label class="muted small">Stat:</label>' +
+          '<select id="lbStat">' + statsList.map((s) =>
+            '<option value="' + s + '"' + (s === stat ? ' selected' : '') + '>' + esc(STAT_LABELS[s] || s) + '</option>').join('') +
+          '</select>' +
+          '<span id="lbCount" class="muted small"></span>' +
+        '</div>' +
+        '<div id="lbBody" class="spinner">Loading…</div>' +
+      '</div>';
+
+    $('#lbStat').onchange = (e) => {
+      location.hash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(e.target.value);
+    };
+
+    let res;
+    try {
+      res = await api('/api/leaderboard?stat=' + encodeURIComponent(stat) + '&page=' + page + '&per_page=' + perPage + (scope === 'global' ? '&scope=global' : ''));
+    } catch (err) {
+      $('#lbBody').innerHTML = '<div class="error">Could not load leaderboard: ' + esc(err) + '</div>';
+      return;
+    }
+    const body = $('#lbBody');
+    body.classList.remove('spinner');
+    if (!res.success) {
+      body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load leaderboard.') + '</div>';
+      return;
+    }
+    $('#lbCount').textContent = scope === 'global'
+      ? res.total + ' global players ranked'
+      : res.total + ' cached player' + (res.total === 1 ? '' : 's') + ' with this stat';
+    if (!res.rows.length) {
+      body.innerHTML = '<div class="empty">' + (scope === 'global' ? 'No global leaderboard for this stat.' : 'No cached players have this stat yet.') + '</div>';
+      return;
+    }
+    const startRank = (page - 1) * perPage + 1;
+    const rows = res.rows.map((r, i) =>
+      '<tr>' +
+        '<td class="rank">#' + (startRank + i) + '</td>' +
+        '<td>' + (state.displayMode === 'names'
+          ? '<a href="#/players/' + encodeURIComponent(r.uuid) + '">' + (scope === 'global' ? mcText(r.formattedName || r.name) : esc(r.name)) + '</a>'
+          : ownerLinkHtml(r.uuid, r.name, state.displayMode, false)) + '</td>' +
+        '<td class="val">' + esc(fmtStat(stat, r.value)) + '</td>' +
+      '</tr>').join('');
+    const totalPages = Math.max(1, Math.ceil(res.total / perPage));
+    const pager =
+      '<div class="pager">' +
+        '<button class="btn ghost sm" id="prevPage"' + (page <= 1 ? ' disabled' : '') + '>← Prev</button>' +
+        '<span class="muted small">Page ' + page + ' of ' + totalPages + '</span>' +
+        '<button class="btn ghost sm" id="nextPage"' + (page >= totalPages ? ' disabled' : '') + '>Next →</button>' +
+      '</div>';
+    body.innerHTML =
+      '<div class="table-wrap"><table class="lb">' +
+        '<thead><tr><th>Rank</th><th>Player</th><th class="val">' + esc(STAT_LABELS[stat] || stat) + '</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+      '</table></div>' + pager;
+    const prev = $('#prevPage'), next = $('#nextPage');
+    const baseHash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(stat) + '&page=';
+    if (prev) prev.onclick = () => { if (page > 1) location.hash = baseHash + (page - 1); };
+    if (next) next.onclick = () => { if (page < totalPages) location.hash = baseHash + (page + 1); };
+  }
+
+  /* ---------------- Item search ---------------- */
+  function itemCard(it) {
+    const key = 'n' + (it.nonce || it.uuid || '');
+    const mode = modeFor(key);
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const chips = (it.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + esc(roman(e.tier)) : '') + '</span>').join('');
+    const meta = [];
+    const loc = LOC_LABELS[it.location] || it.location || '';
+    if (loc) meta.push(esc(loc));
+    const nt = nonceText(it.nonce, mode);
+    if (nt) meta.push(nt);
+    return '<div class="item-card">' +
+      '<div class="ic-head">' +
+        '<div class="tex-box sm">' + itemImgHtml(it) + '</div>' +
+        '<div class="ic-name">' + mcText(it.name) + '</div>' +
+      '</div>' +
+      (chips ? '<div class="chips">' + chips + '</div>' : '') +
+      '<div class="ic-lore">' + lore + '</div>' +
+      '<div class="ic-foot">' +
+        '<span>' + ownerLinkHtml(it.uuid, it.player, mode, true) + '</span>' +
+        '<span>' + meta.join(' · ') + '</span>' +
+      '</div>' +
+      '<div class="ic-actions">' +
+        (it.nonce != null ? '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.nonce) + '">📜 Item history</a>' : '') +
+        modeButtonHtml(key) +
+      '</div>' +
+    '</div>';
+  }
+
+  async function renderItems(app, query) {
+    const q = query.get('q') || '';
+    const itemType = query.get('type') || '';
+    const tier = query.get('tier') || '';
+    const typeOpts = [['', 'Any type'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants'], ['other', 'Other']];
+    const tierOpts = [['', 'Any tier'], ['1', 'Tier I+'], ['2', 'Tier II+'], ['3', 'Tier III']];
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>Mystic Item Search</h2>' +
+        '<p class="muted small">Search cached mystic items by enchant, item name, or owner. Only players who have been looked up on this server are indexed.</p>' +
+        '<form id="itemSearchForm" autocomplete="off">' +
+          '<div class="inline-form" style="margin-bottom:4px">' +
+            '<input id="itemSearchInput" placeholder="e.g. gamble, sweaty, perun, mystic sword" value="' + esc(q) + '">' +
+            '<button class="btn" type="submit">Search</button>' +
+          '</div>' +
+          '<div class="item-filters">' +
+            '<select id="itemType">' + typeOpts.map((o) =>
+              '<option value="' + o[0] + '"' + (o[0] === itemType ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+            '<select id="itemTier">' + tierOpts.map((o) =>
+              '<option value="' + o[0] + '"' + (o[0] === tier ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+          '</div>' +
+        '</form>' +
+        '<div id="itemResults" class="spinner">Loading…</div>' +
+      '</div>';
+
+    const apply = () => {
+      const v = $('#itemSearchInput').value.trim();
+      const t = $('#itemType').value;
+      const tr = $('#itemTier').value;
+      const params = new URLSearchParams();
+      if (v) params.set('q', v);
+      if (t) params.set('type', t);
+      if (tr) params.set('tier', tr);
+      const qs = params.toString();
+      location.hash = '#/items' + (qs ? '?' + qs : '');
+    };
+    $('#itemSearchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
+    $('#itemType').onchange = apply;
+    $('#itemTier').onchange = apply;
+
+    let res;
+    try {
+      res = await api('/api/items?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(itemType) + '&tier=' + encodeURIComponent(tier));
+    } catch (err) {
+      $('#itemResults').innerHTML = '<div class="error">Could not load items: ' + esc(err) + '</div>';
+      return;
+    }
+    const el = $('#itemResults');
+    el.classList.remove('spinner');
+    if (!res.success) { el.innerHTML = '<div class="error">' + esc(res.error || 'Failed to load items') + '</div>'; return; }
+    if (!res.items.length) {
+      el.innerHTML = '<div class="empty">No mystic items matched' + (q ? ' “' + esc(q) + '”' : '') +
+        '. Look up a player first, or try another search.</div>';
+      return;
+    }
+    el.innerHTML =
+      '<div class="muted small">' + res.count + ' item' + (res.count === 1 ? '' : 's') + (q ? ' matching “' + esc(q) + '”' : '') + '</div>' +
+      '<div class="item-grid">' + res.items.map(itemCard).join('') + '</div>';
+  }
+
+  /* ---------------- Item tracking ---------------- */
+  function eventBadge(type) {
+    const map = {
+      first_seen: ['First seen', 'ev-first'],
+      owner_change: ['Owner changed', 'ev-owner'],
+      state_change: ['Item changed', 'ev-state']
+    };
+    const m = map[type] || [type, ''];
+    return '<span class="ev-badge ' + m[1] + '">' + m[0] + '</span>';
+  }
+
+  function diffLore(prevState, state) {
+    const prev = (prevState && prevState.lore) || [];
+    const cur = (state && state.lore) || [];
+    return {
+      added: cur.filter((l) => prev.indexOf(l) === -1),
+      removed: prev.filter((l) => cur.indexOf(l) === -1)
+    };
+  }
+
+  function eventDesc(ev, mode) {
+    mode = mode || state.displayMode;
+    if (ev.event === 'first_seen') {
+      return 'First seen on ' + ownerLinkHtml(ev.uuid, ev.playerName, mode, false);
+    }
+    if (ev.event === 'owner_change') {
+      return ownerLinkHtml(ev.prevUuid, ev.prevPlayerName, mode, false) + ' → ' +
+        ownerLinkHtml(ev.uuid, ev.playerName, mode, false);
+    }
+    return ownerLinkHtml(ev.uuid, ev.playerName, mode, false) + ' modified it';
+  }
+
+  function trackingRow(ev) {
+    const key = 'n' + ev.nonce;
+    const mode = modeFor(key);
+    const st = ev.state || {};
+    const chips = (st.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    return '<div class="event-row">' +
+      '<div class="ev-main">' + eventBadge(ev.event) +
+        '<a class="ev-name" href="#/item/' + encodeURIComponent(ev.nonce) + '">' + mcText(st.name || 'Unknown item') + '</a>' +
+        '<span class="muted small">' + nonceText(ev.nonce, mode) + '</span>' +
+        modeButtonHtml(key) +
+      '</div>' +
+      '<div class="ev-desc">' + eventDesc(ev, mode) + (chips ? ' ' + chips : '') + '</div>' +
+      '<div class="ev-time muted small">' + fmtDate(ev.ts) + ' · ' + timeAgo(ev.ts) + ' ago</div>' +
+    '</div>';
+  }
+
+  async function renderTracking(app, query) {
+    const type = query.get('type') || '';
+    const filters = [['', 'All events'], ['owner_change', 'Ownership changes'], ['state_change', 'Item changes'], ['first_seen', 'First seen']];
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🔎 Item Tracking</h2>' +
+        '<p class="muted small">Every mystic item with a nonce is tracked as players are looked up: first sightings, ownership changes, and item modifications. Click an item to open its passport.</p>' +
+        '<div class="lb-controls">' + filters.map((f) =>
+          '<a class="btn ' + (f[0] === type ? '' : 'ghost') + ' sm" href="#/tracking' + (f[0] ? '?type=' + f[0] : '') + '">' + f[1] + '</a>').join('') + '</div>' +
+        '<div id="trackBody" class="spinner">Loading…</div>' +
+      '</div>';
+    let res;
+    try {
+      res = await api('/api/tracking?type=' + encodeURIComponent(type) + '&limit=100');
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#trackBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error) + '</div>'; return; }
+    if (!res.events.length) { body.innerHTML = '<div class="empty">No events recorded yet. Look up some players first.</div>'; return; }
+    body.innerHTML = '<div class="event-list">' + res.events.map(trackingRow).join('') + '</div>';
+  }
+
+  async function renderItemPassport(app, nonce) {
+    app.innerHTML = '<div class="spinner">Loading item history…</div>';
+    let res;
+    try {
+      res = await api('/api/item/' + encodeURIComponent(nonce));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    if (!res.success) {
+      app.innerHTML =
+        '<div class="card narrow"><h2>Item History</h2>' +
+          '<div class="error">' + esc(res.error || 'Not found') + '</div>' +
+          '<p><a href="#/tracking">← Item tracking</a></p>' +
+        '</div>';
+      return;
+    }
+    const cur = res.current;
+    const st = cur.state || {};
+    const mode = modeFor('n' + res.nonce);
+    const chips = (st.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    const loreHtml = (st.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const holders = res.holders || [];
+    const multi = holders.length > 1;
+    const events = res.events.slice().reverse();
+    const timeline = events.map((ev) => {
+      const s = ev.state || {};
+      const body = eventDesc(ev, mode);
+      let diff = '';
+      if (ev.prevState) {
+        const d = diffLore(ev.prevState, s);
+        if (d.added.length || d.removed.length) {
+          diff = '<div class="ev-diff">' +
+            d.removed.map((l) => '<div class="diff-del">− ' + mcText(l) + '</div>').join('') +
+            d.added.map((l) => '<div class="diff-add">+ ' + mcText(l) + '</div>').join('') +
+          '</div>';
+        }
+      }
+      return '<div class="timeline-item">' +
+        '<div class="timeline-dot' + (ev.event === 'owner_change' ? ' owner' : '') + '"></div>' +
+        '<div class="timeline-head">' + eventBadge(ev.event) + '<span>' + body + '</span>' +
+          '<span class="muted small">' + fmtDate(ev.ts) + ' · last seen ' + timeAgo(ev.lastSeenTs) + ' ago</span>' +
+        '</div>' + diff +
+      '</div>';
+    }).join('');
+
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card">' +
+            '<h3>Item Passport</h3>' +
+            '<div class="modal-item-name">' + mcText(st.name || 'Unknown item') + '</div>' +
+            (chips ? '<div class="chips">' + chips + '</div>' : '') +
+            '<div class="modal-lore">' + loreHtml + '</div>' +
+            '<div class="kv"><span>Nonce</span><b>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(res.nonce) + '</code>') + '</b></div>' +
+            '<div class="kv"><span>Current holder</span><b>' + (cur.uuid ? ownerLinkHtml(cur.uuid, cur.playerName, mode, true) : '—') + '</b></div>' +
+            '<div style="margin-top:8px">' + modeButtonHtml('n' + res.nonce) + '</div>' +
+            '<div class="kv"><span>First seen</span><b>' + fmtDate(res.firstSeen) + ' (' + timeAgo(res.firstSeen) + ' ago)</b></div>' +
+            '<div class="kv"><span>Last seen</span><b>' + timeAgo(res.lastSeen) + ' ago</b></div>' +
+            '<div class="kv"><span>Owners tracked</span><b>' + res.owners.length + '</b></div>' +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>Known Owners</h3>' +
+            '<div class="chips big">' + res.owners.map((o) =>
+              mode === 'names'
+                ? '<a class="chip" href="#/players/' + encodeURIComponent(o.uuid) + '" style="text-decoration:none">' + esc(o.name) + '</a>'
+                : '<span class="chip">' + playerNameHtml(o.uuid, o.name, mode) + '</span>').join('') + '</div>' +
+            (multi ? '<div class="warn-box">⚠ This nonce currently appears in the inventories of ' + holders.length + ' cached players: ' +
+              holders.map((h) => ownerLinkHtml(h.uuid, h.name, mode, false)).join(', ') +
+              '. One of them may be holding a copy — check carefully.</div>' : '') +
+            '<div class="muted small" style="margin-top:10px">Ownership changes are detected when the item is seen in another player\'s inventory between lookups. ' +
+            'The Hypixel API does not expose trade logs, so exact trade contents cannot be recovered automatically — treat this as evidence, not proof.</div>' +
+          '</div>' +
+        '</aside>' +
+        '<main class="main">' +
+          '<div class="card">' +
+            '<h2>📜 History Timeline</h2>' +
+            '<div class="timeline">' + timeline + '</div>' +
+          '</div>' +
+        '</main>' +
+      '</div>';
+  }
+
+  /* ---------------- Similar items (exact enchant match) ---------------- */
+  function enchantChips(enchants) {
+    return (enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+  }
+
+  function similarCard(it) {
+    const key = 'n' + (it.nonce || it.uuid || '');
+    const mode = modeFor(key);
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const chips = enchantChips(it.enchants);
+    const when = it.source === 'pitpanda'
+      ? (it.lastSeen ? 'Last seen ' + timeAgo(it.lastSeen) + ' ago' : '')
+      : (it.updatedAt ? 'Cached ' + timeAgo(it.updatedAt) + ' ago' : '');
+    const loc = it.location ? esc(LOC_LABELS[it.location] || it.location) : '';
+    const metaBits = [];
+    if (loc) metaBits.push(loc);
+    const nt = nonceText(it.nonce, mode);
+    if (nt) metaBits.push(nt);
+    if (when) metaBits.push(when);
+    return '<div class="item-card">' +
+      '<div class="ic-head"><div class="tex-box sm">' + itemImgHtml(it) + '</div>' +
+      '<div class="ic-name">' + mcText(it.name) + '</div></div>' +
+      (chips ? '<div class="chips">' + chips + '</div>' : '') +
+      '<div class="ic-lore">' + lore + '</div>' +
+      '<div class="ic-foot">' +
+        '<span>' + ownerLinkHtml(it.uuid, it.player, mode, true) + '</span>' +
+        '<span>' + metaBits.join(' · ') + '</span>' +
+      '</div>' +
+      '<div class="ic-actions">' +
+        (it.nonce ? '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.nonce) + '">📜 Item history</a>' : '') +
+        modeButtonHtml(key) +
+      '</div>' +
+    '</div>';
+  }
+
+  async function renderSimilar(app, query) {
+    const e = query.get('e') || '';
+    const nonce = query.get('nonce') || '';
+    const parsed = e.split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+      const i = s.lastIndexOf(':');
+      return i > 0 ? { key: s.slice(0, i), tier: Number(s.slice(i + 1)) } : null;
+    }).filter(Boolean);
+    if (!parsed.length) {
+      app.innerHTML = '<div class="card narrow"><h2>Similar items</h2><div class="empty">No enchants given.</div></div>';
+      return;
+    }
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🔍 Similar Items</h2>' +
+        '<p class="muted small">Items are considered similar only when they have the <b>exact same enchantments and tiers</b>.</p>' +
+        '<div class="chips big">' + parsed.map((x) => '<span class="chip">' + esc(x.key.replace(/_/g, ' ')) + ' ' + roman(x.tier) + '</span>').join('') + '</div>' +
+        '<div id="simBody" class="spinner">Searching local cache and PitPanda\'s global item database…</div>' +
+      '</div>';
+    let res;
+    try {
+      res = await api('/api/similar?e=' + encodeURIComponent(e) + '&nonce=' + encodeURIComponent(nonce));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#simBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error || 'Search failed') + '</div>'; return; }
+    const section = (title, note, items) => {
+      if (!items || !items.length) return '';
+      return '<div class="sim-section"><h3>' + esc(title) + ' <span class="muted small">(' + items.length + ')</span></h3>' +
+        (note ? '<p class="muted small">' + note + '</p>' : '') +
+        '<div class="item-grid">' + items.map(similarCard).join('') + '</div></div>';
+    };
+    let html = '';
+    html += section('Exact matches in your local cache', 'Items seen in players you have looked up on this server.', res.local);
+    html += section('Exact matches from PitPanda\'s global item database',
+      'Owners from PitPanda\'s public mystic index (query: <code>' + esc(res.query) + '</code>).', res.external);
+    if (res.externalError) html += '<div class="error">PitPanda global search failed: ' + esc(res.externalError) + '</div>';
+    html += section('Close matches in your local cache', 'Same enchant keys, different tiers.', res.close);
+    if (!res.local.length && !res.external.length && !res.close.length) {
+      html += '<div class="empty">No items with these exact enchantments were found in the local cache or PitPanda\'s global database.</div>';
+    }
+    body.innerHTML = html;
+  }
+
+  /* ---------------- Settings ---------------- */
+  async function renderSettings(app) {
+    let info;
+    try { info = await api('/api/info'); } catch (err) { info = { hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0 }; }
+    state.info = info;
+    app.innerHTML =
+      '<div class="card narrow">' +
+        '<h2>Settings</h2>' +
+        '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b></p>' +
+        '<form id="keyForm" class="inline-form" autocomplete="off">' +
+          '<input id="keyInput" type="password" placeholder="Paste your Hypixel API key">' +
+          '<button class="btn" type="submit">Save key</button>' +
+        '</form>' +
+        '<p class="muted small">Get a free key at <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> ' +
+        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>.</p>' +
+        '<div id="keyMsg"></div>' +
+        '<hr>' +
+        '<p class="muted small">Demo mode: <b>' + (info.demo ? 'on' : 'off') + '</b> · Cached players: ' + info.cachedPlayers +
+        ' · Indexed mystics: ' + info.itemCount + '</p>' +
+        (info.demo ? '<p class="muted small">Demo players: ' +
+          ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) =>
+            '<a href="#/players/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '</p>' : '') +
+        '<hr>' +
+        '<h3>Data Sources</h3>' +
+        '<ul class="source-list">' +
+          '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
+          '<li><b>Hypixel API</b> — live data (inventories, loadout, item tracking, online status); needs a free key above.</li>' +
+          '<li><b>Mojang API</b> — username → UUID resolution.</li>' +
+          '<li><b>Crafatar</b> — player avatars.</li>' +
+        '</ul>' +
+        '<p class="muted small">Keyboard: press <code>/</code> to focus the player search · <code>Esc</code> closes popups.</p>' +
+      '</div>';
+
+    $('#keyForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const key = $('#keyInput').value.trim();
+      const msg = $('#keyMsg');
+      if (!key) { msg.innerHTML = '<div class="error">Paste a key first.</div>'; return; }
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: key })
+        }).then((r) => r.json());
+        if (res.success) {
+          msg.innerHTML = '<div class="ok">Saved. You can search players now.</div>';
+          $('#keyInput').value = '';
+          state.info = await api('/api/info');
+        } else {
+          msg.innerHTML = '<div class="error">' + esc(res.error || 'Could not save key') + '</div>';
+        }
+      } catch (err) {
+        msg.innerHTML = '<div class="error">' + esc(err) + '</div>';
+      }
+    };
+  }
+
+  /* ---------------- Router ---------------- */
+  function parseHash() {
+    const raw = (location.hash || '#/').slice(1);
+    const parts = raw.split('?');
+    return { path: parts[0] || '/', query: new URLSearchParams(parts[1] || '') };
+  }
+
+  function updateNav(path) {
+    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path;
+    $$('.nav a').forEach((a) => {
+      const target = a.getAttribute('data-nav');
+      a.classList.toggle('active', target === navPath || (target === '/' && navPath === '/'));
+    });
+  }
+
+  async function route() {
+    const app = $('#app');
+    const parsed = parseHash();
+    const path = parsed.path;
+    const tip = document.getElementById('tooltip');
+    if (tip) tip.style.display = 'none';
+    state.tipItems = [];
+    state.avatarChains = {};
+    state.avatarSeq = 0;
+    updateNav(path);
+    window.scrollTo(0, 0);
+
+    if (path === '/' || path === '') {
+      await renderHome(app);
+    } else if (path.indexOf('/players/') === 0) {
+      await renderPlayer(app, decodeURIComponent(path.slice('/players/'.length)));
+    } else if (path === '/compare') {
+      await renderCompare(app, parsed.query);
+    } else if (path.indexOf('/item/') === 0) {
+      await renderItemPassport(app, decodeURIComponent(path.slice('/item/'.length)));
+    } else if (path === '/tracking') {
+      await renderTracking(app, parsed.query);
+    } else if (path === '/similar') {
+      await renderSimilar(app, parsed.query);
+    } else if (path === '/leaderboard') {
+      await renderLeaderboard(app, parsed.query);
+    } else if (path === '/items') {
+      await renderItems(app, parsed.query);
+    } else if (path === '/settings') {
+      await renderSettings(app);
+    } else {
+      app.innerHTML = '<div class="card narrow"><h2>Not found</h2><p><a href="#/">← Go home</a></p></div>';
+    }
+  }
+
+  /* ---------------- Init ---------------- */
+  function initAutocomplete() {
+    const input = $('#searchInput');
+    const list = $('#acList');
+    if (!input || !list) return;
+    let timer = null;
+    let items = [];
+    let active = -1;
+    const hide = () => { list.style.display = 'none'; list.innerHTML = ''; items = []; active = -1; };
+    const show = () => {
+      if (!items.length) { hide(); return; }
+      list.innerHTML = items.map((p, i) =>
+        '<div class="ac-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' + mcText(p.formattedName || p.name) + '</div>').join('');
+      list.style.display = 'block';
+      $$('.ac-item', list).forEach((el) => {
+        el.onmousedown = (e) => {
+          e.preventDefault();
+          const p = items[Number(el.dataset.i)];
+          input.value = '';
+          hide();
+          location.hash = '#/players/' + encodeURIComponent(p.uuid);
+        };
+      });
+    };
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const q = input.value.trim();
+      if (!q) { hide(); return; }
+      timer = setTimeout(async () => {
+        try {
+          const r = await api('/api/search?q=' + encodeURIComponent(q));
+          items = r.players || [];
+          active = -1;
+          show();
+        } catch (err) { hide(); }
+      }, 140);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (list.style.display !== 'block' || !items.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); active = (active + 1) % items.length; show(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); active = (active - 1 + items.length) % items.length; show(); }
+      else if (e.key === 'Enter' && active >= 0) {
+        e.preventDefault();
+        const p = items[active];
+        input.value = '';
+        hide();
+        location.hash = '#/players/' + encodeURIComponent(p.uuid);
+      } else if (e.key === 'Escape') { hide(); }
+    });
+    input.addEventListener('blur', () => setTimeout(hide, 160));
+  }
+
+  async function init() {
+    const form = $('#searchForm');
+    if (form) {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#searchInput').value.trim();
+        if (q) location.hash = '#/players/' + encodeURIComponent(q);
+      };
+    }
+    const ms = $('#modeSwitch');
+    if (ms) {
+      const sync = () => $$('#modeSwitch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.displayMode));
+      sync();
+      $$('#modeSwitch button').forEach((b) => {
+        b.onclick = () => {
+          state.displayMode = b.dataset.mode;
+          try { localStorage.setItem('pt_display_mode', state.displayMode); } catch (e) { /* ignore */ }
+          state.cardModes = {};
+          sync();
+          rerender();
+        };
+      });
+    }
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.card-mode') : null;
+      if (!btn) return;
+      const key = btn.dataset.modeKey;
+      const cur = modeFor(key);
+      const next = DISPLAY_MODES[(DISPLAY_MODES.indexOf(cur) + 1) % DISPLAY_MODES.length];
+      if (next === state.displayMode) delete state.cardModes[key];
+      else state.cardModes[key] = next;
+      rerender();
+    });
+    initAutocomplete();
+    initTooltip();
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeModal();
+      if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) {
+        e.preventDefault();
+        const input = $('#searchInput');
+        if (input) input.focus();
+      }
+    });
+    window.addEventListener('hashchange', route);
+    await loadItemCssIndex();
+    route();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

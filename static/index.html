@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PitPanda Local</title>
+  <link rel="stylesheet" href="/static/style.css">
+  <link rel="stylesheet" href="/static/itemStyles.css">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🐼</text></svg>">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <a class="logo" href="#/"><span class="logo-icon">🐼</span> PitPanda <span class="logo-tag">Local</span></a>
+      <nav class="nav">
+        <a href="#/" data-nav="/">Home</a>
+        <a href="#/leaderboard" data-nav="/leaderboard">Leaderboards</a>
+        <a href="#/items" data-nav="/items">Item Search</a>
+        <a href="#/tracking" data-nav="/tracking">Item Tracking</a>
+        <a href="#/settings" data-nav="/settings">Settings</a>
+      </nav>
+      <div class="mode-switch" id="modeSwitch" title="Display mode for the whole page: Names / Tags / Obscure">
+        <button type="button" data-mode="names">Names</button>
+        <button type="button" data-mode="tags">Tags</button>
+        <button type="button" data-mode="obf">Obscure</button>
+      </div>
+      <form id="searchForm" class="topsearch" autocomplete="off">
+        <input id="searchInput" type="text" placeholder="Search a player…  ( / )" aria-label="Search a player">
+        <button type="submit" title="Search">🔍</button>
+        <div id="acList" class="ac-list"></div>
+      </form>
+    </div>
+  </header>
+  <main id="app" class="container">
+    <div class="spinner">Loading…</div>
+  </main>
+  <div id="tooltip" class="tooltip" style="display:none"></div>
+  <div id="modalRoot"></div>
+  <footer class="footer">Local remake · stats from the Hypixel API · not affiliated with Hypixel or the original PitPanda</footer>
+  <script src="/static/app.js"></script>
+</body>
+</html>
