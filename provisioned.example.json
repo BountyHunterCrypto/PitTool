@@ -1,0 +1,9 @@
+{
+  "CLOUDFLARE_API_TOKEN": "paste-your-cloudflare-api-token (Edit Cloudflare Workers + Account > D1 > Edit)",
+  "CLOUDFLARE_ACCOUNT_ID": "your 32-char Cloudflare account id",
+  "WORKERS_SUBDOMAIN": "your workers.dev subdomain (optional, for your notes)",
+  "RENDER_API_KEY": "optional — rnd_… from Render -> Account Settings -> API Keys",
+  "CRONJOB_API_KEY": "optional — cron-job.org Console -> Settings -> API key",
+  "HYPIXEL_API_KEY": "optional — developer.hypixel.net (live Hypixel data on Render/local)",
+  "RENDER_URL": "optional — https://your-service.onrender.com (enables keepalive worker + cron job)"
+}

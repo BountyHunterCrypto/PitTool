@@ -264,6 +264,24 @@ bash setup-keyless.sh [worker-name]
 
 It runs `npm ci` → `python build_worker_site.py` → `npx wrangler login` (if needed) → sets your Worker name in `wrangler.toml` → `node worker/deploy.mjs` and prints your `https://<name>.<subdomain>.workers.dev` URL. No env vars, no tokens. CI auto-deploy can stay keyless too via Cloudflare's Git integration (Workers & Pages → Create → Connect to Git, build `npm ci && npx wrangler deploy` — commit `site/` + `worker/data/` first, or use the `CLOUDFLARE_API_TOKEN` secret from `wrangler login` if you prefer GitHub Actions).
 
+## One-command deploy from `provisioned.json` (`deploy.sh` / `deploy.ps1`)
+
+If you'd rather paste your own keys into a file and run one command (instead of the website):
+
+```powershell
+copy provisioned.example.json provisioned.json   # then fill in YOUR keys (never commit this file — gitignored)
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1        # Windows
+bash deploy.sh                                               # macOS / Linux
+```
+
+What the script does, in order:
+1. **Verifies tokens before deploying** — Cloudflare token (`/user/tokens/verify`) **and** D1 permission (`/accounts/{id}/d1/database`), plus optional Render (`/v1/owners`) and cron-job.org (`/jobs`) keys; stops with a clear message if invalid.
+2. `npm ci` (if needed) → `python build_worker_site.py` → `node worker/deploy.mjs` (creates/reuses D1 `pittool-db`, applies `worker/schema.sql`, deploys the Worker).
+3. Sets GitHub Actions secrets (`CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, optional `RENDER_API_KEY`, `CRONJOB_API_KEY`, `HYPIXEL_API_KEY`) when `gh` is logged in → pushes auto-deploy.
+4. When `RENDER_URL` is set: deploys the `keepalive/` Worker (`npx wrangler deploy --var TARGET:…`) and creates the cron-job.org keep-alive job if that key exists.
+
+`provisioned.example.json` lists every field: `CLOUDFLARE_API_TOKEN` (required), `CLOUDFLARE_ACCOUNT_ID` (required), optional `RENDER_API_KEY`, `CRONJOB_API_KEY`, `HYPIXEL_API_KEY`, `RENDER_URL`, `WORKERS_SUBDOMAIN`. All accounts/tokens are created by you (free sign-up links in the Stackflow site / README); nothing here auto-creates accounts or uses disposable inboxes.
+
 ## Hosting target 1 — GitHub Pages (static)
 
 - Output folder: `docs/` — built by `python build_pages.py` (copies `static/` → `docs/static/`, writes `docs/static/prices.json` + `docs/static/enchants.json`, injects `window.PITTOOL_STATIC = true` + `static/static-api.js` into `docs/index.html`, adds `.nojekyll`).

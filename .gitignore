@@ -7,3 +7,10 @@ data/skins/
 node_modules/
 .wrangler/
 wrangler.deploy.toml
+provisioned.json
+credentials.local.md
+provision/.profiles/
+provision/.inbox.json
+provision/credentials.local.md
+provision/fail-*.png
+provision/node_modules/
