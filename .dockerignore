@@ -1,0 +1,10 @@
+.git
+.gitignore
+__pycache__
+*.pyc
+docs
+data/pitpanda.db
+data/pitpanda.db-*
+data/config.json
+data/skins
+*.zip

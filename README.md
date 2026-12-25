@@ -20,15 +20,20 @@ Rebuild the Pages site after changes: `python build_pages.py` then commit/push `
 
 GitHub Pages can only serve static files, so the local-only features (item tracking DB, local cache, inventory-wide search, Hypixel key, server-side skin chain) need a place that runs Python. Free options:
 
-1. **Hugging Face Spaces (easiest — same code, no rewrite, recommended)**
-   - Create a free account at huggingface.co → New Space → name `PitTool`, SDK **Docker**, hardware **CPU basic (free)**.
-   - Upload this folder's files to the Space repo (or push with git): it already includes `Dockerfile` (runs `python server.py --host 0.0.0.0 --port 7860`).
-   - Rename/replace the Space's `README.md` with `README.hf.md` (it has the required `sdk: docker` / `app_port: 7860` frontmatter).
-   - Your full app is then at `https://<your-hf-username>-pittool.hf.space` — every feature works, no shell needed. Free Spaces sleep after 48h idle (first visit wakes it) and disk is ephemeral (SQLite item tracking resets on restart; optionally persist `data/` to a private HF Dataset/GitHub).
-2. **Cloudflare Workers/Pages + D1** — best free always-on limits (100k requests/day, D1 SQLite) and can call external APIs server-side, but requires porting `server.py` to JS/TS Workers (not done yet — big rewrite).
-3. **Vercel / Netlify serverless + free Postgres (Neon/Turso/Supabase)** — free tiers exist; needs porting the server to serverless handlers and moving SQLite to the hosted DB.
-4. **Oracle Cloud Always Free VM** — truly free 24/7 ARM VM; requires a credit card for verification and manual setup (run `python server.py --host 0.0.0.0 --port 8777` behind Caddy/Nginx).
-5. **GitHub Actions cron cache (partial only)** — a scheduled Action can pre-fetch leaderboards/players into static JSON for Pages, but cannot do on-demand lookups or item tracking for arbitrary players.
+> **Note (Dec 2026):** Hugging Face Spaces now requires a paid PRO plan for Docker/Gradio Spaces (only Static Spaces stay free), so HF is no longer a free option for the full server. Use **Render** below instead.
+
+1. **Render — free web service (recommended, no credit card, same code, no rewrite)**
+   - Sign up at render.com (GitHub login, no card needed).
+   - **Blueprint (3 clicks):** New → **Blueprint** → pick `BountyHunterCrypto/PitTool` → **Apply**. The repo root already contains `render.yaml` (Docker, `plan: free`, health check `/`, auto-deploy on push), and `Dockerfile` honours `$PORT`.
+   - **Or manually:** New → **Web Service** → connect the repo → Name `pittool`, Language **Docker**, Root Directory `.`, Dockerfile `./Dockerfile`, Instance Type **Free**.
+   - Your full app is then at `https://pittool.onrender.com` (or `https://<name>.onrender.com`) — every feature works, no shell needed.
+   - Free tier: 750 instance hours/month (enough for one service 24/7), **sleeps after 15 min idle** and wakes in ~1 min on the next request, **ephemeral disk** (SQLite item-tracking DB + `data/config.json` reset on restart/spin-down), 512 MB RAM. Optional: set `HYPIXEL_API_KEY` in Render's Environment tab (env vars survive restarts).
+2. **Railway — Free plan (no credit card)** — $5 of usage credits each month, up to 1 vCPU / 0.5 GB RAM, **0.5 GB volume storage** (so SQLite survives restarts, unlike Render free), sleeps after 5–10 min idle. Deploy from the same GitHub repo with the same `Dockerfile`; add a volume mounted at `/app/data`.
+3. **Cloudflare Workers/Pages + D1** — best free always-on limits (100k requests/day, D1 SQLite, no card, never sleeps) and can call external APIs server-side, but requires porting `server.py` to JS/TS Workers (not done yet — big rewrite).
+4. **Vercel / Netlify serverless + free Postgres (Neon/Turso/Supabase)** — free tiers exist; needs porting the server to serverless handlers and moving SQLite to the hosted DB.
+5. **Oracle Cloud Always Free VM / Google Cloud Run free tier** — truly free 24/7 (Oracle ARM VM) or scale-to-zero containers (Cloud Run 180k vCPU-s/month); both require a credit card for signup and manual setup.
+6. **Hugging Face Spaces PRO ($9/month)** — same Dockerfile + `README.hf.md`; only worth it if you already have PRO (free Docker Spaces are no longer available).
+7. **GitHub Actions cron cache (partial only)** — a scheduled Action can pre-fetch leaderboards/players into static JSON for Pages, but cannot do on-demand lookups or item tracking for arbitrary players.
 
 ## Run it
 
