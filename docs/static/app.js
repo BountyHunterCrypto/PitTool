@@ -3988,8 +3988,9 @@
             '<a class="btn ghost sm" href="https://github.com/BountyHunterCrypto/PitTool/actions" target="_blank" rel="noopener" data-help="Open the repository’s GitHub Actions runs.">⚙️ GitHub Actions runs ↗</a>' +
             '<a class="btn ghost sm" href="https://dashboard.render.com/" target="_blank" rel="noopener" data-help="Open the Render dashboard.">🟣 Render dashboard ↗</a>' +
             '<a class="btn ghost sm" href="https://dash.cloudflare.com/" target="_blank" rel="noopener" data-help="Open the Cloudflare dashboard.">🟠 Cloudflare dashboard ↗</a>' +
+            '<a class="btn ghost sm" id="setupSecLink" href="https://github.com/BountyHunterCrypto/PitTool/blob/main/SECURITY.md" target="_blank" rel="noopener" data-help="Open SECURITY.md: what is public vs private, token rotation, locking /api/config, GitHub OAuth allowlist and Cloudflare Access — every step with direct links.">🔐 Security &amp; privacy guide ↗</a>' +
           '</div>' +
-          '<p class="muted small" style="margin-top:8px">Every push to <code>main</code> auto-deploys: GitHub Pages (rebuilds <code>docs/</code>), Render (via its Auto-Deploy + the <code>Deploy Render</code> hook workflow), and the Cloudflare Worker (via <code>Deploy Cloudflare Worker</code>). If a workflow says “skipping deploy”, the matching secret is missing — run this page again with the token/hook filled in.</p>' +
+          '<p class="muted small" style="margin-top:8px">Every push to <code>main</code> auto-deploys: GitHub Pages (rebuilds <code>docs/</code>), Render (via its Auto-Deploy + the <code>Deploy Render</code> hook workflow), and the Cloudflare Worker (via <code>Deploy Cloudflare Worker</code>). If a workflow says “skipping deploy”, the matching secret is missing — run this page again with the token/hook filled in. <b>Security:</b> this page holds no secrets; see <a href="https://github.com/BountyHunterCrypto/PitTool/blob/main/SECURITY.md" target="_blank" rel="noopener">SECURITY.md</a> for token hygiene, OAuth login and Cloudflare Access steps with direct links.</p>' +
         '</div>' +
       '</div>';
 

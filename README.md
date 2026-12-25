@@ -295,6 +295,8 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 | `HYPIXEL_API_KEY` | secret or Render env var | GitHub Actions → Render? (Render needs it as an **env var** in the service's Environment tab; the secret is only for reference/local) | Live Hypixel data on Render/local Python server |
 | `HYPIXEL_API_KEY` | env / `data/config.json` / `--key` | Python server | Same as above |
 
+**Where to manage each secret (direct links for this repo):** [GitHub Actions secrets](https://github.com/BountyHunterCrypto/PitTool/settings/secrets/actions) · [GitHub Actions variables](https://github.com/BountyHunterCrypto/PitTool/settings/variables/actions) · [Render → service → Environment](https://dashboard.render.com/web/srv-dcn3jekipgvc73b6vt8g/env) · [Render API keys](https://dashboard.render.com/u/settings/api-keys) · [Cloudflare API tokens](https://dash.cloudflare.com/profile/api-tokens) · [cron-job.org settings / API key](https://console.cron-job.org/settings) · [Hypixel developer dashboard](https://developer.hypixel.net/). Full hardening steps with links: [SECURITY.md](SECURITY.md).
+
 | Workflow | Trigger | What it does |
 |---|---|---|
 | Pages `pages build and deployment` (built-in) | push to `main` | Publishes `docs/` to https://bountyhuntercrypto.github.io/PitTool/ |
