@@ -36,6 +36,18 @@ CREATE TABLE IF NOT EXISTS snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_snapshots_uuid ON snapshots(uuid);
 
+-- Quakecraft (Hypixel game QUAKECRAFT) stat snapshots: every lookup of /api/quake/<player>
+-- stores one row so all Quakecraft stats can be tracked over time (deltas, charts).
+CREATE TABLE IF NOT EXISTS quake_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  uuid TEXT NOT NULL,
+  name TEXT,
+  ts INTEGER NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_quake_snapshots_uuid ON quake_snapshots(uuid);
+CREATE INDEX IF NOT EXISTS idx_quake_snapshots_ts ON quake_snapshots(ts);
+
 CREATE TABLE IF NOT EXISTS item_events (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   nonce TEXT NOT NULL,

@@ -1349,3 +1349,54 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 .ach-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 3px; font-size: 13.5px; }
 .ach-bar { height: 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); margin: 5px 0 2px; overflow: hidden; max-width: 420px; }
 .ach-bar-fill { height: 100%; background: linear-gradient(90deg, #6fe07d, #ffcc66); border-radius: 999px; }
+
+/* ---------- Game picker (Pit / Quakecraft) + Quakecraft tracker ---------- */
+.game-select {
+  background: var(--card2);
+  color: var(--text);
+  border: 1px solid var(--border2);
+  border-radius: 9px;
+  padding: 7px 9px;
+  font-weight: 700;
+  font-size: 13px;
+  cursor: pointer;
+}
+.game-select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px rgba(111, 224, 125, 0.15); }
+.game-picker {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 14px;
+  margin: 0 0 22px;
+}
+.game-card {
+  position: relative;
+  display: flex;
+  gap: 14px;
+  align-items: center;
+  padding: 16px 18px;
+  border-radius: 14px;
+  border: 1px solid var(--border2);
+  background: linear-gradient(135deg, #16261c 0%, #121a14 100%);
+  color: var(--text);
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+.game-card:hover { text-decoration: none; border-color: var(--accent); transform: translateY(-1px); }
+.game-card.quake { background: linear-gradient(135deg, #1b2230 0%, #141a22 100%); border-color: #2f4560; }
+.game-card.quake:hover { border-color: var(--blue); }
+.game-card .gc-icon { font-size: 30px; }
+.game-card b { display: block; font-size: 17px; margin-bottom: 3px; }
+.game-card span { color: var(--muted); font-size: 13px; line-height: 1.4; }
+.game-card .gc-go { margin-left: auto; color: var(--accent); font-weight: 700; font-size: 12.5px; white-space: nowrap; }
+.game-card.quake .gc-go { color: var(--blue); }
+.quake-hero h1 span { color: var(--blue); }
+.quake-modes { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px; }
+.quake-modes .card { margin: 0; }
+.quake-track-top { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.quake-track-pick select { background: var(--card2); color: var(--text); border: 1px solid var(--border2); border-radius: 8px; padding: 7px 9px; max-width: 300px; }
+.quake-track-now b { font-size: 18px; color: var(--blue); }
+.quake-stat-table { max-height: 420px; overflow-y: auto; }
+.quake-stat-table table { min-width: 520px; }
+.quake-stat-table td, .quake-stat-table th { padding: 6px 9px; font-size: 12.5px; }
+.up { color: var(--accent); }
+.down { color: var(--red); }
+.flat { color: var(--muted); }

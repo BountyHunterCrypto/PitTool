@@ -179,7 +179,16 @@ pitpanda-local/                         (= repo root, github.com/BountyHunterCry
 ### Players hub & Year in the Pit (PitPal-style, improved)
 - **Players hub** (`#/players`, nav "Players") — search with PitPal autocomplete, **⭐ Favorites** + **🕘 Recent searches** (local browser storage, no login, covered by privacy opt-out), **🟢 Active Players** (random high-XP PitPal players with face/level/pure + Shuffle), recently looked up on this site, **📅 The Pit this year** (players this year, total players, wipes, resources lost, latest wipe).
 - **Year in the Pit** (`#/wrapped?q=<player>`) — global yearly stats + per-player recap (playtime, kills, K/D, K+A/D, XP, lifetime gold, best streak, renown, contracts, Tier III mystics, mystic items held, tokens, RARE! enchants, sessions/time, bounty), favourite enchants, PitPal year rankings (#rank of players this year).
-- Profile buttons: **☆ Favorite**, **📅 Year in the Pit**.
+- Profile buttons: **☆ Favorite**, **📅 Year in the Pit**, **🔫 Quakecraft stats**.
+
+### Game selector: Pit or Quakecraft
+- **Choose your game** — top-bar **Pit / Quakecraft** dropdown (`#gameSelect`, saved as `pt_game`) + two big game cards on Home (Pit / Quakecraft). The top-bar search, hero search, autocomplete and player links follow the selected game; switching while on a player carries the player across between `#/players/<player>` and `#/quake/<player>`. Nav has a **Quakecraft** link.
+- **Quakecraft tracker** (`#/quake`, `#/quake/<name-or-uuid>`) — **ALL** Quakecraft stats from Hypixel's `stats.Quake`:
+  - **Solo, Teams, Solo Tournament** cards: wins, kills, deaths, K/D, killstreaks, headshots, headshot % of kills, shots fired, accuracy, distance travelled, deathmatch kills.
+  - **Derived stats**: overall wins/kills/deaths/K/D, solo/teams/tournament K/D, overall + per-mode accuracy, headshot % of kills and of shots, overall killstreaks, highest killstreak, distance, coins, weekly/monthly kills (A+B), time attack kills.
+  - **ALL raw `stats.Quake` fields** grouped: solo, teams, solo tournament, coins/streaks/time attack/weekly+monthly, **map votes** (`votes_Apex` … `votes_Sero`), **cosmetics & settings** (barrel/case/killsound/muzzle/sight/trigger/beam/hat/armor/boots/leggings/packages/instantRespawn/…), message settings, and any other raw field Hypixel adds — plus raw JSON download.
+  - **Stat tracking for every numeric stat** — every lookup / Refresh stores a snapshot (`quake_snapshots` in SQLite / D1; `pt_quake_snaps` in localStorage on static GitHub Pages). Pick **any** stat to chart over time; see first snapshot → latest, change since first, last change, a sparkline, snapshot history table (kills/wins/headshots/coins/K/D + per-snapshot deltas) and a table of **every stat over time**. Tracked players list (`pt_quake_watch`), recent Quakecraft lookups (`pt_quake_recent`), demo Quakecraft players in `--demo` (`PitPandaFan`, `DemoKnight`, `MysticCollector`).
+  - **Where the key comes from:** Hypixel API `GET /v2/player?uuid=…` needs a free key. Local server/Render: key saved in Settings (`data/config.json`) or `HYPIXEL_API_KEY` env. Cloudflare Worker: `HYPIXEL_API_KEY` secret. Static GitHub Pages: paste a key on the Quakecraft page / Settings — stored only in this browser (`pt_hypixel_key`) and sent only to `api.hypixel.net` (Hypixel API allows CORS). Pit data stays keyless via PitPanda.
 
 ### Other
 - **Leaderboards (infinite / lazy-loaded)** — local cache + **live global leaderboard from PitPanda, paginated 100 players per page via `?page=N`** (page 0 = ranks 1–100, page 120 = ranks ~11,901–12,000, page 2000+ works → hundreds of thousands of players). Prev/Next, **Jump to page #** box, 25/50/100 rows per page, 47 stats grouped; pages are cached 10 min (Python) / 5 min (Worker edge cache) and 429s fall back to stale cache or a Retry button. **🔎 Find a player's rank** looks up ANY player (IGN/UUID) for the selected stat: PitPal `leaderboard-positions` gives the exact global rank + all ~56 tracked stat ranks, with a PitPanda page binary-search fallback for stats PitPal doesn't index (e.g. Tier III mystics) — verified: ElReyCurro = Kills #3,833 (71,764) · Playtime #3,687 · Tier III Mystics #1,054. Home mini leaderboards have per-slot stat dropdowns (saved `pt_home_lbs`).
@@ -431,6 +440,8 @@ Implemented by `server.py` and `worker/api.js` (same response shapes); `static-a
 |---|---|---|
 | `GET /api/info` | key/demo status, cached players/items, `serverless` flag on Worker | ✅ |
 | `GET /api/player/<name-or-uuid>[?refresh=1]` | processed player + `history`, `positions`, `itemHistory`, `presence` | ✅ (PitPanda live; history/positions empty) |
+| `GET /api/quake` | recent Quakecraft-tracked players (`quake_snapshots`) + demo player names in `--demo` | ✅ (localStorage recent) |
+| `GET /api/quake/<name-or-uuid>[?refresh=1]` | ALL Quakecraft stats (`stats.Quake`), player meta, and snapshot `history`; stores a snapshot per lookup. Needs a Hypixel API key (`needsKey: true` if missing) | ✅ (browser key direct to Hypixel + localStorage snapshots) |
 | `GET /api/leaderboard?stat=kills&page=1&per_page=25[&scope=global]` | local cache, or **paginated global leaderboard** (100 rows/PitPanda page; `page` deep into hundreds of thousands; returns `rank`, `startRank`, `hasMore`) | global ✅ (deep pages too) / local ❌ |
 | `GET /api/leaderboard/player?ident=<name-or-uuid>&stat=<stat>` | any player's global rank for a stat (PitPal positions + PitPanda page binary-search fallback) + all tracked ranks | value only ❌ rank |
 | `GET /api/items?q=&type=sword|bow|pants|other&tier=3&limit=60` | cached item search | ❌ |
@@ -505,7 +516,8 @@ Implemented by `server.py` and `worker/api.js` (same response shapes); `static-a
 
 ## Privacy & security
 
-- **Browser storage:** only `pt_*` keys in localStorage (display mode, seed tools, home leaderboard choices, favorites, recent players, prefs-enabled flag). Settings discloses them, lets you turn storage off (deletes values) or clear them. Footer links to Settings.
+- **Browser storage:** only `pt_*` keys in localStorage (display mode, selected game `pt_game`, seed tools, home leaderboard choices, favorites, recent players, Quakecraft watchlist/recents/snapshots `pt_quake_watch`/`pt_quake_recent`/`pt_quake_snaps`, optional browser-only Hypixel key `pt_hypixel_key`, prefs-enabled flag). Settings discloses them, lets you turn storage off (deletes values), clear them, or remove the browser-only Hypixel key. Footer links to Settings.
+- **Browser-only Hypixel key (`pt_hypixel_key`)** is used only on the static GitHub Pages version for Quakecraft: it stays in that browser, is sent only to `api.hypixel.net`, and can be cleared in Settings.
 - **Setup page tokens:** memory-only, never stored/sent to our servers; only sent to `api.github.com` / `api.cloudflare.com` on button click. Reload clears them.
 - **Render deploy hook URL** is a write-only trigger secret: keep it in GitHub Actions secrets, not in code. If leaked, regenerate it in Render → Settings → Deploy → Deploy Hook → Regenerate, then update the secret (`gh secret set RENDER_DEPLOY_HOOK` or `#/setup`).
 - **Hypixel key** (Python server): stored in `data/config.json` or env var; only sent to `api.hypixel.net`. Never commit `data/config.json`, `data/pitpanda.db`, `data/skins/` (all gitignored).

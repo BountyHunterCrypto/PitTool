@@ -30,6 +30,7 @@ const STAT_LABELS = {
 
 const SEARCH_PAGES = [
   { title: 'Home', href: '#/', desc: 'Search players, recent lookups, top killers and item activity.' },
+  { title: 'Quakecraft', href: '#/quake', desc: 'Quakecraft tracker: all Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus tracked snapshot history.' },
   { title: 'Leaderboards', href: '#/leaderboard', desc: 'Local-cache and global top-100 leaderboards across 47 stats.' },
   { title: 'Item Search', href: '#/items', desc: 'Search cached mystic items by enchant, name, nonce or owner.' },
   { title: 'Item Tracking', href: '#/tracking', desc: 'First sightings, ownership changes and item modifications.' },
@@ -63,9 +64,10 @@ async function apiInfo(env) {
     players = Number((p && p.c) || 0);
     items = Number((i && i.c) || 0);
   } catch (e) { /* DB not ready yet */ }
+  const hypixelKey = String(env.HYPIXEL_API_KEY || '').trim();
   return {
     success: true,
-    hasKey: false,
+    hasKey: !!hypixelKey,
     demo: false,
     demoPlayers: 0,
     cachedPlayers: players,
@@ -73,7 +75,8 @@ async function apiInfo(env) {
     static: false,
     serverless: true,
     runtime: 'cloudflare-worker',
-    sources: { hypixel: false, pitpanda: true, mojang: true, skins: true },
+    quake: { hasKey: !!hypixelKey, demo: false },
+    sources: { hypixel: !!hypixelKey, pitpanda: true, mojang: true, skins: true },
     avatarProviders: [],
     skinProviders: ['pitpal.rocks', 'mc-heads.net', 'minotar.net', 'crafatar.com', 'crafty.gg', 'mineskin.eu', 'minecraftapi.net', 'mcprofiles.me', 'names.amplitudes.me', 'mojang'],
   };
@@ -141,6 +144,69 @@ async function apiPlayer(env, ident) {
     error: (fetchErr && fetchErr.message) ? fetchErr.message
       : "Player '" + ident + "' was not found in PitPanda's public cache.",
   };
+}
+
+/* ---------------- /api/quake and /api/quake/<ident> ---------------- */
+
+async function apiQuake(env, ident) {
+  const db = env.DB;
+  ident = String(ident || '').trim();
+  if (!ident) {
+    let recent = [];
+    try { recent = await DB.recentQuakePlayers(db, 12); } catch (e) { /* table may not exist yet */ }
+    return { success: true, recent, demo: false, demoPlayers: [] };
+  }
+  const key = String(env.HYPIXEL_API_KEY || '').trim();
+  if (!key) {
+    return {
+      success: false, needsKey: true,
+      error: "Quakecraft stats come from the Hypixel API. Set the HYPIXEL_API_KEY secret on this Worker (wrangler secret put HYPIXEL_API_KEY) - or open the local server / Render and add a key in Settings.",
+    };
+  }
+  try {
+    const uuid = await resolveUuid(ident);
+    const resp = await fetchJson('https://api.hypixel.net/v2/player?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 20000);
+    if (!resp || !resp.success) throw new Error((resp && resp.cause) || 'Hypixel API request failed.');
+    const player = resp.player;
+    if (!player) throw new Error('Player not found on Hypixel.');
+    let status = null;
+    try { status = await fetchJson('https://api.hypixel.net/v2/status?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 10000); } catch (e) { status = null; }
+    const rawStats = player.stats && player.stats.Quake;
+    const stats = rawStats && typeof rawStats === 'object' ? rawStats : {};
+    const session = (status && status.session) || {};
+    const now = Date.now();
+    const data = {
+      uuid: player.uuid ? dashUuid(player.uuid) : uuid,
+      name: player.displayname || ident,
+      displayname: player.displayname || ident,
+      formattedName: player.displayname || ident,
+      rank: player.newPackageRank || player.packageRank || player.rank || '',
+      online: !!session.online,
+      gameType: session.gameType || '',
+      lastLogin: player.lastLogin,
+      lastLogout: player.lastLogout,
+      mostRecentGameType: player.mostRecentGameType,
+      networkExp: player.networkExp,
+      achievementPoints: player.achievementPoints,
+      karma: player.karma,
+      stats,
+      hasPlayed: Object.keys(stats).length > 0,
+      source: 'hypixel',
+      sources: ['hypixel', 'mojang'],
+      updatedAt: now,
+    };
+    try { await DB.saveQuakeSnapshot(db, data.uuid, data.name, stats, now); } catch (e) { /* keep lookup working */ }
+    let history = [];
+    try { history = await DB.getQuakeHistory(db, data.uuid); } catch (e) { history = []; }
+    return { success: true, data, history };
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    let error = msg;
+    if (msg.indexOf('HTTP 403') !== -1) error = 'Hypixel API rejected the key (403). Check the HYPIXEL_API_KEY secret on this Worker.';
+    else if (msg.indexOf('HTTP 429') !== -1) error = 'Hypixel API rate limit reached (429). Wait a moment and try again.';
+    else if (/Could not resolve player/i.test(msg)) error = 'Could not find a Minecraft account named ' + ident + '.';
+    return { success: false, error };
+  }
 }
 
 /* ---------------- leaderboards ---------------- */
@@ -1154,6 +1220,12 @@ export async function handleApi(request, env, url) {
   }
 
   if (path === '/api/info') return json(await apiInfo(env));
+
+  if (path === '/api/quake') return json(await apiQuake(env, ''));
+  if (path.startsWith('/api/quake/')) {
+    const ident = decodeURIComponent(path.slice('/api/quake/'.length)).trim();
+    return json(await apiQuake(env, ident));
+  }
 
   if (path.startsWith('/api/player/')) {
     const ident = decodeURIComponent(path.slice('/api/player/'.length)).trim();

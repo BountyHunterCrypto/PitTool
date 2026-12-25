@@ -821,6 +821,15 @@ SCHEMA_SQL = """
                 data TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_snapshots_uuid ON snapshots(uuid);
+            CREATE TABLE IF NOT EXISTS quake_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uuid TEXT NOT NULL,
+                name TEXT,
+                ts INTEGER NOT NULL,
+                data TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_quake_snapshots_uuid ON quake_snapshots(uuid);
+            CREATE INDEX IF NOT EXISTS idx_quake_snapshots_ts ON quake_snapshots(ts);
             CREATE TABLE IF NOT EXISTS item_events (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 nonce TEXT NOT NULL,
@@ -1133,6 +1142,136 @@ def get_history(conn, uuid: str) -> list[dict]:
         except Exception:
             pass
     return out
+
+
+# ---------------------------------------------------------------------------
+# Quakecraft (Hypixel game QUAKECRAFT -> stats.Quake): every stat + snapshots
+# ---------------------------------------------------------------------------
+
+def quake_numeric_stats(stats: dict) -> dict:
+    """Only numeric fields (booleans are not stats we can take deltas of)."""
+    out = {}
+    for k, v in (stats or {}).items():
+        if isinstance(v, bool):
+            continue
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            out[k] = v
+    return out
+
+
+def make_quake_snapshot(stats: dict, ts: int) -> dict:
+    return {"ts": ts, "stats": quake_numeric_stats(stats)}
+
+
+def save_quake_snapshot(conn, uuid: str, name: str, stats: dict, ts: int | None = None):
+    ts = ts or int(time.time() * 1000)
+    snap = make_quake_snapshot(stats, ts)
+    conn.execute(
+        "INSERT INTO quake_snapshots (uuid, name, ts, data) VALUES (?, ?, ?, ?)",
+        (uuid, name or "", ts, json.dumps(snap, ensure_ascii=False)),
+    )
+    conn.execute(
+        """DELETE FROM quake_snapshots WHERE uuid = ? AND id NOT IN (
+               SELECT id FROM quake_snapshots WHERE uuid = ? ORDER BY ts DESC, id DESC LIMIT 120)""",
+        (uuid, uuid),
+    )
+
+
+def get_quake_history(conn, uuid: str) -> list[dict]:
+    out = []
+    for r in conn.execute("SELECT data FROM quake_snapshots WHERE uuid = ? ORDER BY ts ASC, id ASC", (uuid,)):
+        try:
+            out.append(json.loads(r["data"]))
+        except Exception:
+            pass
+    return out
+
+
+def recent_quake_players(conn, limit: int = 12) -> list[dict]:
+    rows = conn.execute(
+        """SELECT q.uuid, q.name, q.ts FROM quake_snapshots q
+           JOIN (SELECT uuid, MAX(ts) AS mts FROM quake_snapshots GROUP BY uuid) m
+             ON q.uuid = m.uuid AND q.ts = m.mts
+           GROUP BY q.uuid ORDER BY q.ts DESC LIMIT ?""",
+        (max(1, min(50, int(limit))),),
+    ).fetchall()
+    return [{"uuid": r["uuid"], "name": r["name"] or "?", "ts": r["ts"]} for r in rows]
+
+
+def fetch_quake_player(ident: str, api_key: str) -> dict:
+    uuid = resolve_uuid(ident)
+    player_resp = hypixel_get(f"/v2/player?uuid={urllib.parse.quote(uuid)}", api_key)
+    if not player_resp.get("success"):
+        raise RuntimeError(str(player_resp.get("cause") or "Hypixel API request failed."))
+    player = player_resp.get("player")
+    if not player:
+        raise RuntimeError("Player not found on Hypixel.")
+    try:
+        status = hypixel_get(f"/v2/status?uuid={urllib.parse.quote(uuid)}", api_key)
+    except Exception:
+        status = None
+    raw_stats = (player.get("stats") or {}).get("Quake")
+    stats = raw_stats if isinstance(raw_stats, dict) else {}
+    session = (status or {}).get("session") or {}
+    now = int(time.time() * 1000)
+    return {
+        "uuid": dash_uuid(player.get("uuid")) if player.get("uuid") else uuid,
+        "name": player.get("displayname") or ident,
+        "displayname": player.get("displayname") or ident,
+        "formattedName": player.get("displayname") or ident,
+        "rank": player.get("newPackageRank") or player.get("packageRank") or player.get("rank") or "",
+        "online": bool(session.get("online")),
+        "gameType": session.get("gameType") or "",
+        "lastLogin": player.get("lastLogin"),
+        "lastLogout": player.get("lastLogout"),
+        "mostRecentGameType": player.get("mostRecentGameType"),
+        "networkExp": player.get("networkExp"),
+        "achievementPoints": player.get("achievementPoints"),
+        "karma": player.get("karma"),
+        "stats": stats,
+        "hasPlayed": bool(stats),
+        "source": "hypixel",
+        "sources": ["hypixel", "mojang"],
+        "updatedAt": now,
+    }
+
+
+def api_quake(ident: str = "", refresh: bool = False) -> dict:
+    """All Quakecraft stats for a player (Hypixel API key) + tracked snapshot history."""
+    ident = (ident or "").strip()
+    now = int(time.time() * 1000)
+    if not ident:
+        with db_connect() as conn:
+            recent = recent_quake_players(conn)
+        return {
+            "success": True, "recent": recent, "demo": DEMO_MODE,
+            "demoPlayers": [p["name"] for p in demo_quake_players()] if DEMO_MODE else [],
+        }
+    if DEMO_MODE:
+        demo = demo_quake_player(ident)
+        if demo:
+            with db_connect() as conn:
+                if refresh:
+                    save_quake_snapshot(conn, demo["uuid"], demo["name"], demo["stats"], now)
+                    conn.commit()
+                history = get_quake_history(conn, demo["uuid"])
+            return {"success": True, "data": demo, "history": history}
+        return {"success": False, "error": "Demo mode: Quakecraft demo players are " + ", ".join(p["name"] for p in demo_quake_players()) + "."}
+    api_key = get_api_key()
+    if not api_key:
+        return {
+            "success": False, "needsKey": True,
+            "error": "Quakecraft stats come from the Hypixel API and need a free API key. Add one in Settings (or set HYPIXEL_API_KEY on the server).",
+        }
+    try:
+        data = fetch_quake_player(ident, api_key)
+    except (RuntimeError, LookupError) as exc:
+        return {"success": False, "error": str(exc)}
+    with db_connect() as conn:
+        save_quake_snapshot(conn, data["uuid"], data["name"], data["stats"], now)
+        conn.commit()
+        history = get_quake_history(conn, data["uuid"])
+    return {"success": True, "data": data, "history": history}
 
 
 POSITION_STATS = [
@@ -2082,6 +2221,142 @@ def demo_players() -> list[dict]:
     return [p1, p2, p3]
 
 
+def _demo_quake_stats(base: dict) -> dict:
+    """A full Quakecraft stats.Quake object (all fields the Hypixel API exposes)."""
+    s = {
+        "coins": 0, "wins": 0, "kills": 0, "deaths": 0, "killstreaks": 0, "kills_dm": 0,
+        "distance_travelled": 0, "shots_fired": 0, "headshots": 0,
+        "wins_teams": 0, "kills_teams": 0, "deaths_teams": 0, "killstreaks_teams": 0,
+        "kills_dm_teams": 0, "distance_travelled_teams": 0, "shots_fired_teams": 0, "headshots_teams": 0,
+        "wins_solo_tourney": 0, "kills_solo_tourney": 0, "deaths_solo_tourney": 0,
+        "killstreaks_solo_tourney": 0, "distance_travelled_solo_tourney": 0,
+        "shots_fired_solo_tourney": 0, "headshots_solo_tourney": 0,
+        "kills_timeattack": 0, "highest_killstreak": 0,
+        "kills_since_update_feb_2017": 0, "kills_since_update_feb_2017_teams": 0,
+        "weekly_kills_a": 0, "weekly_kills_b": 0, "monthly_kills_a": 0, "monthly_kills_b": 0,
+        "dash_power": 0, "dash_cooldown": 0,
+        "barrel": "Standard", "case": "Standard", "killsound": "Standard", "muzzle": "Standard",
+        "sight": "Standard", "trigger": "Standard", "beam": "Standard", "hat": "None",
+        "armor": "Standard", "boots": "Standard", "leggings": "Standard",
+        "selectedKillPrefix": "Standard", "packages": ["sight.standard", "muzzle.standard"],
+        "instantRespawn": False, "showKillPrefix": True, "compass_selected": True,
+        "enable_sound": True, "showDashCooldown": True, "alternativeGunCooldownIndicator": False,
+        "messageYour Deaths": True, "messageYour Kills": True, "messageCoin Messages": True,
+        "messageOthers' Kills/deaths": True, "messageKillstreaks": True,
+        "messageMulti-kills": True, "messagePowerup Collections": True,
+        "votes_Apex": 0, "votes_Apex II": 0, "votes_Ascended": 0, "votes_Belmorn": 0,
+        "votes_Cold_War": 0, "votes_Demonic": 0, "votes_Depths": 0, "votes_DigSite": 0,
+        "votes_DigSite2": 0, "votes_Fryst": 0, "votes_Lost_World": 0, "votes_Martian": 0,
+        "votes_Reactor": 0, "votes_Sero": 0,
+    }
+    s.update(base)
+    return s
+
+
+def demo_quake_players() -> list[dict]:
+    now = int(time.time() * 1000)
+    rows = [
+        {
+            "uuid": "11111111-1111-4111-8111-111111111111", "name": "PitPandaFan", "rank": "MVP_PLUS",
+            "stats": {
+                "coins": 185420, "wins": 128, "kills": 4210, "deaths": 1180, "killstreaks": 310,
+                "kills_dm": 512, "distance_travelled": 1240800, "shots_fired": 8450, "headshots": 1650,
+                "wins_teams": 64, "kills_teams": 2140, "deaths_teams": 720, "killstreaks_teams": 180,
+                "kills_dm_teams": 240, "distance_travelled_teams": 620000, "shots_fired_teams": 4300,
+                "headshots_teams": 820, "wins_solo_tourney": 12, "kills_solo_tourney": 340,
+                "deaths_solo_tourney": 95, "killstreaks_solo_tourney": 22,
+                "distance_travelled_solo_tourney": 90000, "shots_fired_solo_tourney": 700,
+                "headshots_solo_tourney": 120, "kills_timeattack": 45, "highest_killstreak": 18,
+                "kills_since_update_feb_2017": 3800, "kills_since_update_feb_2017_teams": 1900,
+                "weekly_kills_a": 120, "weekly_kills_b": 30, "monthly_kills_a": 450, "monthly_kills_b": 90,
+                "dash_power": 3, "dash_cooldown": 2,
+                "barrel": "Reinforced", "case": "Crate", "killsound": "Ding", "muzzle": "Flaming",
+                "sight": "Dot", "trigger": "Rapid", "beam": "Red", "hat": "Top Hat",
+                "armor": "Diamond", "boots": "Diamond", "leggings": "Diamond",
+                "selectedKillPrefix": "§c[Quake]", "packages": ["sight.dot", "muzzle.flaming", "hat.tophat"],
+                "instantRespawn": True, "showKillPrefix": True, "compass_selected": True,
+                "enable_sound": True, "showDashCooldown": True, "alternativeGunCooldownIndicator": False,
+                "votes_Apex": 40, "votes_Apex II": 18, "votes_Ascended": 25, "votes_Belmorn": 9,
+                "votes_Cold_War": 31, "votes_Demonic": 12, "votes_Depths": 17, "votes_DigSite": 22,
+                "votes_DigSite2": 8, "votes_Fryst": 14, "votes_Lost_World": 11, "votes_Martian": 6,
+                "votes_Reactor": 19, "votes_Sero": 15,
+            },
+        },
+        {
+            "uuid": "22222222-2222-4222-8222-222222222222", "name": "DemoKnight", "rank": "MVP",
+            "stats": {
+                "coins": 42180, "wins": 34, "kills": 980, "deaths": 410, "killstreaks": 74,
+                "kills_dm": 96, "distance_travelled": 318000, "shots_fired": 2410, "headshots": 310,
+                "wins_teams": 21, "kills_teams": 640, "deaths_teams": 280, "killstreaks_teams": 48,
+                "kills_dm_teams": 55, "distance_travelled_teams": 190000, "shots_fired_teams": 1480,
+                "headshots_teams": 190, "wins_solo_tourney": 2, "kills_solo_tourney": 48,
+                "deaths_solo_tourney": 22, "killstreaks_solo_tourney": 5,
+                "distance_travelled_solo_tourney": 14000, "shots_fired_solo_tourney": 120,
+                "headshots_solo_tourney": 18, "kills_timeattack": 11, "highest_killstreak": 9,
+                "kills_since_update_feb_2017": 850, "kills_since_update_feb_2017_teams": 560,
+                "weekly_kills_a": 26, "weekly_kills_b": 4, "monthly_kills_a": 110, "monthly_kills_b": 21,
+                "dash_power": 1, "dash_cooldown": 1,
+                "barrel": "Standard", "case": "Standard", "killsound": "Standard", "muzzle": "Standard",
+                "sight": "Cross", "trigger": "Standard", "beam": "Blue", "hat": "None",
+                "armor": "Iron", "boots": "Iron", "leggings": "Iron",
+                "selectedKillPrefix": "Standard", "packages": ["sight.cross"],
+                "instantRespawn": False, "showKillPrefix": False, "compass_selected": True,
+                "enable_sound": True, "showDashCooldown": False, "alternativeGunCooldownIndicator": True,
+                "votes_Apex": 12, "votes_Apex II": 3, "votes_Ascended": 5, "votes_Belmorn": 2,
+                "votes_Cold_War": 9, "votes_Demonic": 4, "votes_Depths": 6, "votes_DigSite": 7,
+                "votes_DigSite2": 1, "votes_Fryst": 3, "votes_Lost_World": 2, "votes_Martian": 1,
+                "votes_Reactor": 4, "votes_Sero": 5,
+            },
+        },
+        {
+            "uuid": "33333333-3333-4333-8333-333333333333", "name": "MysticCollector", "rank": "MVP_PLUS",
+            "stats": {
+                "coins": 712340, "wins": 412, "kills": 15840, "deaths": 3920, "killstreaks": 1120,
+                "kills_dm": 1850, "distance_travelled": 5240000, "shots_fired": 31200, "headshots": 6480,
+                "wins_teams": 188, "kills_teams": 7210, "deaths_teams": 2140, "killstreaks_teams": 610,
+                "kills_dm_teams": 880, "distance_travelled_teams": 2480000, "shots_fired_teams": 15200,
+                "headshots_teams": 2910, "wins_solo_tourney": 44, "kills_solo_tourney": 1280,
+                "deaths_solo_tourney": 310, "killstreaks_solo_tourney": 88,
+                "distance_travelled_solo_tourney": 380000, "shots_fired_solo_tourney": 2600,
+                "headshots_solo_tourney": 510, "kills_timeattack": 188, "highest_killstreak": 34,
+                "kills_since_update_feb_2017": 14200, "kills_since_update_feb_2017_teams": 6800,
+                "weekly_kills_a": 310, "weekly_kills_b": 72, "monthly_kills_a": 1280, "monthly_kills_b": 260,
+                "dash_power": 5, "dash_cooldown": 4,
+                "barrel": "Golden", "case": "Golden", "killsound": "Bell", "muzzle": "Golden",
+                "sight": "Star", "trigger": "Golden", "beam": "Gold", "hat": "Crown",
+                "armor": "Golden", "boots": "Golden", "leggings": "Golden",
+                "selectedKillPrefix": "§6[Collector]", "packages": ["sight.star", "muzzle.golden", "hat.crown", "beam.gold"],
+                "instantRespawn": True, "showKillPrefix": True, "compass_selected": True,
+                "enable_sound": True, "showDashCooldown": True, "alternativeGunCooldownIndicator": False,
+                "votes_Apex": 140, "votes_Apex II": 62, "votes_Ascended": 88, "votes_Belmorn": 35,
+                "votes_Cold_War": 104, "votes_Demonic": 44, "votes_Depths": 58, "votes_DigSite": 77,
+                "votes_DigSite2": 29, "votes_Fryst": 48, "votes_Lost_World": 39, "votes_Martian": 22,
+                "votes_Reactor": 66, "votes_Sero": 51,
+            },
+        },
+    ]
+    out = []
+    for row in rows:
+        stats = _demo_quake_stats(row["stats"])
+        out.append({
+            "uuid": row["uuid"], "name": row["name"], "displayname": row["name"],
+            "formattedName": row["name"], "rank": row["rank"], "online": False, "gameType": "",
+            "lastLogin": now - 5 * 3600_000, "lastLogout": now - 4 * 3600_000,
+            "mostRecentGameType": "QUAKECRAFT", "networkExp": 4820000, "achievementPoints": 2450,
+            "karma": 128000, "stats": stats, "hasPlayed": True, "isDemo": True,
+            "source": "demo", "sources": ["demo"], "updatedAt": now,
+        })
+    return out
+
+
+def demo_quake_player(ident: str) -> dict | None:
+    key = (ident or "").strip().lower()
+    for p in demo_quake_players():
+        if key in (p["name"].lower(), p["uuid"].lower(), p["uuid"].replace("-", "")):
+            return p
+    return None
+
+
 def seed_demo(conn):
     now = int(time.time() * 1000)
     players = demo_players()
@@ -2094,6 +2369,11 @@ def seed_demo(conn):
                 "INSERT INTO snapshots (uuid, ts, data) VALUES (?, ?, ?)",
                 (data["uuid"], snap["ts"], json.dumps(snap)),
             )
+    for qp in demo_quake_players():
+        conn.execute("DELETE FROM quake_snapshots WHERE uuid = ?", (qp["uuid"],))
+        for factor, ago in ((0.82, 4 * 86400_000), (0.90, 3 * 86400_000), (0.96, 86400_000), (1.0, 0)):
+            scaled = {k: (round(v * factor) if isinstance(v, int) else v) for k, v in qp["stats"].items()}
+            save_quake_snapshot(conn, qp["uuid"], qp["name"], scaled, now - ago)
     seed_demo_events(conn, players, now)
     seed_demo_presence(conn, players, now)
     conn.commit()
@@ -3602,6 +3882,7 @@ STAT_LABELS_SERVER = {
 
 SEARCH_PAGES = [
     {"title": "Home", "href": "#/", "desc": "Search players, recent lookups, top killers and item activity."},
+    {"title": "Quakecraft", "href": "#/quake", "desc": "Quakecraft tracker: ALL Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus snapshot tracking over time."},
     {"title": "Leaderboards", "href": "#/leaderboard", "desc": "Local-cache and global top-100 leaderboards across 47 stats."},
     {"title": "Item Search", "href": "#/items", "desc": "Search cached mystic items by enchant, name, nonce or owner."},
     {"title": "Item Tracking", "href": "#/tracking", "desc": "First sightings, ownership changes and item modifications."},
@@ -4585,6 +4866,7 @@ def api_info() -> dict:
         "demoPlayers": demo,
         "cachedPlayers": players,
         "itemCount": items,
+        "quake": {"hasKey": bool(get_api_key()), "demo": DEMO_MODE},
         "sources": {
             "hypixel": bool(get_api_key()),
             "pitpanda": True,
@@ -5230,6 +5512,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(204, b"", "image/x-icon")
             elif path == "/api/info":
                 self._json(200, api_info())
+            elif path == "/api/quake":
+                self._json(200, api_quake(""))
+            elif path.startswith("/api/quake/"):
+                ident = urllib.parse.unquote(path[len("/api/quake/"):]).strip()
+                refresh = (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
+                self._json(200, api_quake(ident, refresh=refresh))
             elif path.startswith("/api/player/"):
                 ident = urllib.parse.unquote(path[len("/api/player/"):]).strip()
                 refresh = (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
@@ -5764,6 +6052,31 @@ def run_tests() -> int:
     eq(pr2["sessions"][0]["ongoing"], True)
     eq(pr2["lastOnline"], 6500)
     pconn.close()
+
+    # Quakecraft: numeric-only snapshots, history + recent + demo stats
+    qconn = sqlite3.connect(":memory:")
+    qconn.row_factory = sqlite3.Row
+    qconn.executescript(SCHEMA_SQL)
+    qu = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
+    qstats = {"kills": 10, "deaths": 4, "wins": 2, "headshots": 3, "coins": 100, "barrel": "Standard", "instantRespawn": True, "packages": ["a.b"]}
+    qsnap = make_quake_snapshot(qstats, 1000)
+    eq(qsnap["stats"], {"kills": 10, "deaths": 4, "wins": 2, "headshots": 3, "coins": 100})
+    save_quake_snapshot(qconn, qu, "QuakeTester", qstats, 1000)
+    save_quake_snapshot(qconn, qu, "QuakeTester", dict(qstats, kills=15, wins=3, coins=160), 2000)
+    qh = get_quake_history(qconn, qu)
+    eq(len(qh), 2)
+    eq(qh[0]["ts"], 1000)
+    eq(qh[1]["stats"]["kills"], 15)
+    eq(qh[1]["stats"]["wins"], 3)
+    qr = recent_quake_players(qconn)
+    eq(len(qr), 1)
+    eq(qr[0]["uuid"], qu)
+    eq(qr[0]["name"], "QuakeTester")
+    dq = demo_quake_player("PitPandaFan")
+    assert dq and dq["stats"]["kills"] > 0 and dq["stats"]["wins_teams"] > 0
+    assert demo_quake_player(dq["uuid"]) is not None
+    assert demo_quake_player("nobody-here") is None
+    qconn.close()
 
     print(f"{passed} tests passed")
     return 0

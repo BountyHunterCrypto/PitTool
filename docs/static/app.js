@@ -24,7 +24,11 @@
     avatarChains: {},
     avatarSeq: 0,
     displayMode: 'names',
-    cardModes: {}
+    cardModes: {},
+    game: 'pit',
+    quake: null,
+    quakeHistory: [],
+    quakeStat: 'kills'
   };
   function prefsEnabled() {
     try { return localStorage.getItem('pt_prefs_enabled') !== '0'; } catch (e) { return true; }
@@ -55,6 +59,60 @@
     const saved = prefsEnabled() ? localStorage.getItem('pt_display_mode') : null;
     state.displayMode = (saved === 'names' || saved === 'tags' || saved === 'obf') ? saved : 'names';
   } catch (e) { /* ignore */ }
+  try {
+    const savedGame = prefsEnabled() ? localStorage.getItem('pt_game') : null;
+    state.game = savedGame === 'quake' ? 'quake' : 'pit';
+  } catch (e) { state.game = 'pit'; }
+
+  /* ---------- Game choice (Pit / Quakecraft) + browser-only Hypixel key for static Quakecraft ---------- */
+  function setGame(game) {
+    state.game = game === 'quake' ? 'quake' : 'pit';
+    prefSet('pt_game', state.game);
+    const sel = $('#gameSelect');
+    if (sel) sel.value = state.game;
+    const inp = $('#searchInput');
+    if (inp) inp.setAttribute('placeholder', state.game === 'quake' ? 'Search Quakecraft players.  ( / )' : 'Search anything.  ( / )');
+  }
+  function browserHypixelKey() {
+    try { return String(localStorage.getItem('pt_hypixel_key') || window.__ptHypixelKey || '').trim(); }
+    catch (e) { return String(window.__ptHypixelKey || '').trim(); }
+  }
+  function saveBrowserHypixelKey(key) {
+    key = String(key || '').trim();
+    window.__ptHypixelKey = key;
+    if (!prefsEnabled()) return;
+    try {
+      if (key) localStorage.setItem('pt_hypixel_key', key);
+      else localStorage.removeItem('pt_hypixel_key');
+    } catch (e) { /* ignore */ }
+  }
+  function quakeRecentList() {
+    try {
+      const list = JSON.parse(prefGet('pt_quake_recent', '[]'));
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+  function recordQuakeRecent(p) {
+    if (!p || !p.uuid) return;
+    const list = quakeRecentList().filter((x) => x.uuid !== p.uuid);
+    list.unshift({ uuid: p.uuid, name: p.name || '?', ts: Date.now() });
+    prefSet('pt_quake_recent', JSON.stringify(list.slice(0, 20)));
+  }
+  function quakeWatchList() {
+    try {
+      const list = JSON.parse(prefGet('pt_quake_watch', '[]'));
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+  function isQuakeWatched(uuid) { return quakeWatchList().some((x) => x.uuid === uuid); }
+  function toggleQuakeWatch(p) {
+    if (!p || !p.uuid) return false;
+    let list = quakeWatchList();
+    if (list.some((x) => x.uuid === p.uuid)) list = list.filter((x) => x.uuid !== p.uuid);
+    else { list.unshift({ uuid: p.uuid, name: p.name || '?' }); list = list.slice(0, 50); }
+    prefSet('pt_quake_watch', JSON.stringify(list));
+    return list.some((x) => x.uuid === p.uuid);
+  }
 
   const DISPLAY_MODES = ['names', 'tags', 'obf'];
   const MODE_LABELS = { names: 'Names', tags: 'Tags', obf: 'Obscure' };
@@ -887,6 +945,482 @@
       '<div class="muted small" style="margin-top:8px">Ranked against players cached on this server.</div></div>';
   }
 
+  /* ---------------- Quakecraft (Hypixel game QUAKECRAFT -> stats.Quake) ---------------- */
+
+  const QUAKE_LABELS = {
+    coins: 'Coins',
+    wins: 'Solo Wins', kills: 'Solo Kills', deaths: 'Solo Deaths', killstreaks: 'Solo Killstreaks',
+    kills_dm: 'Solo Deathmatch Kills', distance_travelled: 'Solo Distance Travelled', shots_fired: 'Solo Shots Fired', headshots: 'Solo Headshots',
+    wins_teams: 'Teams Wins', kills_teams: 'Teams Kills', deaths_teams: 'Teams Deaths', killstreaks_teams: 'Teams Killstreaks',
+    kills_dm_teams: 'Teams Deathmatch Kills', distance_travelled_teams: 'Teams Distance Travelled', shots_fired_teams: 'Teams Shots Fired', headshots_teams: 'Teams Headshots',
+    wins_solo_tourney: 'Tournament Wins', kills_solo_tourney: 'Tournament Kills', deaths_solo_tourney: 'Tournament Deaths',
+    killstreaks_solo_tourney: 'Tournament Killstreaks', distance_travelled_solo_tourney: 'Tournament Distance Travelled',
+    shots_fired_solo_tourney: 'Tournament Shots Fired', headshots_solo_tourney: 'Tournament Headshots',
+    kills_timeattack: 'Time Attack Kills', highest_killstreak: 'Highest Killstreak',
+    kills_since_update_feb_2017: 'Solo Kills (since Feb 2017 update)', kills_since_update_feb_2017_teams: 'Teams Kills (since Feb 2017 update)',
+    weekly_kills_a: 'Weekly Kills (A)', weekly_kills_b: 'Weekly Kills (B)', monthly_kills_a: 'Monthly Kills (A)', monthly_kills_b: 'Monthly Kills (B)',
+    dash_power: 'Dash Power', dash_cooldown: 'Dash Cooldown',
+    barrel: 'Barrel', case: 'Case', killsound: 'Kill Sound', muzzle: 'Muzzle', sight: 'Sight', trigger: 'Trigger', beam: 'Beam',
+    hat: 'Hat', armor: 'Armor', boots: 'Boots', leggings: 'Leggings', selectedKillPrefix: 'Selected Kill Prefix', packages: 'Owned Packages',
+    instantRespawn: 'Instant Respawn', showKillPrefix: 'Show Kill Prefix', compass_selected: 'Compass Selected', enable_sound: 'Sound Enabled',
+    showDashCooldown: 'Show Dash Cooldown', alternativeGunCooldownIndicator: 'Alternative Gun Cooldown Indicator'
+  };
+  const QUAKE_TEAM_KEYS = ['wins_teams', 'kills_teams', 'deaths_teams', 'killstreaks_teams', 'kills_dm_teams', 'distance_travelled_teams', 'shots_fired_teams', 'headshots_teams'];
+  const QUAKE_TOURNEY_KEYS = ['wins_solo_tourney', 'kills_solo_tourney', 'deaths_solo_tourney', 'killstreaks_solo_tourney', 'distance_travelled_solo_tourney', 'shots_fired_solo_tourney', 'headshots_solo_tourney'];
+  const QUAKE_SOLO_KEYS = ['wins', 'kills', 'deaths', 'killstreaks', 'kills_dm', 'distance_travelled', 'shots_fired', 'headshots'];
+  const QUAKE_COSMETIC_KEYS = ['barrel', 'case', 'killsound', 'muzzle', 'sight', 'trigger', 'beam', 'hat', 'armor', 'boots', 'leggings', 'selectedKillPrefix', 'packages', 'instantRespawn', 'showKillPrefix', 'compass_selected', 'enable_sound', 'showDashCooldown', 'alternativeGunCooldownIndicator', 'dash_power', 'dash_cooldown'];
+  const QUAKE_PRIORITY_KEYS = ['wins', 'kills', 'deaths', 'headshots', 'shots_fired', 'killstreaks', 'highest_killstreak', 'coins', 'wins_teams', 'kills_teams', 'deaths_teams', 'headshots_teams', 'shots_fired_teams', 'wins_solo_tourney', 'kills_solo_tourney', 'deaths_solo_tourney', 'kills_timeattack', 'distance_travelled', 'distance_travelled_teams'];
+
+  function quakeLabel(k) {
+    if (QUAKE_LABELS[k]) return QUAKE_LABELS[k];
+    if (k.indexOf('votes_') === 0) return 'Map votes: ' + k.slice(6).replace(/_/g, ' ');
+    if (k.indexOf('message') === 0) return 'Message: ' + k.slice(7).replace(/([a-z])([A-Z])/g, '$1 $2').replace(/_/g, ' ');
+    return String(k || '').replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  function qnum(stats, k) {
+    const v = Number((stats || {})[k] || 0);
+    return isFinite(v) ? v : 0;
+  }
+  function qdiv(a, b) { return b ? a / b : 0; }
+  function qpct(a, b) { return b ? (a / b) * 100 : 0; }
+
+  function quakeDerived(raw) {
+    const s = raw || {};
+    const n = (k) => qnum(s, k);
+    const solo = { wins: n('wins'), kills: n('kills'), deaths: n('deaths'), killstreaks: n('killstreaks'), headshots: n('headshots'), shots: n('shots_fired'), distance: n('distance_travelled') };
+    const teams = { wins: n('wins_teams'), kills: n('kills_teams'), deaths: n('deaths_teams'), killstreaks: n('killstreaks_teams'), headshots: n('headshots_teams'), shots: n('shots_fired_teams'), distance: n('distance_travelled_teams') };
+    const tourney = { wins: n('wins_solo_tourney'), kills: n('kills_solo_tourney'), deaths: n('deaths_solo_tourney'), killstreaks: n('killstreaks_solo_tourney'), headshots: n('headshots_solo_tourney'), shots: n('shots_fired_solo_tourney'), distance: n('distance_travelled_solo_tourney') };
+    const total = {
+      wins: solo.wins + teams.wins, kills: solo.kills + teams.kills, deaths: solo.deaths + teams.deaths,
+      killstreaks: solo.killstreaks + teams.killstreaks, headshots: solo.headshots + teams.headshots,
+      shots: solo.shots + teams.shots, distance: solo.distance + teams.distance
+    };
+    return {
+      solo, teams, tourney, total,
+      kd: qdiv(total.kills, total.deaths), kdSolo: qdiv(solo.kills, solo.deaths), kdTeams: qdiv(teams.kills, teams.deaths), kdTourney: qdiv(tourney.kills, tourney.deaths),
+      accuracy: qpct(total.kills, total.shots), accuracySolo: qpct(solo.kills, solo.shots), accuracyTeams: qpct(teams.kills, teams.shots), accuracyTourney: qpct(tourney.kills, tourney.shots),
+      headshotPct: qpct(total.headshots, total.kills), headshotPctSolo: qpct(solo.headshots, solo.kills), headshotPctTeams: qpct(teams.headshots, teams.kills),
+      headshotShotPct: qpct(total.headshots, total.shots),
+      coins: n('coins'), highestKillstreak: n('highest_killstreak'), killsTimeattack: n('kills_timeattack'),
+      weeklyKills: n('weekly_kills_a') + n('weekly_kills_b'), monthlyKills: n('monthly_kills_a') + n('monthly_kills_b')
+    };
+  }
+
+  function quakeFmtRaw(key, v) {
+    if (v === null || v === undefined) return '-';
+    if (typeof v === 'boolean') return v ? 'Yes' : 'No';
+    if (Array.isArray(v)) return v.length ? v.join(', ') : '(none)';
+    if (typeof v === 'object') return JSON.stringify(v);
+    if (typeof v === 'number') {
+      if (/distance/.test(key)) return fmtInt(v) + ' blocks';
+      return Number.isInteger(v) ? fmtInt(v) : fmtNum(v);
+    }
+    const s = String(v);
+    return s === '' ? '(not set)' : s;
+  }
+
+  function quakeModeCard(title, raw, suffix, extra) {
+    const f = (k) => qnum(raw, k + suffix);
+    const kills = f('kills'), deaths = f('deaths'), shots = f('shots_fired'), hs = f('headshots');
+    const cells = [
+      ['Wins', fmtInt(f('wins'))],
+      ['Kills', fmtInt(kills)],
+      ['Deaths', fmtInt(deaths)],
+      ['K/D', qdiv(kills, deaths).toFixed(2)],
+      ['Killstreaks', fmtInt(f('killstreaks'))],
+      ['Headshots', fmtInt(hs)],
+      ['Headshot % of kills', qpct(hs, kills).toFixed(1) + '%'],
+      ['Shots Fired', fmtInt(shots)],
+      ['Accuracy', qpct(kills, shots).toFixed(1) + '%'],
+      ['Distance Travelled', fmtInt(f('distance_travelled')) + ' blocks']
+    ];
+    (extra || []).forEach((pair) => cells.push([pair[0], fmtInt(qnum(raw, pair[1]))]));
+    return '<div class="card"><h3>' + esc(title) + '</h3><div class="stat-grid">' +
+      cells.map((pair) => '<div class="stat-cell"><span class="sc-label">' + esc(pair[0]) + '</span><span class="sc-value">' + esc(pair[1]) + '</span></div>').join('') +
+      '</div></div>';
+  }
+
+  function quakeAllStatsHtml(raw) {
+    const stats = raw || {};
+    const used = {};
+    const take = (keys) => keys.filter((k) => Object.prototype.hasOwnProperty.call(stats, k) && !used[k]).map((k) => { used[k] = true; return k; });
+    const allKeys = Object.keys(stats);
+    const groups = [
+      { title: 'Solo stats', keys: take(QUAKE_SOLO_KEYS) },
+      { title: 'Teams stats', keys: take(QUAKE_TEAM_KEYS) },
+      { title: 'Solo Tournament stats', keys: take(QUAKE_TOURNEY_KEYS) },
+      { title: 'Coins, streaks, time attack & weekly/monthly kills', keys: take(['coins', 'highest_killstreak', 'kills_timeattack', 'kills_since_update_feb_2017', 'kills_since_update_feb_2017_teams', 'weekly_kills_a', 'weekly_kills_b', 'monthly_kills_a', 'monthly_kills_b']) },
+      { title: 'Map votes', keys: take(allKeys.filter((k) => k.indexOf('votes_') === 0)) },
+      { title: 'Cosmetics, upgrades & settings', keys: take(QUAKE_COSMETIC_KEYS) },
+      { title: 'Messages', keys: take(allKeys.filter((k) => k.indexOf('message') === 0)) },
+      { title: 'Other raw stats.Quake fields', keys: take(allKeys) }
+    ];
+    const html = groups.filter((g) => g.keys.length).map((g) =>
+      '<div class="stat-group"><h4>' + esc(g.title) + ' <span class="muted small">(' + g.keys.length + ')</span></h4><div class="stat-grid">' +
+      g.keys.map((k) => '<div class="stat-cell"><span class="sc-label" title="Raw key: ' + esc(k) + '">' + esc(quakeLabel(k)) + '</span>' +
+        '<span class="sc-value">' + esc(quakeFmtRaw(k, stats[k])) + '</span></div>').join('') +
+      '</div></div>').join('');
+    if (!html) return '<div class="empty">This player has no stats.Quake fields yet - they have not played Quakecraft.</div>';
+    return html + '<div class="muted small" style="margin-top:10px">Every raw field from Hypixel\'s <code>stats.Quake</code> object is shown above (plus derived stats in the next card).</div>';
+  }
+
+  function quakeDerivedHtml(raw) {
+    const d = quakeDerived(raw);
+    const cells = [
+      ['Overall Wins (Solo + Teams)', fmtInt(d.total.wins)],
+      ['Overall Kills (Solo + Teams)', fmtInt(d.total.kills)],
+      ['Overall Deaths (Solo + Teams)', fmtInt(d.total.deaths)],
+      ['Overall K/D', d.kd.toFixed(2)],
+      ['Solo K/D', d.kdSolo.toFixed(2)],
+      ['Teams K/D', d.kdTeams.toFixed(2)],
+      ['Tournament K/D', d.kdTourney.toFixed(2)],
+      ['Overall Headshots', fmtInt(d.total.headshots)],
+      ['Headshot % of kills', d.headshotPct.toFixed(1) + '%'],
+      ['Headshot % of shots', d.headshotShotPct.toFixed(1) + '%'],
+      ['Overall Accuracy (kills / shots)', d.accuracy.toFixed(1) + '%'],
+      ['Solo Accuracy', d.accuracySolo.toFixed(1) + '%'],
+      ['Teams Accuracy', d.accuracyTeams.toFixed(1) + '%'],
+      ['Tournament Accuracy', d.accuracyTourney.toFixed(1) + '%'],
+      ['Overall Killstreaks', fmtInt(d.total.killstreaks)],
+      ['Highest Killstreak', fmtInt(d.highestKillstreak)],
+      ['Overall Distance Travelled', fmtInt(d.total.distance) + ' blocks'],
+      ['Coins', fmtInt(d.coins)],
+      ['Weekly Kills (A + B)', fmtInt(d.weeklyKills)],
+      ['Monthly Kills (A + B)', fmtInt(d.monthlyKills)],
+      ['Time Attack Kills', fmtInt(d.killsTimeattack)]
+    ];
+    return '<div class="stat-grid">' + cells.map((pair) =>
+      '<div class="stat-cell"><span class="sc-label">' + esc(pair[0]) + '</span><span class="sc-value">' + esc(pair[1]) + '</span></div>').join('') + '</div>';
+  }
+
+  function quakeHistoryStats(history) {
+    return (history || []).map((h) => (h && h.stats) ? h.stats : (h || {}));
+  }
+
+  function quakeTrackingHtml(history, raw) {
+    const hist = quakeHistoryStats(history);
+    const numericNow = {};
+    Object.keys(raw || {}).forEach((k) => { const v = raw[k]; if (typeof v === 'number' && isFinite(v)) numericNow[k] = v; });
+    const keySet = {};
+    Object.keys(numericNow).forEach((k) => { keySet[k] = 1; });
+    hist.forEach((h) => Object.keys(h || {}).forEach((k) => { if (typeof h[k] === 'number' && isFinite(h[k])) keySet[k] = 1; }));
+    let keys = Object.keys(keySet);
+    keys.sort((a, b) => {
+      const ia = QUAKE_PRIORITY_KEYS.indexOf(a), ib = QUAKE_PRIORITY_KEYS.indexOf(b);
+      if (ia !== -1 || ib !== -1) return (ia === -1 ? 999 : ia) - (ib === -1 ? 999 : ib);
+      return quakeLabel(a).localeCompare(quakeLabel(b));
+    });
+    if (!keys.length) return '<div class="empty">No numeric Quakecraft stats to track yet.</div>';
+    let stat = state.quakeStat;
+    if (keys.indexOf(stat) === -1) stat = keys[0];
+    const series = (k) => hist.map((h) => Number((h || {})[k] || 0));
+    const vals = hist.length ? series(stat) : [qnum(numericNow, stat)];
+    const first = vals.length ? vals[0] : 0;
+    const latest = vals.length ? vals[vals.length - 1] : qnum(numericNow, stat);
+    const prev = vals.length > 1 ? vals[vals.length - 2] : null;
+    const delta = latest - first;
+    const lastDelta = prev === null ? null : latest - prev;
+    const sign = (n) => (n > 0 ? '+' : '') + fmtInt(n);
+    const cls = (n) => (n > 0 ? 'up' : n < 0 ? 'down' : 'flat');
+    const options = keys.map((k) => '<option value="' + esc(k) + '"' + (k === stat ? ' selected' : '') + '>' + esc(quakeLabel(k)) + '</option>').join('');
+    const snapRows = hist.length ? hist.map((h, i) => {
+      const st = h || {};
+      const pst = i > 0 ? (hist[i - 1] || {}) : null;
+      const dk = pst ? (Number(st.kills || 0) - Number(pst.kills || 0)) : 0;
+      const dw = pst ? (Number(st.wins || 0) - Number(pst.wins || 0)) : 0;
+      const dh = pst ? (Number(st.headshots || 0) - Number(pst.headshots || 0)) : 0;
+      const dc = pst ? (Number(st.coins || 0) - Number(pst.coins || 0)) : 0;
+      const snapTs = (history[i] && history[i].ts) || null;
+      return '<tr><td>' + (snapTs ? new Date(Number(snapTs)).toLocaleString() : 'snapshot ' + (i + 1)) + '</td>' +
+        '<td>' + fmtInt(st.kills || 0) + (pst ? ' <span class="' + cls(dk) + '">(' + sign(dk) + ')</span>' : '') + '</td>' +
+        '<td>' + fmtInt(st.wins || 0) + (pst ? ' <span class="' + cls(dw) + '">(' + sign(dw) + ')</span>' : '') + '</td>' +
+        '<td>' + fmtInt(st.headshots || 0) + (pst ? ' <span class="' + cls(dh) + '">(' + sign(dh) + ')</span>' : '') + '</td>' +
+        '<td>' + fmtInt(st.coins || 0) + (pst ? ' <span class="' + cls(dc) + '">(' + sign(dc) + ')</span>' : '') + '</td>' +
+        '<td>' + (qdiv(Number(st.kills || 0), Number(st.deaths || 0))).toFixed(2) + '</td></tr>';
+    }).join('') : '';
+    const statRows = keys.map((k) => {
+      const vs = hist.length ? series(k) : [qnum(numericNow, k)];
+      const f = vs.length ? vs[0] : 0;
+      const l = vs.length ? vs[vs.length - 1] : 0;
+      const p = vs.length > 1 ? vs[vs.length - 2] : null;
+      const d = l - f;
+      const ld = p === null ? null : l - p;
+      return '<tr><td>' + esc(quakeLabel(k)) + '</td><td>' + fmtInt(f) + '</td><td>' + fmtInt(l) + '</td>' +
+        '<td class="' + cls(d) + '">' + sign(d) + '</td><td class="' + (ld === null ? 'muted' : cls(ld)) + '">' + (ld === null ? '-' : sign(ld)) + '</td></tr>';
+    }).join('');
+    const prefsNote = (typeof window !== 'undefined' && window.PITTOOL_STATIC && !prefsEnabled())
+      ? '<div class="notice" style="margin-bottom:10px">Browser preferences are off, so snapshots cannot be saved in this browser. Enable them in <a href="#/settings">Settings</a> to keep Quakecraft tracking history.</div>'
+      : '';
+    return prefsNote +
+      '<div class="quake-track-top">' +
+        '<div class="quake-track-pick"><span class="muted small">Track stat:</span> ' +
+          '<select id="quakeStatSelect" data-help="Choose ANY Quakecraft stat to chart over time (every numeric stats.Quake field is tracked).">' + options + '</select>' +
+        '</div>' +
+        '<div class="quake-track-now"><span class="muted small">' + esc(quakeLabel(stat)) + '</span> <b>' + fmtInt(latest) + '</b>' +
+          (prev === null ? '' : ' <span class="' + cls(lastDelta) + '">(' + sign(lastDelta) + ' last)</span>') +
+          ' <span class="muted small">first ' + fmtInt(first) + ' &rarr; change <span class="' + cls(delta) + '">' + sign(delta) + '</span></span>' +
+        '</div>' +
+      '</div>' +
+      sparkline(vals, '#7cc4ff') +
+      '<div class="muted small" style="margin:6px 0 12px">' + hist.length + ' snapshot' + (hist.length === 1 ? '' : 's') + ' stored for this player. Every lookup / Refresh stores a new snapshot (the latest ' + 120 + ' are kept).</div>' +
+      (snapRows ? '<h4>Snapshots</h4><div class="table-wrap"><table class="lb"><thead><tr><th>Time</th><th>Kills</th><th>Wins</th><th>Headshots</th><th>Coins</th><th>K/D</th></tr></thead><tbody>' + snapRows + '</tbody></table></div>' : '<div class="empty">No snapshots saved yet for this player.</div>') +
+      '<h4 style="margin-top:16px">Every Quakecraft stat over time</h4>' +
+      '<div class="table-wrap quake-stat-table"><table class="lb"><thead><tr><th>Stat</th><th>First snapshot</th><th>Latest</th><th>Change</th><th>Last change</th></tr></thead><tbody>' + statRows + '</tbody></table></div>';
+  }
+
+  function quakePlayerCard(p) {
+    const mode = state.displayMode;
+    const av = mode === 'names' ? avatarHtml(p.uuid, 'sm', false, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🆔' : '🕶️') + '</div>';
+    const nm = mode === 'names' ? esc(p.name || '?')
+      : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    return '<a class="player-card" href="#/quake/' + encodeURIComponent(p.uuid || p.name || '') + '">' + av +
+      '<div class="pc-body"><div class="pc-name">' + nm + '</div>' +
+      '<div class="pc-meta">' + (p.ts ? 'last snapshot ' + timeAgo(p.ts) + ' ago' : 'tracked Quakecraft player') + '</div></div></a>';
+  }
+
+  function quakeKeyBoxHtml() {
+    const info = state.info || {};
+    const staticMode = !!info.static || !!window.PITTOOL_STATIC;
+    if (staticMode) {
+      return '<div class="card" style="margin-bottom:14px">' +
+        '<h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
+        '<p class="muted small">Quakecraft stats come from the Hypixel API. Paste a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> - it is stored <b>only in this browser</b> (<code>pt_hypixel_key</code>) and sent only to <code>api.hypixel.net</code>. You can clear it any time in <a href="#/settings">Settings</a>.</p>' +
+        '<form id="quakeKeyForm" class="inline-form" autocomplete="off">' +
+          '<input id="quakeKeyInput" type="password" placeholder="Paste your Hypixel API key" value="' + esc(browserHypixelKey()) + '" data-help="Paste your free Hypixel API key. On the static GitHub Pages version it stays in this browser and is sent only to api.hypixel.net.">' +
+          '<button class="btn" type="submit" data-help="Save the key in this browser and load this player\'s Quakecraft stats.">Save key &amp; load stats</button>' +
+        '</form><div id="quakeKeyMsg"></div>' +
+      '</div>';
+    }
+    if (info.serverless) {
+      return '<div class="card" style="margin-bottom:14px"><h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
+        '<p class="muted small">This Cloudflare Worker has no <code>HYPIXEL_API_KEY</code> secret yet. Set it with <code>wrangler secret put HYPIXEL_API_KEY</code> (or add it in the Cloudflare dashboard) and try again. Pit data still works keylessly from PitPanda.</p></div>';
+    }
+    return '<div class="card" style="margin-bottom:14px"><h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
+      '<p class="muted small">Quakecraft stats come from the Hypixel API. Add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> in Settings, then try again. (Pit data works keylessly from PitPanda.)</p>' +
+      '<p><a class="btn" href="#/settings" data-help="Open Settings to save a Hypixel API key for Quakecraft lookups.">Open Settings</a></p></div>';
+  }
+
+  function wireQuakeKeyForm(app, ident) {
+    const form = $('#quakeKeyForm');
+    if (!form) return;
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      const val = ($('#quakeKeyInput') && $('#quakeKeyInput').value || '').trim();
+      if (!val) { const m = $('#quakeKeyMsg'); if (m) m.innerHTML = '<div class="error">Paste a Hypixel API key first.</div>'; return; }
+      saveBrowserHypixelKey(val);
+      renderQuake(app, ident);
+    };
+  }
+
+  function downloadQuakeJson(p, history) {
+    const payload = { player: p, history: history || [] };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (p.name || 'player') + '-quakecraft.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  async function renderQuake(app, ident) {
+    ident = String(ident || '').trim();
+    if (!state.info) { try { state.info = await api('/api/info'); } catch (e) { /* ignore */ } }
+    if (!ident) {
+      app.innerHTML =
+        '<section class="hero quake-hero">' +
+          '<h1>🔫 <span>Quakecraft</span> tracker</h1>' +
+          '<p>Quakecraft is a Hypixel minigame. Look up any player to see <b>ALL</b> of their Quakecraft stats - solo, teams, solo tournament, headshots, accuracy, killstreaks, distance, coins, map votes, cosmetics and settings - and track every stat over time with snapshots.</p>' +
+          '<form id="quakeForm" class="hero-search" autocomplete="off">' +
+            '<input id="quakeInput" type="text" placeholder="Enter a Minecraft username or UUID." aria-label="Minecraft username or UUID" data-help="Type the player whose Quakecraft stats you want to see and track.">' +
+            '<button class="btn" type="submit" data-help="Look up this player\'s Quakecraft stats (all stats.Quake fields) and save a tracking snapshot.">Search Quakecraft</button>' +
+          '</form>' +
+        '</section>' +
+        '<div id="quakeLanding"><div class="spinner">Loading tracked players.</div></div>';
+      $('#quakeForm').onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#quakeInput').value.trim();
+        if (q) { setGame('quake'); location.hash = '#/quake/' + encodeURIComponent(q); }
+      };
+      let res = { success: false };
+      try { res = await api('/api/quake'); } catch (e) { res = { success: false }; }
+      const recent = (res && res.recent) || [];
+      const localRecent = quakeRecentList();
+      const watch = quakeWatchList();
+      let html = '';
+      if (state.info && state.info.demo) {
+        html += '<div class="notice">Demo mode is on - try the Quakecraft demo players: ' +
+          ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) => '<a href="#/quake/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') +
+          '.</div>';
+      }
+      if (!state.info || (!state.info.hasKey && !state.info.demo && !(state.info.quake && state.info.quake.hasKey))) {
+        html += quakeKeyBoxHtml();
+      }
+      if (watch.length) {
+        html += '<div class="section-head"><h2>⭐ Tracked Quakecraft players</h2><span class="muted small">Saved in this browser (pt_quake_watch) - click to open, or remove below.</span></div>' +
+          '<div class="player-grid">' + watch.map((p) => quakePlayerCard(p) + '').join('') + '</div>' +
+          '<div class="tool-actions" style="margin:6px 0 14px">' + watch.map((p) => '<button class="btn ghost sm quake-unwatch" data-uuid="' + esc(p.uuid) + '" data-help="Remove ' + esc(p.name || 'this player') + ' from your Quakecraft tracked players list.">Remove ' + esc(p.name || p.uuid) + '</button>').join('') + '</div>';
+      }
+      const rec = (recent.length ? recent : localRecent);
+      if (rec.length) {
+        html += '<div class="section-head"><h2>🕘 Recent Quakecraft lookups</h2><span class="muted small">Each lookup stores a snapshot so you can see gains over time.</span></div>' +
+          '<div class="player-grid">' + rec.map(quakePlayerCard).join('') + '</div>';
+      }
+      html += '<div class="card" style="margin-top:16px">' +
+        '<h3>📖 How Quakecraft tracking works</h3>' +
+        '<ul class="source-list">' +
+          '<li><b>ALL stats:</b> every raw field from Hypixel\'s <code>stats.Quake</code> object is shown, grouped into Solo, Teams, Solo Tournament, map votes, cosmetics &amp; settings, plus derived K/D, accuracy, headshot rate and totals.</li>' +
+          '<li><b>Tracking:</b> every lookup (and every press of Refresh) stores a snapshot of all numeric Quakecraft stats. The tracking card shows first vs latest, change since first, last change, a chart for any chosen stat, and a table of every stat over time.</li>' +
+          '<li><b>Where snapshots live:</b> local server / Render = SQLite (<code>quake_snapshots</code>); Cloudflare Worker = D1 (<code>quake_snapshots</code>); static GitHub Pages = this browser\'s localStorage (<code>pt_quake_snaps</code>, with your own Hypixel key kept only in this browser).</li>' +
+          '<li><b>Source:</b> Hypixel API <code>GET /v2/player?uuid=...</code> -> <code>stats.Quake</code> (needs a free Hypixel API key). Pit data remains keyless via PitPanda.</li>' +
+        '</ul>' +
+      '</div>';
+      const el = $('#quakeLanding');
+      if (el) el.innerHTML = html;
+      wireQuakeKeyForm(app, '');
+      $$('.quake-unwatch').forEach((btn) => {
+        btn.onclick = () => {
+          const list = quakeWatchList().filter((x) => x.uuid !== btn.dataset.uuid);
+          prefSet('pt_quake_watch', JSON.stringify(list));
+          renderQuake(app, '');
+        };
+      });
+      return;
+    }
+    const wantRefresh = !!state.refreshNext;
+    state.refreshNext = false;
+    app.innerHTML = '<div class="spinner">Loading Quakecraft stats for ' + esc(ident) + '.</div>';
+    let res;
+    try {
+      res = await api('/api/quake/' + encodeURIComponent(ident) + (wantRefresh ? '?refresh=1' : ''));
+    } catch (err) {
+      res = { success: false, error: 'Could not reach the server: ' + err };
+    }
+    if (!res.success) {
+      app.innerHTML =
+        '<div class="card narrow">' +
+          '<h2>Couldn\'t load Quakecraft stats for ' + esc(ident) + '</h2>' +
+          '<div class="error">' + esc(res.error || 'Unknown error') + '</div>' +
+          (res.needsKey ? quakeKeyBoxHtml() : '') +
+          '<div class="tool-actions" style="margin-top:12px">' +
+            '<button class="btn" id="quakeRetry" data-help="Try loading this player\'s Quakecraft stats again.">Retry</button>' +
+            '<a class="btn ghost" href="#/quake" data-help="Back to the Quakecraft tracker home.">Quakecraft home</a>' +
+            '<a class="btn ghost" href="#/players/' + encodeURIComponent(ident) + '" data-help="Open this player\'s Pit profile instead.">Pit profile</a>' +
+          '</div>' +
+        '</div>';
+      if (res.needsKey) wireQuakeKeyForm(app, ident);
+      const retry = $('#quakeRetry');
+      if (retry) retry.onclick = () => renderQuake(app, ident);
+      return;
+    }
+    state.quake = res.data;
+    state.quakeHistory = res.history || [];
+    recordQuakeRecent(res.data);
+    renderQuakeView(app, res.data, state.quakeHistory);
+  }
+
+  function renderQuakeView(app, p, history) {
+    const raw = p.stats || {};
+    const d = quakeDerived(raw);
+    const gmode = state.displayMode;
+    const nameHtml = gmode === 'names' ? esc(p.formattedName || p.name)
+      : (gmode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    const avatarBlock = gmode === 'names' ? avatarHtml(p.uuid, 'lg', p.isDemo, 96)
+      : '<div class="avatar lg demo">' + (gmode === 'tags' ? '🆔' : '🕶️') + '</div>';
+    const watched = isQuakeWatched(p.uuid);
+    const hist = quakeHistoryStats(history);
+    const firstTs = history && history.length ? history[0].ts : null;
+    const lastTs = history && history.length ? history[history.length - 1].ts : null;
+    const modeCard = (title, suffix, extra) => quakeModeCard(title, raw, suffix, extra);
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card profile-card">' +
+            '<div class="profile-top">' +
+              avatarBlock +
+              '<div>' +
+                '<div class="pname">' + nameHtml + '</div>' +
+                '<div class="pmeta">🔫 Quakecraft' + (p.rank ? ' · ' + esc(String(p.rank).replace(/_/g, ' ')) : '') + '</div>' +
+                '<div class="pmeta gold">🪙 ' + fmtInt(d.coins) + ' coins</div>' +
+                '<div class="pmeta">🏆 ' + fmtInt(d.total.wins) + ' wins · ' + fmtInt(d.total.kills) + ' kills</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="btn-row">' +
+              '<button class="btn ghost sm" id="quakeRefresh" data-help="Fetch fresh Quakecraft stats from Hypixel and store a new tracking snapshot.">↻ Refresh</button>' +
+              '<button class="btn ghost sm" id="quakeWatch" data-help="Add or remove this player from your tracked Quakecraft players list (saved in this browser).">' + (watched ? '★ Tracked' : '☆ Track') + '</button>' +
+              '<button class="btn ghost sm" id="quakeExport" data-help="Download this player\'s Quakecraft stats and snapshot history as a JSON file.">⬇ JSON</button>' +
+              '<a class="btn ghost sm" href="#/players/' + encodeURIComponent(p.uuid) + '" data-help="Open this player\'s Pit profile (PitPanda stats, items, sessions).">🐼 Pit profile</a>' +
+            '</div>' +
+            '<div class="muted small" style="margin-top:10px">Updated ' + timeAgo(p.updatedAt) + ' ago' + (p.isDemo ? ' · demo data' : '') + '</div>' +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>Status &amp; source</h3>' +
+            '<div class="status-line"><span class="dot ' + (p.online ? 'on' : 'off') + '"></span>' + (p.online ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
+            '<div class="kv"><span>Last on Hypixel</span><b>' + ((p.lastLogout || p.lastLogin) ? timeAgo(p.lastLogout || p.lastLogin) + ' ago' : '-') + '</b></div>' +
+            '<div class="kv"><span>Most recent game</span><b>' + esc(p.mostRecentGameType || '-') + '</b></div>' +
+            '<div class="kv"><span>Network level XP</span><b>' + fmtInt(p.networkExp || 0) + '</b></div>' +
+            '<div class="kv"><span>Achievement points</span><b>' + fmtInt(p.achievementPoints || 0) + '</b></div>' +
+            '<div class="kv"><span>Karma</span><b>' + fmtInt(p.karma || 0) + '</b></div>' +
+            '<div class="kv"><span>Source</span><b>' + (p.source === 'hypixel-browser' ? 'Hypixel API (browser key)' : p.source === 'demo' ? 'Demo data' : 'Hypixel API') + '</b></div>' +
+            '<div class="kv"><span>Snapshots stored</span><b>' + hist.length + '</b></div>' +
+            (firstTs ? '<div class="kv"><span>Tracking since</span><b>' + esc(new Date(Number(firstTs)).toLocaleDateString()) + '</b></div>' : '') +
+            (lastTs ? '<div class="kv"><span>Latest snapshot</span><b>' + timeAgo(lastTs) + ' ago</b></div>' : '') +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>Snapshot source</h3>' +
+            '<div class="muted small">' + (p.isDemo ? 'Demo mode seeds 4 snapshots per demo player so the tracking tables are populated.' : 'Every lookup and Refresh stores one snapshot of all numeric Quakecraft stats (latest 120 kept). Re-open this page after playing to see the gains.') + '</div>' +
+          '</div>' +
+        '</aside>' +
+        '<main class="main">' +
+          (p.hasPlayed === false ? '<div class="notice">This player has no <code>stats.Quake</code> data - they have not played Quakecraft yet. All values below are zeros.</div>' : '') +
+          '<div class="stat-strip">' +
+            miniStat('Overall Wins', fmtInt(d.total.wins)) +
+            miniStat('Overall Kills', fmtInt(d.total.kills)) +
+            miniStat('Overall K/D', d.kd.toFixed(2)) +
+            miniStat('Headshots', fmtInt(d.total.headshots)) +
+            miniStat('Headshot %', d.headshotPct.toFixed(1) + '%') +
+            miniStat('Accuracy', d.accuracy.toFixed(1) + '%') +
+            miniStat('Highest Killstreak', fmtInt(d.highestKillstreak)) +
+            miniStat('Coins', fmtInt(d.coins)) +
+          '</div>' +
+          '<div class="quake-modes">' +
+            modeCard('Solo', '', [['Solo Deathmatch Kills', 'kills_dm']]) +
+            modeCard('Teams', '_teams', [['Teams Deathmatch Kills', 'kills_dm_teams']]) +
+            modeCard('Solo Tournament', '_solo_tourney', []) +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>🧮 Derived stats</h3>' +
+            quakeDerivedHtml(raw) +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>📈 Stat tracking — every Quakecraft stat</h3>' +
+            quakeTrackingHtml(history, raw) +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>📊 ALL Quakecraft stats <span class="muted small">(raw stats.Quake)</span></h3>' +
+            quakeAllStatsHtml(raw) +
+          '</div>' +
+        '</main>' +
+      '</div>';
+
+    const refresh = $('#quakeRefresh');
+    if (refresh) refresh.onclick = () => { state.refreshNext = true; renderQuake(app, p.uuid || p.name); };
+    const watch = $('#quakeWatch');
+    if (watch) watch.onclick = () => {
+      const nowWatched = toggleQuakeWatch(p);
+      watch.textContent = nowWatched ? '★ Tracked' : '☆ Track';
+    };
+    const exp = $('#quakeExport');
+    if (exp) exp.onclick = () => downloadQuakeJson(p, history);
+    const sel = $('#quakeStatSelect');
+    if (sel) sel.onchange = () => {
+      state.quakeStat = sel.value;
+      renderQuakeView(app, p, history);
+    };
+  }
+
   /* ---------------- Home ---------------- */
   async function renderHome(app) {
     app.innerHTML =
@@ -898,6 +1432,14 @@
           '<button class="btn" type="submit">Search</button>' +
         '</form>' +
       '</section>' +
+      '<div class="game-picker" id="homeGamePicker">' +
+        '<a class="game-card pit" data-game="pit" href="#/players" data-help="Open the Pit tracker: PitPanda stats, mystics, items, prices, leaderboards and tracking.">' +
+          '<div class="gc-icon">⛏️</div><div><b>Pit</b><span>The Pit tracker: stats, mystics, item search, price check, leaderboards &amp; item tracking.</span></div><span class="gc-go">Open Pit →</span>' +
+        '</a>' +
+        '<a class="game-card quake" data-game="quake" href="#/quake" data-help="Open the Quakecraft tracker: ALL Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus stat tracking over time.">' +
+          '<div class="gc-icon">🔫</div><div><b>Quakecraft</b><span>Quakecraft tracker: ALL stats (solo, teams, tournament, headshots, accuracy, kills, distance, coins, votes, cosmetics) + snapshot tracking.</span></div><span class="gc-go">Open Quakecraft →</span>' +
+        '</a>' +
+      '</div>' +
       '<div id="homeContent"><div class="spinner">Loading…</div></div>';
 
     const heroForm = $('#heroSearch');
@@ -905,9 +1447,14 @@
       heroForm.onsubmit = (e) => {
         e.preventDefault();
         const q = $('#heroInput').value.trim();
-        if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+        if (!q) return;
+        if (state.game === 'quake') location.hash = '#/quake/' + encodeURIComponent(q);
+        else location.hash = '#/search?q=' + encodeURIComponent(q);
       };
     }
+    $$('#homeGamePicker .game-card').forEach((card) => {
+      card.onclick = () => setGame(card.dataset.game);
+    });
 
     const homeStats = homeLbPrefs();
     let info, recent, topKills, topGold, tracking;
@@ -928,15 +1475,17 @@
     let html = '';
     if (info.static) {
       html += '<div class="notice">🌐 <b>GitHub Pages static version.</b> Live PitPanda player data, global leaderboards, similar items, skin history (Crafty.gg), price check, currency table, enchant guide, seed tools and the offline slime finder all work here. ' +
-              'Local-only features (item tracking/passports, local cache, inventory-wide global search, Hypixel API key) need the Python server — run <code>python server.py</code> locally.</div>';
+              'Quakecraft works here too when you paste your own Hypixel API key on the Quakecraft page (kept only in this browser). ' +
+              'Local-only features (item tracking/passports, local cache, inventory-wide global search) need the Python server — run <code>python server.py</code> locally.</div>';
     } else if (info.serverless) {
-      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed.</div>';
+      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed. Quakecraft needs the <code>HYPIXEL_API_KEY</code> Worker secret.</div>';
     } else if (!info.hasKey && !info.demo) {
-      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live players — ' +
+      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live Pit players and Quakecraft stats — ' +
               'or restart the server with <code>--demo</code> to explore with sample data.</div>';
     } else if (info.demo) {
       html += '<div class="notice">Demo mode is on — sample players are loaded so you can click around without an API key. ' +
-              'Add a key in <a href="#/settings">Settings</a> to look up real players.</div>';
+              'Add a key in <a href="#/settings">Settings</a> to look up real players. Quakecraft demo players: ' +
+              ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) => '<a href="#/quake/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '.</div>';
     }
     html += '<div class="section-head"><h2>Recent lookups</h2><button class="btn ghost sm" id="randomBtn">🎲 Random cached player</button></div>';
     if (recent.players && recent.players.length) {
@@ -1109,6 +1658,7 @@
               '<button class="btn ghost sm" id="exportBtn">⬇ JSON</button>' +
               '<button class="btn ghost sm" id="favBtn">' + (isFavorite(p.uuid) ? '★ Favorited' : '☆ Favorite') + '</button>' +
               '<a class="btn ghost sm" href="#/wrapped?q=' + encodeURIComponent(p.uuid) + '" data-help="Open this player’s Year in the Pit recap: playtime, kills, XP, gold, combat, sessions, mystic items and favourite enchants.">📅 Year in the Pit</a>' +
+              '<a class="btn ghost sm" href="#/quake/' + encodeURIComponent(p.uuid) + '" data-help="Open this player’s Quakecraft tracker: ALL Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus snapshot tracking.">🔫 Quakecraft stats</a>' +
             '</div>' +
             '<div class="muted small" style="margin-top:10px">Updated ' + timeAgo(p.updatedAt) + ' ago' + (p.isDemo ? ' · demo data' : '') + '</div>' +
           '</div>' +
@@ -3864,15 +4414,26 @@
     const noKeyHosting = info.static || info.serverless;
     const keySection = noKeyHosting
       ? (info.static
-          ? '<div class="notice">🌐 Static GitHub Pages version — saving a Hypixel API key needs the local Python server. Preferences below still work in your browser.</div>'
-          : '<div class="notice">☁️ Cloudflare Worker + D1 version — player data comes from PitPanda\'s public API, so a Hypixel API key isn\'t needed or stored here. Item tracking, leaderboards, search, history and sessions all work and are stored in Cloudflare D1.</div>')
+          ? '<div class="notice">🌐 Static GitHub Pages version — Pit data comes from PitPanda\'s public API (no key needed). Quakecraft stats use a Hypixel API key kept only in this browser (below). Saving a server-wide key needs the local Python server.</div>' +
+            '<h3>Hypixel API key (browser only — Quakecraft on static Pages)</h3>' +
+            '<p class="muted small">Stored in <code>localStorage</code> as <code>pt_hypixel_key</code> (only if browser preferences are on) and sent only to <code>api.hypixel.net</code> when you look up Quakecraft stats.</p>' +
+            '<form id="quakeKeySettingsForm" class="inline-form" autocomplete="off">' +
+              '<input id="quakeKeySettingsInput" type="password" placeholder="Paste your Hypixel API key" value="' + esc(browserHypixelKey()) + '" data-help="Hypixel API key stored only in this browser for Quakecraft lookups on the static GitHub Pages version.">' +
+              '<button class="btn" type="submit" data-help="Save this browser-only Hypixel API key for Quakecraft lookups.">Save browser key</button>' +
+              '<button class="btn ghost" type="button" id="quakeKeyClear" data-help="Remove the browser-only Hypixel API key from this browser.">Clear browser key</button>' +
+            '</form>' +
+            '<div id="quakeKeySettingsMsg"></div>'
+          : '<div class="notice">☁️ Cloudflare Worker + D1 version — Pit data comes from PitPanda\'s public API, so a Hypixel API key isn\'t needed for Pit. ' +
+            (info.hasKey
+              ? 'A <code>HYPIXEL_API_KEY</code> Worker secret is configured, so Quakecraft stats work.'
+              : 'Quakecraft stats need the <code>HYPIXEL_API_KEY</code> Worker secret (<code>wrangler secret put HYPIXEL_API_KEY</code>).') + '</div>')
       : '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b></p>' +
         '<form id="keyForm" class="inline-form" autocomplete="off">' +
           '<input id="keyInput" type="password" placeholder="Paste your Hypixel API key">' +
           '<button class="btn" type="submit">Save key</button>' +
         '</form>' +
         '<p class="muted small">Get a free key at <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> ' +
-        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>.</p>' +
+        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>. It powers live Pit lookups and <b>Quakecraft stats</b>.</p>' +
         '<div id="keyMsg"></div>';
     app.innerHTML =
       '<div class="card narrow">' +
@@ -3890,7 +4451,13 @@
         '<p class="muted small">This site can save a few preferences in <b>your browser\'s localStorage</b> so they persist between visits. Nothing is sent to the server. Stored items:</p>' +
         '<ul class="source-list">' +
           '<li><code>pt_display_mode</code> — your Display mode choice (Names / Tags / Obscure). Current: <b>' + esc(state.displayMode) + '</b></li>' +
+          '<li><code>pt_game</code> — the selected Hypixel game (Pit or Quakecraft). Current: <b>' + esc(state.game === 'quake' ? 'Quakecraft' : 'Pit') + '</b></li>' +
+          '<li><code>pt_quake_watch</code> — your tracked Quakecraft players list (quick links).</li>' +
+          '<li><code>pt_quake_recent</code> — your recent Quakecraft lookups (and autocomplete suggestions in Quakecraft mode).</li>' +
+          '<li><code>pt_quake_snaps</code> — Quakecraft stat snapshots for tracking (static GitHub Pages version only; the server/Worker keeps them in SQLite/D1).</li>' +
+          '<li><code>pt_hypixel_key</code> — optional Hypixel API key kept only in this browser for Quakecraft lookups on the static GitHub Pages version. It is sent only to <code>api.hypixel.net</code>.</li>' +
           '<li><code>pt_tools</code> — Seed Tools inputs (seed, platform/version, dimension, x, z, zoom).</li>' +
+          '<li><code>pt_favorites</code>, <code>pt_recent_players</code>, <code>pt_home_lbs</code>, <code>pt_search_mode</code> — Players hub favorites/recents, home leaderboard picks and the top-bar search type.</li>' +
           '<li><code>pt_prefs_enabled</code> — whether storing preferences is allowed (<b>' + (prefsEnabled() ? 'on' : 'off') + '</b>).</li>' +
         '</ul>' +
         '<div class="pref-box">' +
@@ -3904,9 +4471,9 @@
         '<hr>' +
         '<h3>Data Sources</h3>' +
         '<ul class="source-list">' +
-          '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
-          (info.serverless ? '<li><b class="ok">Cloudflare D1</b> — item tracking, item events, snapshots, leaderboard cache and presence sessions.</li>' : '') +
-          '<li><b>Hypixel API</b> — live data (inventories, loadout, item tracking, online status); needs a free key above.</li>' +
+          '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached Pit player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
+          (info.serverless ? '<li><b class="ok">Cloudflare D1</b> — item tracking, item events, snapshots, Quakecraft snapshots, leaderboard cache and presence sessions.</li>' : '') +
+          '<li><b>Hypixel API</b> — live data (inventories, loadout, item tracking, online status) and <b>ALL Quakecraft stats</b> (<code>stats.Quake</code>); needs a free key above (or a browser key on static Pages).</li>' +
           '<li><b>Mojang API</b> — username → UUID resolution.</li>' +
           '<li><b>Crafatar</b> — player avatars.</li>' +
         '</ul>' +
@@ -3963,6 +4530,22 @@
       } catch (err) {
         msg.innerHTML = '<div class="error">' + esc(err) + '</div>';
       }
+    };
+    const qkForm = $('#quakeKeySettingsForm');
+    if (qkForm) qkForm.onsubmit = (e) => {
+      e.preventDefault();
+      const val = ($('#quakeKeySettingsInput') && $('#quakeKeySettingsInput').value || '').trim();
+      const msg = $('#quakeKeySettingsMsg');
+      saveBrowserHypixelKey(val);
+      if (msg) msg.innerHTML = val ? '<div class="ok">Browser key saved (pt_hypixel_key). Open the Quakecraft page to look up players.</div>' : '<div class="ok">Browser key cleared.</div>';
+    };
+    const qkClear = $('#quakeKeyClear');
+    if (qkClear) qkClear.onclick = () => {
+      saveBrowserHypixelKey('');
+      const inp = $('#quakeKeySettingsInput');
+      if (inp) inp.value = '';
+      const msg = $('#quakeKeySettingsMsg');
+      if (msg) msg.innerHTML = '<div class="ok">Browser key removed from this browser.</div>';
     };
   }
 
@@ -4457,7 +5040,7 @@
   }
 
   function updateNav(path) {
-    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path;
+    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path.startsWith('/quake') ? '/quake' : path;
     $$('.nav a').forEach((a) => {
       const target = a.getAttribute('data-nav');
       a.classList.toggle('active', target === navPath || (target === '/' && navPath === '/'));
@@ -4473,6 +5056,8 @@
     state.tipItems = [];
     state.avatarChains = {};
     state.avatarSeq = 0;
+    if (path === '/quake' || path.indexOf('/quake/') === 0) setGame('quake');
+    else if (path === '/' || path === '' || path === '/players' || path.indexOf('/players/') === 0) setGame('pit');
     updateNav(path);
     updateModeBar();
     window.scrollTo(0, 0);
@@ -4481,6 +5066,10 @@
       await renderHome(app);
     } else if (path === '/players') {
       await renderPlayersHub(app, parsed.query);
+    } else if (path === '/quake') {
+      await renderQuake(app, (parsed.query.get('q') || '').trim());
+    } else if (path.indexOf('/quake/') === 0) {
+      await renderQuake(app, decodeURIComponent(path.slice('/quake/'.length)));
     } else if (path === '/wrapped') {
       await renderWrapped(app, parsed.query);
     } else if (path.indexOf('/players/') === 0) {
@@ -4534,7 +5123,7 @@
           const p = items[Number(el.dataset.i)];
           input.value = '';
           hide();
-          location.hash = '#/players/' + encodeURIComponent(p.uuid);
+          location.hash = (state.game === 'quake' ? '#/quake/' : '#/players/') + encodeURIComponent(p.uuid || p.name || p.ign);
         };
       });
     };
@@ -4543,6 +5132,14 @@
       const q = input.value.trim();
       if (!q) { hide(); return; }
       timer = setTimeout(async () => {
+        if (state.game === 'quake') {
+          const ql = q.toLowerCase();
+          items = quakeRecentList().filter((p) => String(p.name || '').toLowerCase().indexOf(ql) !== -1 || String(p.uuid || '').toLowerCase().indexOf(ql) !== -1)
+            .slice(0, 8).map((p) => ({ uuid: p.uuid, name: p.name, formattedName: p.name }));
+          active = -1;
+          show();
+          return;
+        }
         let found = [];
         // PitPal autocomplete finds ANY Pit player (even ones never looked up here) — falls back to local cache.
         try {
@@ -4566,7 +5163,7 @@
         const p = items[active];
         input.value = '';
         hide();
-        location.hash = '#/players/' + encodeURIComponent(p.uuid);
+        location.hash = (state.game === 'quake' ? '#/quake/' : '#/players/') + encodeURIComponent(p.uuid || p.name || p.ign);
       } else if (e.key === 'Escape') { hide(); }
     });
     input.addEventListener('blur', () => setTimeout(hide, 160));
@@ -4581,9 +5178,30 @@
         const modeEl = $('#searchMode');
         const mode = (modeEl && modeEl.value) || 'all';
         if (!q) return;
+        if (state.game === 'quake' && (mode === 'all' || mode === 'players')) {
+          location.hash = '#/quake/' + encodeURIComponent(q);
+          return;
+        }
         location.hash = '#/search?q=' + encodeURIComponent(q) + (mode !== 'all' ? '&mode=' + encodeURIComponent(mode) : '');
       };
     }
+    const gs = $('#gameSelect');
+    if (gs) {
+      gs.value = state.game;
+      gs.addEventListener('change', () => {
+        const prev = state.game;
+        setGame(gs.value);
+        if (prev === state.game) return;
+        const parsed = parseHash();
+        const p = parsed.path;
+        let ident = '';
+        if (p.indexOf('/players/') === 0) ident = decodeURIComponent(p.slice('/players/'.length));
+        else if (p.indexOf('/quake/') === 0) ident = decodeURIComponent(p.slice('/quake/'.length));
+        if (state.game === 'quake') location.hash = ident ? '#/quake/' + encodeURIComponent(ident) : '#/quake';
+        else location.hash = ident ? '#/players/' + encodeURIComponent(ident) : '#/';
+      });
+    }
+    setGame(state.game);
     const sm = $('#searchMode');
     if (sm) {
       try {
@@ -4636,6 +5254,7 @@
     window.addEventListener('hashchange', route);
     await loadItemCssIndex();
     loadPriceData(); // background: lets item hover tooltips + cards show prices immediately
+    if (state.game === 'quake' && (!location.hash || location.hash === '#' || location.hash === '#/')) location.hash = '#/quake';
     route();
   }
 

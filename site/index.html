@@ -12,9 +12,14 @@
   <header class="topbar">
     <div class="topbar-inner">
       <a class="logo" href="#/"><span class="logo-icon">🐼</span> PitPanda <span class="logo-tag">Local</span></a>
+      <select id="gameSelect" class="game-select" aria-label="Choose Hypixel game" data-help="Choose which Hypixel game to track: Pit (the PitPanda tracker) or Quakecraft (ALL Quakecraft stats + tracking). Your choice is saved in this browser.">
+        <option value="pit">Pit</option>
+        <option value="quake">Quakecraft</option>
+      </select>
       <nav class="nav">
         <a href="#/" data-nav="/" data-help="Home: search players and see recent lookups, top killers and recent item activity.">Home</a>
         <a href="#/players" data-nav="/players" data-help="Players hub: search players, local Favorites &amp; Recent searches, Active Players (PitPal), and Year in the Pit.">Players</a>
+        <a href="#/quake" data-nav="/quake" data-help="Quakecraft tracker: choose Quakecraft, search any Hypixel player and see ALL Quakecraft stats (solo, teams, tournament, headshots, accuracy, votes, cosmetics) plus tracked snapshot history.">Quakecraft</a>
         <a href="#/leaderboard" data-nav="/leaderboard" data-help="Leaderboards: local cache rankings or global top-100 stats from PitPanda.">Leaderboards</a>
         <a href="#/items" data-nav="/items" data-help="Item Search: search cached items by enchant, name, nonce or owner.">Item Search</a>
         <a href="#/tracking" data-nav="/tracking" data-help="Item Tracking: recent first sightings, ownership changes and item modifications.">Item Tracking</a>
@@ -31,7 +36,7 @@
         <button type="button" data-mode="obf" data-help="Cover player names, skins, faces and nonce codes with blocks.">Obscure</button>
       </div>
       <form id="searchForm" class="topsearch" autocomplete="off">
-        <select id="searchMode" class="topsearch-mode" aria-label="What to search for" data-help="Choose WHAT to search: Everything (default), Players (opens the player profile / finds any Pit player), Items, Enchants, Prices &amp; currency, or Pages &amp; tools.">
+        <select id="searchMode" class="topsearch-mode" aria-label="What to search for" data-help="Choose WHAT to search: Everything (default), Players (opens the player profile / finds any Pit player - or the Quakecraft page when Quakecraft is selected), Items, Enchants, Prices &amp; currency, or Pages &amp; tools.">
           <option value="all" selected>🔎 All</option>
           <option value="players">👤 Players</option>
           <option value="items">📦 Items</option>

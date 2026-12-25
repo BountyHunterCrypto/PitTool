@@ -233,6 +233,49 @@ export async function getHistory(db, uuid) {
   return out;
 }
 
+/* ---------------- Quakecraft snapshots (all numeric stats.Quake fields) ---------------- */
+
+export function makeQuakeSnapshot(stats, ts) {
+  const out = {};
+  const src = stats || {};
+  for (const k of Object.keys(src)) {
+    const v = src[k];
+    if (typeof v === 'number' && isFinite(v)) out[k] = v;
+  }
+  return { ts: ts, stats: out };
+}
+
+export async function saveQuakeSnapshot(db, uuid, name, stats, ts) {
+  ts = ts || Date.now();
+  const snap = makeQuakeSnapshot(stats, ts);
+  await db.batch([
+    db.prepare('INSERT INTO quake_snapshots (uuid, name, ts, data) VALUES (?, ?, ?, ?)').bind(uuid, name || '', ts, JSON.stringify(snap)),
+    db.prepare(
+      `DELETE FROM quake_snapshots WHERE uuid = ? AND id NOT IN (SELECT id FROM quake_snapshots WHERE uuid = ? ORDER BY ts DESC, id DESC LIMIT 120)`
+    ).bind(uuid, uuid),
+  ]);
+}
+
+export async function getQuakeHistory(db, uuid) {
+  const res = await db.prepare('SELECT data FROM quake_snapshots WHERE uuid = ? ORDER BY ts ASC, id ASC').bind(uuid).all();
+  const out = [];
+  for (const r of res.results || []) {
+    try { out.push(JSON.parse(r.data)); } catch (e) { /* skip */ }
+  }
+  return out;
+}
+
+export async function recentQuakePlayers(db, limit = 12) {
+  const lim = Math.max(1, Math.min(50, Number(limit) || 12));
+  const res = await db.prepare(
+    `SELECT q.uuid, q.name, q.ts FROM quake_snapshots q
+     JOIN (SELECT uuid, MAX(ts) AS mts FROM quake_snapshots GROUP BY uuid) m
+       ON q.uuid = m.uuid AND q.ts = m.mts
+     GROUP BY q.uuid ORDER BY q.ts DESC LIMIT ?`
+  ).bind(lim).all();
+  return (res.results || []).map((r) => ({ uuid: r.uuid, name: r.name || '?', ts: r.ts }));
+}
+
 const POSITION_STATS = ['kills', 'kdr', 'kadr', 'highestStreak', 'damageDealt', 'lifetimeGold', 'playtime', 'xp', 'renown', 'tierThrees', 'bounty', 'level', 'prestige'];
 
 function statOf(d, key) {

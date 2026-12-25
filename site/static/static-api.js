@@ -523,12 +523,125 @@
     });
   }
 
+  /* ---------------- Quakecraft (static GitHub Pages, browser-only key) ----------------
+   * Hypixel's API sends CORS headers (access-control-allow-origin: *) so a key kept ONLY in this
+   * browser can call /v2/player directly. Snapshots for stat tracking live in localStorage
+   * (pt_quake_snaps), so Quakecraft tracking also works on the static site. */
+  function prefsOn() {
+    try { return localStorage.getItem('pt_prefs_enabled') !== '0'; } catch (e) { return true; }
+  }
+  function browserHypixelKey() {
+    try { return String(localStorage.getItem('pt_hypixel_key') || window.__ptHypixelKey || '').trim(); } catch (e) { return String(window.__ptHypixelKey || '').trim(); }
+  }
+  function quakeSnapshots(uuid) {
+    if (!prefsOn()) return [];
+    try {
+      const all = JSON.parse(localStorage.getItem('pt_quake_snaps') || '{}') || {};
+      return Array.isArray(all[uuid]) ? all[uuid] : [];
+    } catch (e) { return []; }
+  }
+  function quakeRecent() {
+    if (!prefsOn()) return [];
+    try {
+      const list = JSON.parse(localStorage.getItem('pt_quake_recent') || '[]');
+      return Array.isArray(list) ? list : [];
+    } catch (e) { return []; }
+  }
+  async function buildStaticQuake(ident) {
+    const key = browserHypixelKey();
+    if (!key) {
+      return {
+        success: false, needsKey: true,
+        error: 'Quakecraft stats come from the Hypixel API. Paste your free Hypixel API key on this page - it stays in this browser and is only sent to api.hypixel.net. (Or run the local server / Worker with a key.)',
+      };
+    }
+    ident = String(ident || '').trim();
+    let uuid = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i.test(ident) ? dashUuid(ident) : '';
+    if (!uuid) {
+      try {
+        const d = await getJSON('https://api.minecraftservices.com/minecraft/profile/lookup/name/' + encodeURIComponent(ident));
+        if (d && d.id) uuid = dashUuid(d.id);
+      } catch (e) { /* try fallback */ }
+    }
+    if (!uuid) {
+      try {
+        const d2 = await getJSON('https://api.mojang.com/users/profiles/minecraft/' + encodeURIComponent(ident));
+        if (d2 && d2.id) uuid = dashUuid(d2.id);
+      } catch (e) { /* ignore */ }
+    }
+    if (!uuid) return { success: false, error: 'Could not find a Minecraft account named ' + ident + '.' };
+    let resp = null;
+    try {
+      const r = await origFetch('https://api.hypixel.net/v2/player?uuid=' + encodeURIComponent(uuid), { headers: { 'Accept': 'application/json', 'API-Key': key } });
+      const j = await r.json().catch(() => ({}));
+      if (r.status === 403) return { success: false, error: 'Hypixel API rejected the key (403). Check that your API key is valid.' };
+      if (r.status === 429) return { success: false, error: 'Hypixel API rate limit reached (429). Wait a moment and try again.' };
+      if (!r.ok || !j.success) return { success: false, error: (j && j.cause) || ('Hypixel API error ' + r.status) };
+      resp = j;
+    } catch (e) {
+      return { success: false, error: 'Could not reach api.hypixel.net: ' + (e && e.message ? e.message : e) };
+    }
+    const player = resp.player;
+    if (!player) return { success: false, error: 'Player not found on Hypixel.' };
+    let status = null;
+    try {
+      const sr = await origFetch('https://api.hypixel.net/v2/status?uuid=' + encodeURIComponent(uuid), { headers: { 'Accept': 'application/json', 'API-Key': key } });
+      if (sr.ok) status = await sr.json();
+    } catch (e) { status = null; }
+    const rawStats = player.stats && player.stats.Quake;
+    const stats = rawStats && typeof rawStats === 'object' ? rawStats : {};
+    const session = (status && status.session) || {};
+    const ts = now();
+    const data = {
+      uuid: player.uuid ? dashUuid(player.uuid) : uuid,
+      name: player.displayname || ident,
+      displayname: player.displayname || ident,
+      formattedName: player.displayname || ident,
+      rank: player.newPackageRank || player.packageRank || player.rank || '',
+      online: !!session.online,
+      gameType: session.gameType || '',
+      lastLogin: player.lastLogin,
+      lastLogout: player.lastLogout,
+      mostRecentGameType: player.mostRecentGameType,
+      networkExp: player.networkExp,
+      achievementPoints: player.achievementPoints,
+      karma: player.karma,
+      stats: stats,
+      hasPlayed: Object.keys(stats).length > 0,
+      source: 'hypixel-browser',
+      sources: ['hypixel', 'mojang'],
+      updatedAt: ts,
+    };
+    let history = [];
+    if (prefsOn()) {
+      try {
+        const all = JSON.parse(localStorage.getItem('pt_quake_snaps') || '{}') || {};
+        const list = Array.isArray(all[data.uuid]) ? all[data.uuid] : [];
+        const num = {};
+        Object.keys(stats).forEach((k) => { const v = stats[k]; if (typeof v === 'number' && isFinite(v)) num[k] = v; });
+        list.push({ ts: ts, stats: num });
+        while (list.length > 120) list.shift();
+        all[data.uuid] = list;
+        localStorage.setItem('pt_quake_snaps', JSON.stringify(all));
+        history = list;
+      } catch (e) { history = []; }
+      try {
+        const rec = quakeRecent().filter((x) => x.uuid !== data.uuid);
+        rec.unshift({ uuid: data.uuid, name: data.name, ts: ts });
+        localStorage.setItem('pt_quake_recent', JSON.stringify(rec.slice(0, 20)));
+      } catch (e) { /* ignore */ }
+    }
+    return { success: true, data: data, history: history };
+  }
+
   async function staticApi(pathAndQuery) {
     const u = new URL(pathAndQuery, location.origin);
     const path = u.pathname;
     const params = u.searchParams;
     try {
-      if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, sources: { hypixel: false, pitpanda: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
+      if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, quake: { hasKey: false, browserKey: true }, sources: { hypixel: false, pitpanda: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
+      if (path === '/api/quake') return { success: true, recent: quakeRecent(), demo: false, demoPlayers: [] };
+      if (path.indexOf('/api/quake/') === 0) return await buildStaticQuake(decodeURIComponent(path.slice('/api/quake/'.length)));
       if (path === '/api/enchants') return await staticJson('enchants.json');
       if (path === '/api/achievements') {
         // Hypixel's public achievements resource allows CORS (*) and needs no API key.
