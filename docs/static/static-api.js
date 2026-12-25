@@ -290,12 +290,47 @@
       return { success: true, stat: stat, scope: 'local', source: 'local', total: 0, page: page, perPage: perPage, rows: [], static: true };
     }
     try {
-      const resp = await getJSON('https://pitpanda.rocks/api/leaderboard/' + encodeURIComponent(stat));
-      const rows = (resp.leaderboard || []).map((r) => ({ uuid: dashUuid(r.uuid), name: stripMc(r.name), formattedName: r.name, value: r.score }));
-      const start = (page - 1) * perPage;
-      return { success: true, stat: stat, scope: 'global', source: 'pitpanda', total: rows.length, page: page, perPage: perPage, rows: rows.slice(start, start + perPage) };
+      // PitPanda leaderboard is paginated 100 rows per page via ?page=N (0 = ranks 1-100, ...)
+      const offset = (page - 1) * perPage;
+      const ppPage = Math.floor(offset / 100);
+      const inPage = offset % 100;
+      const pagesNeeded = Math.ceil((inPage + perPage) / 100);
+      const rows = [];
+      let lastFull = false;
+      for (let k = 0; k < pagesNeeded; k++) {
+        const resp = await getJSON('https://pitpanda.rocks/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + (ppPage + k));
+        const batch = resp.leaderboard || [];
+        lastFull = batch.length >= 100;
+        for (let i = 0; i < batch.length; i++) {
+          const r = batch[i];
+          rows.push({ rank: (ppPage + k) * 100 + i + 1, uuid: dashUuid(r.uuid), name: stripMc(r.name), formattedName: r.name, value: r.score });
+        }
+        if (!lastFull) break;
+      }
+      const sliced = rows.slice(inPage, inPage + perPage);
+      const hasMore = (rows.length > inPage + perPage) || (rows.length === inPage + perPage && lastFull);
+      return { success: true, stat: stat, requestedStat: (params.get('stat') || 'kills'), scope: 'global', source: 'pitpanda', total: null, page: page, perPage: perPage, startRank: offset + 1, hasMore: hasMore, rows: sliced };
     } catch (e) {
       return { success: false, error: 'PitPanda leaderboard failed: ' + e.message };
+    }
+  }
+
+  async function staticLeaderboardPlayer(params) {
+    const ident = (params.get('ident') || '').trim();
+    const stat = params.get('stat') || 'kills';
+    if (!ident) return { success: false, error: 'Enter a player name or UUID.' };
+    try {
+      const res = await buildStaticPlayer(ident);
+      if (!res || !res.success) return { success: false, error: (res && res.error) || 'Player not found.' };
+      const d = res.data;
+      const value = (stat === 'level' || stat === 'prestige' || stat === 'bounty') ? d[stat] : ((d.stats || {})[stat]);
+      return {
+        success: true, uuid: d.uuid, name: d.name, formattedName: d.formattedName, level: d.level, prestige: d.prestige,
+        stat: stat, value: value, rank: null, positions: [],
+        note: 'Exact global rank needs the full backend (Render / Cloudflare Worker / local server) — on this static page only the stat value is shown.',
+      };
+    } catch (e) {
+      return { success: false, error: String(e && e.message ? e.message : e) };
     }
   }
 
@@ -459,6 +494,7 @@
       if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, sources: { hypixel: false, pitpanda: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
       if (path === '/api/enchants') return await staticJson('enchants.json');
       if (path === '/api/prices') return await staticPrices(params);
+      if (path === '/api/leaderboard/player') return await staticLeaderboardPlayer(params);
       if (path === '/api/leaderboard') return await staticLeaderboard(params);
       if (path === '/api/random') {
         try {

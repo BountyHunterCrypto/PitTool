@@ -21,7 +21,39 @@ export async function fetchJson(url, opts = {}, timeoutMs = 15000) {
 }
 
 export async function ppGet(path, timeoutMs = 15000) {
-  return fetchJson(PITPANDA_BASE + path, {}, timeoutMs);
+  const url = PITPANDA_BASE + path;
+  // Edge-cache leaderboard pages for 5 minutes (they are read-heavy and PitPanda rate-limits bursts).
+  const cacheable = path.indexOf('/api/leaderboard/') === 0;
+  let cache = null;
+  let cacheKey = null;
+  if (cacheable) {
+    try {
+      cache = caches.default;
+      cacheKey = new Request(url, { method: 'GET' });
+      const hit = await cache.match(cacheKey);
+      if (hit) return await hit.json();
+    } catch (e) { cache = null; }
+  }
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const r = await fetch(url, { signal: ctrl.signal, headers: { 'User-Agent': USER_AGENT, Accept: 'application/json' } });
+    if (r.status === 429) throw new Error('PitPanda rate limit reached (429) — wait a few seconds and try again.');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const text = await r.text();
+    let data;
+    try { data = JSON.parse(text); } catch (e) { throw new Error('Invalid JSON from pitpanda.rocks'); }
+    if (cache && cacheKey) {
+      try {
+        await cache.put(cacheKey, new Response(JSON.stringify(data), {
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' },
+        }));
+      } catch (e) { /* ignore cache write failures */ }
+    }
+    return data;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /* Resolve a username or UUID to a dashed UUID via Mojang. */

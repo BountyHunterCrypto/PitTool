@@ -1268,3 +1268,59 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 .calc-go { height: 42px; }
 .calc-presets { align-items: center; }
 .calc-presets-label { font-size: 11.5px; color: #8ea595; margin-right: 2px; }
+
+/* ---------- Calculator layout fix: compact row + searchable unit combobox ---------- */
+.calc-inputs { display: flex; flex-wrap: wrap; gap: 10px; align-items: flex-end; }
+.calc-inputs select { flex: none; min-width: 0; }
+.calc-field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.calc-field-amt { flex: 0 0 140px; }
+.calc-field-amt input {
+  width: 100%; height: 42px; box-sizing: border-box;
+  font-size: 18px; font-weight: 800; color: #ffcc66;
+  border: 1px solid rgba(111, 224, 125, 0.55); background: rgba(0, 0, 0, 0.35);
+  border-radius: 9px; padding: 8px 10px;
+}
+.calc-field-unit { flex: 1 1 320px; min-width: 220px; }
+.calc-field-unit select, .calc-field-unit input {
+  width: 100%; height: 42px; box-sizing: border-box; flex: none;
+  font-size: 14px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.35); color: #e4efe6;
+}
+.calc-field-unit input:focus { outline: 2px solid rgba(111, 224, 125, 0.6); outline-offset: 1px; }
+.calc-field-unit input.calc-invalid { border-color: #ff6b6b; }
+.calc-go { height: 42px; flex: 0 0 auto; }
+
+/* ---------- Stackflow Setup page ---------- */
+.setup-page { display: flex; flex-direction: column; gap: 16px; }
+.setup-grid { display: flex; flex-wrap: wrap; gap: 10px; }
+.setup-grid > .calc-field { flex: 1 1 220px; min-width: 180px; }
+.setup-grid input, .setup-page input[type="text"], .setup-page input[type="password"] {
+  width: 100%; box-sizing: border-box; height: 40px; padding: 8px 10px; border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.35); color: #e4efe6; font-size: 13.5px;
+}
+.setup-page input:focus { outline: 2px solid rgba(111, 224, 125, 0.55); outline-offset: 1px; }
+.setup-page h3 { margin: 16px 0 6px; font-size: 14.5px; color: #e4efe6; }
+.setup-log {
+  margin-top: 10px; max-height: 260px; overflow: auto; padding: 10px 12px; border-radius: 10px;
+  background: rgba(0, 0, 0, 0.35); border: 1px solid rgba(255, 255, 255, 0.1);
+  font-family: Consolas, "Cascadia Mono", monospace; font-size: 12px; line-height: 1.55;
+}
+.setup-line { padding: 1px 0; word-break: break-word; }
+.setup-links { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; margin-top: 8px; }
+.setup-link-card {
+  display: block; text-decoration: none; color: inherit; padding: 10px 12px; border-radius: 10px;
+  background: rgba(111, 224, 125, 0.06); border: 1px solid rgba(111, 224, 125, 0.3);
+}
+.setup-link-card:hover { border-color: rgba(111, 224, 125, 0.7); background: rgba(111, 224, 125, 0.1); }
+.setup-link-title { font-weight: 800; font-size: 13px; color: #e4efe6; }
+.setup-link-url { font-size: 12px; color: #6fe07d; word-break: break-all; margin: 2px 0; }
+.setup-cron { margin: 8px 0; }
+
+/* ---------- Leaderboard: find-rank + jump-to-page ---------- */
+.lb-find { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 10px 0 6px; }
+.lb-find input { flex: 1 1 260px; max-width: 420px; height: 38px; padding: 8px 10px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.35); color: #e4efe6; font-size: 13.5px; box-sizing: border-box; }
+.lb-find input:focus { outline: 2px solid rgba(111, 224, 125, 0.55); outline-offset: 1px; }
+.lb-rank-card { margin: 8px 0 10px; padding: 10px 12px; border-radius: 10px; background: rgba(255, 204, 102, 0.06); border: 1px solid rgba(255, 204, 102, 0.28); }
+.lb-rank-head { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 4px; }
+.lb-jump { display: inline-flex; gap: 6px; align-items: center; margin-left: 8px; }
+.lb-jump input { width: 92px; height: 32px; padding: 4px 8px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.35); color: #e4efe6; font-size: 12.5px; box-sizing: border-box; }

@@ -1,205 +1,473 @@
-# PitPanda Local / PitTool
+# PitTool (PitPanda Local) — Hypixel Pit stats, trading & utility suite
 
-**🌐 Live site (always up, GitHub Pages — no server or shell needed):** **https://bountyhuntercrypto.github.io/PitTool/**
-**📦 Repo:** https://github.com/BountyHunterCrypto/PitTool
+**🌐 Live sites**
+- **GitHub Pages (static, always up forever):** https://bountyhuntercrypto.github.io/PitTool/
+- **Render (full Python backend, free, kept awake by cron-job):** https://pittool-bountyhuntercrypto.onrender.com
+- **Cloudflare Worker + D1 (full JS backend, always on, no sleep — optional deploy):** `https://pittool.<your-subdomain>.workers.dev`
+- **📦 Repo:** https://github.com/BountyHunterCrypto/PitTool
 
-A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site — plus skin/name history, item tracking, similar-item search, price check, currency table, enchant guide and Chunkbase seed tools. Python stdlib only (no `pip install`), SQLite instead of MongoDB, no Redis needed.
+A remake of [pitpanda.rocks](https://pitpanda.rocks) — the Hypixel Pit stats site — plus skin/name history, item tracking for **all** items, item passports, similar-item search, price check with sources, currency comparison + calculator, enchant guide, Players hub, Year in the Pit recap, and Chunkbase seed tools.
 
-> Not affiliated with Hypixel or the original PitPanda. Stats come from the official Hypixel API, with a keyless fallback to PitPanda's public API.
+> Not affiliated with Hypixel, PitPanda, PitPal or Mojang. Stats come from the official Hypixel API (optional key) with keyless fallbacks to PitPanda's and PitPal's public APIs. Community prices are estimates with sources; IRL trading ("water") is against Hypixel rules.
 
-## Hosting: GitHub Pages vs local server
+---
 
-- **GitHub Pages (https://bountyhuntercrypto.github.io/PitTool/)** is hosted by GitHub and stays online **forever, without your PC or any shell/server running**. It serves the static build in `docs/` and fetches live data directly from PitPanda's public API and Crafty.gg from your browser.
-  - Works on Pages: player lookup + stats + inventories + loadout + prestige, global leaderboards, similar items, skin history (Crafty.gg), price check, currency comparison table, enchant guide, seed tools, offline slime finder, display modes, tooltips, privacy controls.
-  - Needs the local Python server: item tracking / passports / enchant history (SQLite DB), local-cache leaderboards, inventory-wide global search, Hypixel API key (live Hypixel data), server-side skin provider chain.
-- **Local server (`python server.py`)** is only needed for those local-only features. The shell/background process running it is **not** required for the GitHub Pages site to work — you can close it any time.
+## Table of contents
 
-Rebuild the Pages site after changes: `python build_pages.py` then commit/push `docs/`.
+1. [Architecture — how the pieces fit](#architecture)
+2. [Repository map](#repository-map)
+3. [Features (everything the site does)](#features)
+4. [Data sources](#data-sources)
+5. [Hosting target 1 — GitHub Pages (static)](#hosting-target-1--github-pages-static)
+6. [Hosting target 2 — Render (full Python backend)](#hosting-target-2--render-full-python-backend)
+7. [Hosting target 3 — Cloudflare Worker + D1 (always-on full backend)](#hosting-target-3--cloudflare-worker--d1-always-on-full-backend)
+8. [Secrets, variables & GitHub Actions workflows](#secrets-variables--github-actions-workflows)
+9. [🚀 Stackflow Setup page (`#/setup`) — automate the whole stack](#stackflow-setup-page-setup--automate-the-whole-stack)
+10. [Rebuild the whole stack from scratch (checklist)](#rebuild-the-whole-stack-from-scratch-checklist)
+11. [Local development](#local-development)
+12. [API reference](#api-reference)
+13. [Data model & pricing rates (how to update)](#data-model--pricing-rates-how-to-update)
+14. [Updating the site after code changes](#updating-the-site-after-code-changes)
+15. [Troubleshooting](#troubleshooting)
+16. [Privacy & security](#privacy--security)
+17. [Limitations / HAVE-NOT](#limitations--have-not)
+18. [Credits & disclaimer](#credits--disclaimer)
 
-## Want EVERY feature online for free? (3rd-party free hosting)
+---
 
-GitHub Pages can only serve static files, so the local-only features (item tracking DB, local cache, inventory-wide search, Hypixel key, server-side skin chain) need a place that runs Python. Free options:
+## Architecture
 
-> **Note (Dec 2026):** Hugging Face Spaces now requires a paid PRO plan for Docker/Gradio Spaces (only Static Spaces stay free), so HF is no longer a free option for the full server. Use **Render** below instead.
+```
+                          ┌──────────────────────────────────────────────┐
+                          │  static/  — the ONE frontend (vanilla JS SPA) │
+                          │  app.js · style.css · itemStyles.css · imgs/  │
+                          └───────────────┬──────────────────────────────┘
+                                          │ copied by build scripts
+        ┌─────────────────────────────────┼──────────────────────────────────┐
+        ▼                                 ▼                                  ▼
+┌──────────────────┐            ┌────────────────────┐            ┌────────────────────────┐
+│ GitHub Pages     │            │ Render (Docker)    │            │ Cloudflare Worker + D1 │
+│ docs/ (static)   │            │ Dockerfile         │            │ worker/ (JS backend)   │
+│ + static-api.js  │            │ server.py (Python) │            │ + site/ (static assets)│
+│ (browser shim:   │            │ SQLite data/*.db   │            │ D1 = serverless SQLite │
+│  PitPanda,       │            │ full API + key     │            │ full API (PitPanda     │
+│  Crafty, bundled │            │ support            │            │ cache; no Hypixel key) │
+│  JSON)           │            │                    │            │ cron every 5 min       │
+└────────┬─────────┘            └─────────┬──────────┘            └───────────┬────────────┘
+         │                                │                                   │
+         └──────────────┬─────────────────┴─────────────────┬─────────────────┘
+                        ▼                                   ▼
+        ┌───────────────────────────────┐   ┌────────────────────────────────────────┐
+        │ Public data APIs (keyless)    │   │ Optional: Hypixel API (key, Python    │
+        │ PitPanda · PitPal · Crafty.gg │   │ server only) · Mojang · mc-heads ·     │
+        │ names.amplitudes.me · Mineskin│   │ Minotar · Crafatar · Visage · textures │
+        │ MinecraftAPI.net · MCProfiles │   └────────────────────────────────────────┘
+        └───────────────────────────────┘
+```
 
-1. **Render — free web service (recommended, no credit card, same code, no rewrite)**
-   - Sign up at render.com (GitHub login, no card needed).
-   - **Blueprint (3 clicks):** New → **Blueprint** → pick `BountyHunterCrypto/PitTool` → **Apply**. The repo root already contains `render.yaml` (Docker, `plan: free`, health check `/`, auto-deploy on push), and `Dockerfile` honours `$PORT`.
-   - **Or manually:** New → **Web Service** → connect the repo → Name `pittool-bountyhuntercrypto` (or any unique name), Language **Docker**, Root Directory `.`, Dockerfile `./Dockerfile`, Instance Type **Free**.
-   - Your full app is then at `https://pittool-bountyhuntercrypto.onrender.com` (or `https://<name>.onrender.com`) — every feature works, no shell needed.
-   - Free tier: 750 instance hours/month (enough for one service 24/7), **sleeps after 15 min idle** and wakes in ~1 min on the next request, **ephemeral disk** (SQLite item-tracking DB + `data/config.json` reset on restart/spin-down), 512 MB RAM. Optional: set `HYPIXEL_API_KEY` in Render's Environment tab (env vars survive restarts).
-2. **Railway — Free plan (no credit card)** — $5 of usage credits each month, up to 1 vCPU / 0.5 GB RAM, **0.5 GB volume storage** (so SQLite survives restarts, unlike Render free), sleeps after 5–10 min idle. Deploy from the same GitHub repo with the same `Dockerfile`; add a volume mounted at `/app/data`.
-3. **Cloudflare Workers + D1 (DONE — free, always on, no card, no sleep, full backend)** — the whole backend is ported to a JavaScript Worker with a D1 (serverless SQLite) database and the static frontend served from Cloudflare's asset CDN. See **“Cloudflare Worker + D1 (always-on free full backend)”** below for the 5-minute setup.
-4. **Vercel / Netlify serverless + free Postgres (Neon/Turso/Supabase)** — free tiers exist; needs porting the server to serverless handlers and moving SQLite to the hosted DB.
-5. **Oracle Cloud Always Free VM / Google Cloud Run free tier** — truly free 24/7 (Oracle ARM VM) or scale-to-zero containers (Cloud Run 180k vCPU-s/month); both require a credit card for signup and manual setup.
-6. **Hugging Face Spaces PRO ($9/month)** — same Dockerfile + `README.hf.md`; only worth it if you already have PRO (free Docker Spaces are no longer available).
-7. **GitHub Actions cron cache (partial only)** — a scheduled Action can pre-fetch leaderboards/players into static JSON for Pages, but cannot do on-demand lookups or item tracking for arbitrary players.
+**Key idea:** one frontend, three backends.
 
-## Cloudflare Worker + D1 (always-on free full backend)
+| | GitHub Pages (`docs/`) | Render (`server.py`) | Cloudflare Worker (`worker/`) |
+|---|---|---|---|
+| Cost | $0 forever | $0 (750 h/month, sleeps 15 min idle) | $0 (100k req/day, never sleeps) |
+| Needs a card? | No | No | No |
+| Hosting | GitHub CDN | Render Docker | Cloudflare edge + D1 |
+| Data layer | Browser: `static-api.js` intercepts `/api/*` → bundled `prices.json` / `enchants.json` + CORS-friendly APIs (PitPanda, Crafty.gg) | Python + SQLite (`data/pitpanda.db`) | JS + D1 (`worker/schema.sql`) |
+| Hypixel API key | ❌ | ✅ (optional) | ❌ (uses PitPanda cache) |
+| Item tracking / passports / enchant history | ❌ (placeholder only) | ✅ | ✅ (D1) |
+| Local-cache leaderboards / recent lookups | ❌ | ✅ | ✅ |
+| Global item search (cached inventories) | ❌ (PitPanda global only) | ✅ | ✅ + PitPanda global |
+| Global search price / glossary / currency matches | ✅ | ✅ | ✅ |
+| Price check, calculator, currency table, enchant guide, seed tools, slime finder | ✅ | ✅ | ✅ |
+| Players hub (favorites/recents local; active players + autocomplete + latest wipe + year stats via PitPal) | favorites/recents only (PitPal blocks CORS) | ✅ | ✅ |
+| Year in the Pit (`#/wrapped`) | global stats ❌, per-player recap ✅ (from player data) | ✅ | ✅ |
+| Skin + name history | Crafty.gg only (client-side canvas renders) | 7 providers | 7 providers |
+| Auto-deploy | on push (Pages build) | on push (Render Auto-Deploy + Deploy Hook workflow) | on push (GitHub Actions → wrangler) |
+| Stackflow Setup page (`#/setup`) | ✅ works (GitHub API) | ✅ | ✅ |
 
-The repo contains a complete Cloudflare Worker port of the backend in `worker/` (JS modules, D1 schema, deploy script) and a GitHub Action (`.github/workflows/deploy-worker.yml`) that deploys it on every push. Free plan limits: 100,000 Worker requests/day (static asset requests are free and unlimited), D1 5 GB storage + 5M reads/day + 100k writes/day, cron triggers included — **no credit card, no sleeping, no cold starts**.
+---
 
-**What works on the Worker** (everything except direct Hypixel-API-key lookups — it uses PitPanda's public API like the static build):
-- Player lookup with stats, inventories, loadout, prestige, global ranks (PitPanda public API)
-- **D1 persistence**: player cache, item tracking for ALL items, item passports/history, enchant history, snapshots/history chart, local-cache leaderboards, positions, online sessions/presence (lookups + 5-minute cron poller), recent lookups
-- Global search (local D1 items + PitPanda global item index + price/glossary/currency matches)
-- Similar items (D1 local + PitPanda global with owner names), item search, tracking feed
-- Price check (bundled `prices.json`, live PitPal listings), currency table, fixed NPC prices, enchant guide (bundled `enchants.json`)
-- Avatars/body/skin images (proxied from PitPal/mc-heads/Minotar/Crafatar/Visage), skin + name history from Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles, names.amplitudes.me, PitPal and Mojang (faces/bodies rendered client-side on canvas)
-- Stat card SVG, PitPal players hub (active players, autocomplete, Year in the Pit, latest wipe), random player
+## Repository map
 
-**One-time setup (free, ~5 minutes):**
-1. Create a Cloudflare account → **Workers & Pages**.
-2. Create an API token: **My Profile → API Tokens → Create Token** → template **Edit Cloudflare Workers**, then add permission **Account → D1 → Edit**.
-3. Copy your **Account ID** (Workers & Pages overview page, right sidebar).
-4. GitHub repo → **Settings → Secrets and variables → Actions** → add repository secrets:
-   - `CLOUDFLARE_API_TOKEN` = the token
-   - `CLOUDFLARE_ACCOUNT_ID` = the account id
-   - (optional) repository **variable** `D1_DATABASE_ID` if you created a D1 database manually — otherwise the workflow creates `pittool-db` automatically on first run.
-5. Push to `main` (or run **Actions → Deploy Cloudflare Worker → Run workflow**). The workflow builds `site/` + `worker/data/*.json`, creates the D1 database if missing, applies `worker/schema.sql`, and runs `wrangler deploy`.
+```
+pitpanda-local/                         (= repo root, github.com/BountyHunterCrypto/PitTool)
+├─ server.py                 Python stdlib HTTP server: all /api/* endpoints, NBT parser, player
+│                            conversion, SQLite cache, item tracking, price/enchant data tables,
+│                            PitPal proxy, self-tests (`python server.py test` → 135 tests)
+├─ static/                   THE frontend (served by every backend)
+│  ├─ index.html             app shell: topbar nav, Display switch, global search, tooltip/modal roots
+│  ├─ app.js                 vanilla JS SPA (~4k lines): hash router + every page/modal/component
+│  ├─ style.css              all styling (dark theme, cards, tables, calculator, setup page…)
+│  ├─ itemStyles.css         Minecraft item id/meta → sprite-atlas CSS classes (from PitPanda frontend)
+│  ├─ imgs/                  blocks_items.png sprite atlas + potion/leather sprites
+│  └─ static-api.js          browser API shim used ONLY by the GitHub Pages build (docs/index.html)
+├─ build_pages.py            builds docs/ (Pages): copies static/ → docs/static/, bundles
+│                            docs/static/prices.json + enchants.json, injects static-api.js
+├─ docs/                     generated GitHub Pages output (index.html, static/*, .nojekyll)
+├─ Dockerfile                Render/Railway/HF container: python:3.12-slim, honours $PORT
+├─ render.yaml               Render Blueprint: free plan, Docker, health check /, autoDeploy
+├─ worker/                   Cloudflare Worker backend (JavaScript ES modules)
+│  ├─ index.js               entry: fetch() routes /api/* → api.js, else ASSETS; scheduled() = presence poller
+│  ├─ api.js                 all API handlers (player, leaderboard, items, search, tracking, similar,
+│  │                         prices, enchants, recent, random, pitpal proxy, images, card)
+│  ├─ db.js                  D1 layer: savePlayer, logItemEvents, playerItemHistory, snapshots,
+│  │                         positions, presence, importPitpalHistory, read helpers
+│  ├─ pitpanda.js            PitPanda public API client + buildPlayerFromPitPanda + PitPal listings
+│  ├─ images.js              avatar/body/skin proxies + skin/name history from 7 providers
+│  ├─ data.js                bundled enchants/prices JSON imports + enchant index + lore parser
+│  ├─ util.js                helpers (stripMc, uuid, json, base64, sha256, png size, hash)
+│  ├─ schema.sql             D1 schema (players, items, snapshots, item_events, presence_*)
+│  ├─ deploy.mjs             CI deploy script: find/create D1 DB → write wrangler.deploy.toml →
+│  │                         apply schema remotely → `wrangler deploy`
+│  └─ data/                  generated by build_worker_site.py: enchants.json + prices.json
+├─ site/                     generated by build_worker_site.py: Worker static assets (index.html + static/)
+├─ wrangler.toml             Worker config: name pittool, assets ./site, run_worker_first /api/*,
+│                            cron */5 * * * *, D1 binding DB → pittool-db (placeholder database_id)
+├─ build_worker_site.py      builds site/ + worker/data/*.json from static/ + server.py tables
+├─ package.json / package-lock.json   devDependency wrangler; scripts worker:dev / worker:deploy /
+│                                     worker:db:local / build:worker-site / pages:build
+├─ .github/workflows/
+│  ├─ deploy-render.yml      on push to main → POST $RENDER_DEPLOY_HOOK (auto-deploy Render)
+│  └─ deploy-worker.yml      on push to main → build site/data → create D1 if missing → deploy Worker
+├─ data/
+│  ├─ pitmaster.json         level/prestige tables, 154 mystic enchants, perks, killstreaks, renown, etc.
+│  ├─ pitpanda.db            SQLite cache (created at runtime, gitignored)
+│  ├─ config.json            saved Hypixel key (created by Settings, gitignored)
+│  └─ skins/                 cached skin PNGs + history renders (gitignored)
+├─ README.hf.md              Hugging Face Space README (HF Docker now needs PRO — optional)
+├─ .dockerignore .gitignore
+└─ README.md                 this file
+```
 
-Your full app is then at **`https://pittool.<your-subdomain>.workers.dev`** (the exact URL is printed at the end of the workflow log and in Cloudflare → Workers & Pages → pittool). Every push to `main` auto-deploys. Until the secrets are added the workflow skips the deploy step with a notice (it won't fail).
+---
 
-**Local Worker development:** `npm install` → `npx wrangler d1 execute pittool-db --local --file=worker/schema.sql` → `npm run worker:dev` (http://127.0.0.1:8788). Build the static assets/data first with `python build_worker_site.py`.
+## Features
 
-## Auto-deploying Render on every push
+### Players & profiles
+- **Player search** — username or UUID; Mojang resolution; autocomplete (local cache + PitPal autocomplete on the Players hub); press `/` to focus the top search box.
+- **Profile page** — rank/prefix, level + prestige badge, gold, playtime, online status, last seen, bounty (+bump count), prestige XP/gold/renown progress bars, highlights strip, full stats table, global ranks (PitPanda), scammer flag, Discord tag, UUID formats card (dashed / undashed / uppercase / Bukkit / NBT int-array, all copyable).
+- **Inventories** — main (hotbar moved to bottom), armor, ender chest, stash, mystic well; **real Minecraft item textures** from the sprite atlas (swords, bows, armor, dyed leather, Tier III colored pants, potions, heads, blocks); hover tooltips with Minecraft `§` colors + **pricing line**; click any item for the item popup.
+- **Loadout / Prestige / Recent Gains** — equipped perks, killstreaks, upgrades, renown unlocks; prestige timeline; "+X kills / +Y gold / +Z XP since last refresh" + sparklines from stored snapshots.
+- **Compare Players** (`#/compare?a=&b=`) — 25 stats head-to-head.
+- **Stat Card** (`/api/card/<name>.svg`) — shareable 900×430 SVG, view + download.
+- **Export JSON** — download the processed player object.
+- **Online sessions** — lookup-time presence + background poller (Python: `--poll-interval`, default 600 s; Worker: cron every 5 min); Sessions tab with start/end/duration/source/total tracked time. Hypixel exposes no login history, so only observed sessions exist.
+- **Skin history tab** — Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles, names.amplitudes.me, PitPal (names), Mojang (current), NameMC attempt; merged by skin pixel hash; body/face renders, first seen, changed date, estimated time worn, sources, download; name history with dates. Python renders server-side; Worker sends raw skins and the frontend renders faces/bodies on canvas.
 
-Render should auto-deploy from `render.yaml` (`autoDeploy: true`), but if pushes don't trigger a deploy:
+### Items, tracking & search
+- **Mystic Item Search** (`#/items`) — cached items by enchant, name, nonce, owner; item-type + min-tier filters.
+- **Find Similar Items** (`#/similar`) — exact same enchants & tiers (local cache + PitPanda global item index, owner names resolved); "same enchants, different tiers" close matches.
+- **Item tracking for ALL items** — mystics per nonce (`item_events`: `first_seen`, `owner_change`, `state_change` with Before→After diff + plain-English explanation); regular items keyed `p:<itemId>:<meta>:<lowercase name>` per player (first/last seen, slot, count/lore changes, every cached player seen with it).
+- **Item passport** (`#/item/<key>`) — current holder, owner chain with timestamps, timeline, multi-holder warnings, regular-item info box.
+- **Item Tracking feed** (`#/tracking`) — recent events with type filter.
+- **Global search** (`#/search`, top bar) — players, all cached items, enchants (smart parsing: `tier 3 exe` → Executioner III, slang aliases), **💰 price guide matches**, **📖 glossary matches**, **💱 currency rows**, leaderboard stats, pages. Filters: player, tier, min/max enchants, min/max tokens, item type, rare-only.
+- **Enchant Guide** (`#/enchants`) — all 154 Pit enchants with per-tier descriptions, RARE! flag, type/pool, classes, slang; mechanics cards (tokens, Mystic Well costs, gemming, RARE! prefixes, re-enchanting, pools); search + type + rare filters. Item popup → **✨ Possible enchants** and **📈 Enchant history**.
 
-1. **Check Render's built-in auto-deploy:** Render dashboard → `pittool-bountyhuntercrypto` → **Settings → Build & Deploy → Auto-Deploy = Yes** (and Account Settings → GitHub → make sure the Render GitHub app has access to `BountyHunterCrypto/PitTool`).
-2. **Guaranteed fallback — Deploy Hook + GitHub Action** (`.github/workflows/deploy-render.yml`, already in the repo):
-   - Render → service → **Settings → Deploy Hook → Create Deploy Hook** → copy the URL (`https://api.render.com/deploy/srv-...?key=...`).
-   - GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**: name `RENDER_DEPLOY_HOOK`, value = that URL.
-   - Done. Every push to `main` now calls the hook and Render redeploys the latest commit automatically (the workflow skips with a notice until the secret exists).
+### Pricing (everything priced, with sources)
+- **Price Check & Pit Slang** (`#/prices`) — 38 price items / 97 quotes cross-referenced from 15 sources; every quote shows price, speaker, source, date, note, "Open source ↗"; newest quote tagged latest; 23-term glossary; IRL-trading warning; live PitPal trade listings.
+- **Search is name-first** — `vile` → only Chunk of Vile (+ Vile glossary); `exe 3` → Executioner III (plain); `sweaty cf` → Sweaty + CF combo; `bread` → Bread; quote text only searched when no name matches.
+- **Currency comparison table** — 28 rows comparing gold / vile / fresh pants / PB / water (USD) for vile, fresh pants, PB, stack, water, fresh sword/bow, sewer/aqua/dark/rage pants, aqua/dark/rage PBs, feathers, funky feather, gems, cactus, ghelm, mini cake, hidden jewel pants/sword, archangel, armageddon, bread, sewer rubbish, fish, milk/worm/aegis — with notes + source links.
+- **🧮 Price calculator** — default **1 vile**, editable **Amount** box + **searchable Unit picker** (type `rage`, `dark`, `pb`, `gold`, `water`, `fresh`, `aqua`, `sewer`, `stack`, `gems`…), quick-example buttons, instant results: Gold, Water (USD), Pure/fresh pants, Vile, PB, Stack, Rage pants, Dark pants, Aqua pants, Sewer pants, Fresh sword, Fresh bow, Cactus, Feathers, Gems, Ghelm + "All units" table, each with typical value, low–high range and the math shown.
+- **🔁 Quick conversions** — auto-generated cards: `1 Fresh pants = 2–4 vile ≈ 0.1–0.22 PB ≈ $0.13–0.36`, `1 vile buys 0.25–0.5 fresh pants`, `$1 buys 11–16 vile · 2.75–8 fresh pants · 0.55–0.89 PB`, `1 rage pants = 17 vile`, `1 dark pants = 4–5 vile`, etc.
+- **Item pricing everywhere** — hover tooltip price line; item popup **💰 Pricing** section (currency table for the base item + latest quote per matched enchant + source links + "View all quotes →") and **💰 View prices** button; item cards (similar/search/items) show price line + **💰 View prices** link. Matches base item type + enchant entries (single and combos).
+- **Fixed NPC prices** — Mystic Well table, 28 perks, 32 killstreaks, 64 renown upgrades (gold/renown costs).
 
-## Run it
+### Players hub & Year in the Pit (PitPal-style, improved)
+- **Players hub** (`#/players`, nav "Players") — search with PitPal autocomplete, **⭐ Favorites** + **🕘 Recent searches** (local browser storage, no login, covered by privacy opt-out), **🟢 Active Players** (random high-XP PitPal players with face/level/pure + Shuffle), recently looked up on this site, **📅 The Pit this year** (players this year, total players, wipes, resources lost, latest wipe).
+- **Year in the Pit** (`#/wrapped?q=<player>`) — global yearly stats + per-player recap (playtime, kills, K/D, K+A/D, XP, lifetime gold, best streak, renown, contracts, Tier III mystics, mystic items held, tokens, RARE! enchants, sessions/time, bounty), favourite enchants, PitPal year rankings (#rank of players this year).
+- Profile buttons: **☆ Favorite**, **📅 Year in the Pit**.
+
+### Other
+- **Leaderboards (infinite / lazy-loaded)** — local cache + **live global leaderboard from PitPanda, paginated 100 players per page via `?page=N`** (page 0 = ranks 1–100, page 120 = ranks ~11,901–12,000, page 2000+ works → hundreds of thousands of players). Prev/Next, **Jump to page #** box, 25/50/100 rows per page, 47 stats grouped; pages are cached 10 min (Python) / 5 min (Worker edge cache) and 429s fall back to stale cache or a Retry button. **🔎 Find a player's rank** looks up ANY player (IGN/UUID) for the selected stat: PitPal `leaderboard-positions` gives the exact global rank + all ~56 tracked stat ranks, with a PitPanda page binary-search fallback for stats PitPal doesn't index (e.g. Tier III mystics) — verified: ElReyCurro = Kills #3,833 (71,764) · Playtime #3,687 · Tier III Mystics #1,054. Home mini leaderboards have per-slot stat dropdowns (saved `pt_home_lbs`).
+- **Display modes: Names / Tags / Obscure** — global top-bar switch (persisted) + per-item 👁 button; explainer bar under header.
+- **Button help tooltips** — every button/select/input gets a hover explanation automatically (`annotateHelp` + `HELP_TEXT`).
+- **Privacy & browser storage** — Settings discloses all localStorage keys (`pt_display_mode`, `pt_tools`, `pt_prefs_enabled`, `pt_home_lbs`, `pt_favorites`, `pt_recent_players`, …), opt-out checkbox (deletes stored values), clear button.
+- **Seed Tools** (`#/tools`) — 39 Chunkbase apps with seed pre-filled (open in new tab; X-Frame-Options deny), backups (MCSeedMap.net, Seedmap.app, MCSeedMap.com, Cubiomes Viewer, Amidst), **offline Java slime-chunk finder** (BigInt Random) with 17×17 grid + nearest list.
+- **🚀 Stackflow Setup** (`#/setup`) — see [below](#stackflow-setup-page-setup--automate-the-whole-stack).
+
+---
+
+## Data sources
+
+| Source | Key? | Used for |
+|---|---|---|
+| **Hypixel API** | free key (optional) | Live stats, inventories (gzipped NBT), loadout, online status — Python server only |
+| **PitPanda public API** | no | `/api/bot/profile` (inventories, perks, killstreaks, upgrades, renown, stats, progress, rankings, online), `/api/chattriggers` (prestige history, flags, last logout), `/api/playerDoc`, `/api/leaderboard/<stat>`, `/api/itemsearch/<key><tier>,…`, `/api/randomplayers` |
+| **PitPal public API** | no (browser CORS blocked → proxied) | `/api/ign/random-high-xp` (active players), `/api/ign/autocomplete`, `/api/ign/wrapped-stats`, `/api/ign/latest-wipe`, `/api/ign/wrapped-year-positions/<uuid>`, `/api/ign/name-history/<uuid>`, `/api/ign/playtime-history/<uuid>`, `/api/ign/face/<id>`, `/api/listings` |
+| **Crafty.gg** | no | Skin history (embedded PNGs + dates), username history (CORS-enabled → also works on Pages) |
+| **Mojang** | no | Username → UUID, session profile (current skin/name), name→UUID lookups |
+| **names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles** | no | Extra skin + name history providers (Worker / Python server) |
+| **mc-heads, Minotar, Crafatar, Visage, Crafthead, Mineatar, Laby** | no | Avatar / body / skin image fallbacks (server chain + browser fallback chain) |
+| **cron-job.org** | free account | Optional keep-alive ping for Render free (every 10 min) |
+| **GitHub / Render / Cloudflare APIs** | user tokens (Setup page only) | Stackflow Setup: Pages, secrets, workflow dispatch, Worker URL |
+
+Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403), namet.ag / PitMart (403), mcprofile.io (503), r3born.gay (unreachable), 25karma (needs server-side Hypixel key), Laby history API (challenge token), PitPal player lookup (client token). No bypass attempted.
+
+---
+
+## Storage, scaling & backups
+
+| Store | Free limit | Good for |
+|---|---|---|
+| **Cloudflare D1** (current Worker DB) | **5 GB**, 5M rows read/day, 100k rows written/day | Players (~10 KB JSON each → tens of thousands of players fit easily), items, item events, snapshots, presence. No realistic limit for a personal/friends Pit tool. |
+| **SQLite on Render** | ephemeral (resets on restart/sleep) | Cache only; Render Starter $7/mo + persistent disk $0.25/GB/mo for persistence |
+| **Cloudflare R2** | 10 GB storage + free egress (needs card on file) | Skin PNGs / image cache / DB backups (S3-compatible API) |
+| **Cloudflare KV** | 1 GB, 100k reads/day, 1k writes/day | Small config/cache blobs |
+| **Turso (libSQL)** | 9 GB, 500 databases | SQLite-compatible hosted DB if you outgrow D1 |
+| **Neon / Supabase Postgres** | 0.5 GB / 500 MB DB (+1 GB files) | Relational DB if porting the Python server to Postgres |
+| **GitHub Releases / repo** | repo 1 GB recommended, release assets 2 GB/file | Downloadable **backups** (e.g. export D1/SQLite dump) and `docs/` Pages hosting |
+| **MediaFire / Google Drive / Dropbox** | 10 GB / 15 GB / 2 GB | **Not usable as a live backend**: no server-side API for dynamic app reads/writes (MediaFire has no official public API; Drive/Dropbox need OAuth tokens + CORS-hostile downloads), file-sharing ToS not meant for app databases. Only suitable for manually storing exported backup files. |
+
+- **Where the data lives now:** Worker → D1 `pittool-db`; Render/local → `data/pitpanda.db`; Pages → none (static). Skins/history images are cached in `data/skins/` on the Python server, fetched on demand on the Worker (no image storage used).
+- **Multiple accounts:** don't stack free tiers across work/personal accounts to dodge limits (against provider ToS and fragile). Use the free tier of the project you actually deploy, or one paid upgrade if you ever need more. For this app the 5 GB D1 free tier is already far more than enough (50k players × ~10 KB ≈ 500 MB).
+- **Backups:** export from D1 with `npx wrangler d1 export pittool-db --remote --output=pittool-backup.sql` (and `sqlite3 data/pitpanda.db .dump` locally), then store the file in a private GitHub repo/Release, R2, or any file host you like (MediaFire is fine for this manual backup use).
+
+---
+
+## Hosting target 1 — GitHub Pages (static)
+
+- Output folder: `docs/` — built by `python build_pages.py` (copies `static/` → `docs/static/`, writes `docs/static/prices.json` + `docs/static/enchants.json`, injects `window.PITTOOL_STATIC = true` + `static/static-api.js` into `docs/index.html`, adds `.nojekyll`).
+- `static-api.js` overrides `window.fetch` for `/api/*` and serves: bundled prices/enchants JSON, live PitPanda player builder, global leaderboards, similar items, global search (+ price/glossary/currency matches), price filter, skin history via Crafty.gg (client-side canvas face/body renders). Local-only endpoints return helpful "needs the full backend" errors.
+- Enable: repo **Settings → Pages → Build and deployment → Source: Deploy from a branch → Branch: `main`, folder `/docs`** (or let `#/setup` enable it via API).
+- Every push to `main` triggers the built-in `pages build and deployment` workflow automatically.
+- Custom domain: add in Pages settings (2 free custom domains per Render workspace irrelevant here; Pages custom domains are free).
+
+---
+
+## Hosting target 2 — Render (full Python backend)
+
+- Files: `Dockerfile` (`python:3.12-slim`, `CMD sh -c "python server.py --host 0.0.0.0 --port ${PORT:-7860}"`), `render.yaml` (Blueprint: `type: web`, `runtime: docker`, `plan: free`, `region: oregon`, `healthCheckPath: /`, `autoDeploy: true`, env `HYPIXEL_API_KEY` with `sync: false`).
+- **First-time setup (3 clicks):** Render dashboard → **New → Blueprint** → pick the repo → **Apply** → (optional) paste `HYPIXEL_API_KEY` → **Deploy Blueprint**. Service name must be globally unique (`pittool-bountyhuntercrypto`).
+- Result URL: `https://pittool-bountyhuntercrypto.onrender.com`.
+- Free tier facts: **750 instance hours per calendar month** (resets on the 1st; unused don't roll over; 750 h covers one always-on service: 720 h in a 30-day month, 744 h in a 31-day month), **sleeps after 15 min idle** (wake ≈ 50 s), **ephemeral disk** (SQLite `data/pitpanda.db` + `data/config.json` reset on restart/spin-down; env vars survive), 512 MB RAM, 5 GB bandwidth/month, 500 build minutes/month. Exceeding 750 h suspends free services until next month.
+- **Auto-deploy (both options work, pick one or both):**
+  - **A — Render native:** service → **Settings → Deploy → Auto-Deploy = `On Commit`** (this is Render's current name for auto-deploy; there is no "Build & Deploy" section anymore — it's split into **Build** and **Deploy** in the right sidebar). Also ensure Render's GitHub app can access the repo (Account Settings → GitHub).
+  - **B — Deploy Hook + GitHub Action (works even if A doesn't fire):** Render → service → **Settings → Deploy → Deploy Hook** → copy `https://api.render.com/deploy/srv-…?key=…` → GitHub repo → Settings → Secrets and variables → Actions → secret **`RENDER_DEPLOY_HOOK`** = that URL. `.github/workflows/deploy-render.yml` then POSTs the hook on every push to `main`. (Skips gracefully if the secret is missing.)
+- **Keep-alive (optional, Render only):** cron-job.org free account → Create cronjob → URL `https://<your-service>.onrender.com/` → **Every 10 minutes** (`*/10 * * * *`) → GET → no auth/headers/body → timeout 60 s if allowed else 30 s → Save. Uses ~720–744 of the 750 free hours/month. Settings: Notifications all off (keep "job disabled due to failures" on), Advanced defaults, "Treat redirects 3xx as success" off.
+- Updating data without restart: nothing to do; push to `main` → Auto-Deploy/hook rebuilds the Docker image (~20–40 s).
+- Reset/redeploy: `Manual Deploy ▾ → Deploy latest commit` (service page, top-right) — only needed if you want to force it.
+
+---
+
+## Hosting target 3 — Cloudflare Worker + D1 (always-on full backend)
+
+- Free plan: **100,000 Worker requests/day** (static asset requests are free & unlimited and don't count), **D1**: 5 GB storage, 5M rows read/day, 100k rows written/day, **Cron Triggers** included (used every 5 min for presence polling), **no credit card, no sleeping, no cold starts**.
+- Files: `worker/*` (see repo map), `wrangler.toml`, `worker/schema.sql`, `worker/deploy.mjs`, `build_worker_site.py`, `.github/workflows/deploy-worker.yml`.
+- **What works:** everything the Python server does except direct Hypixel-API-key lookups (Worker uses PitPanda's public API for players; `POST /api/config` returns a friendly explanation). All D1-backed features work: item tracking/passports/enchant history, snapshots, local leaderboards, positions, presence sessions (+ cron), recent lookups, global search (D1 + PitPanda global index), similar items, prices (bundled + live PitPal listings), enchants, PitPal proxy, images (proxied), skin/name history (7 providers; canvas renders client-side), stat card SVG.
+- **One-time setup (or use `#/setup`):**
+  1. Create a Cloudflare account → Workers & Pages.
+  2. Create an API token: My Profile → API Tokens → Create Token → template **Edit Cloudflare Workers** + permission **Account → D1 → Edit**.
+  3. Copy your **Account ID** (Workers & Pages overview, right sidebar).
+  4. GitHub repo → Settings → Secrets and variables → Actions → secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` (optional variable `D1_DATABASE_ID` if you created the DB yourself).
+  5. Push to `main` or run **Actions → Deploy Cloudflare Worker (PitTool) → Run workflow**.
+- What the workflow does: `npm ci` → `python build_worker_site.py` (writes `site/` + `worker/data/*.json`) → `node worker/deploy.mjs` → `wrangler d1 list --json`; creates `pittool-db` if missing; writes `wrangler.deploy.toml` with the real `database_id`; `wrangler d1 execute pittool-db --remote --file=worker/schema.sql --yes`; `wrangler deploy`.
+- URL: `https://pittool.<your-subdomain>.workers.dev` (printed in the workflow log; shown on `#/setup` if the Cloudflare API is reachable from the browser).
+- **Local Worker dev:** `npm install` → `npx wrangler d1 execute pittool-db --local --file=worker/schema.sql` → `python build_worker_site.py` → `npm run worker:dev` (http://127.0.0.1:8788). `wrangler.toml`'s placeholder `database_id` is fine for local dev.
+- **Worker cron:** `[triggers] crons = ["*/5 * * * *"]` → `scheduled()` in `worker/index.js` polls up to 10 recently tracked players via PitPanda `bot/profile` and records presence.
+
+---
+
+## Secrets, variables & GitHub Actions workflows
+
+| Name | Type | Where it goes | Purpose |
+|---|---|---|---|
+| `RENDER_DEPLOY_HOOK` | secret | GitHub Actions | `deploy-render.yml` POSTs it on push → Render redeploys |
+| `CLOUDFLARE_API_TOKEN` | secret | GitHub Actions | Worker deploy + D1 create/apply (token needs Workers Scripts:Edit, D1:Edit) |
+| `CLOUDFLARE_ACCOUNT_ID` | secret | GitHub Actions | Cloudflare account for wrangler |
+| `D1_DATABASE_ID` | variable (optional) | GitHub Actions | Skip auto-create: use this existing D1 database id |
+| `HYPIXEL_API_KEY` | secret or Render env var | GitHub Actions → Render? (Render needs it as an **env var** in the service's Environment tab; the secret is only for reference/local) | Live Hypixel data on Render/local Python server |
+| `HYPIXEL_API_KEY` | env / `data/config.json` / `--key` | Python server | Same as above |
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| Pages `pages build and deployment` (built-in) | push to `main` | Publishes `docs/` to https://bountyhuntercrypto.github.io/PitTool/ |
+| `Deploy Render (PitTool)` (`.github/workflows/deploy-render.yml`) | push to `main` + manual | `curl -X POST $RENDER_DEPLOY_HOOK`; skips with a notice if secret missing |
+| `Deploy Cloudflare Worker (PitTool)` (`.github/workflows/deploy-worker.yml`) | push to `main` (paths: worker/**, static/**, build_worker_site.py, wrangler.toml, server.py, package*.json, the workflow) + manual | `npm ci` → build `site/`+data → create D1 if missing → apply schema → `wrangler deploy`; skips with a notice if secrets missing |
+
+---
+
+## Stackflow Setup page (`#/setup`) — automate the whole stack
+
+A page **in the site itself** (nav **Setup**, also linked from Settings) that configures the entire stack from the browser using each provider's own API. Fill in fields → press **🚀 Run full setup**.
+
+**What it automates (via `api.github.com`):**
+1. Verifies the GitHub token (`GET /user`) and repo access (`GET /repos/{owner}/{repo}`).
+2. **Enables GitHub Pages** (`POST /repos/{owner}/{repo}/pages` → branch `main`, folder `/docs`; 409 = already enabled) and triggers a Pages build.
+3. **Saves GitHub Actions secrets** (encrypted in-browser with a libsodium sealed box via tweetnacl loaded from jsDelivr): `RENDER_DEPLOY_HOOK`, `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `HYPIXEL_API_KEY` — only the ones you filled in.
+4. **Cloudflare info (best-effort):** verifies the token (`GET /user/tokens/verify`) and reads the `workers.dev` subdomain (`GET /accounts/{id}/workers/subdomain`) to show your Worker URL. The D1 database itself is created by the workflow (`deploy.mjs`), so no Cloudflare API access is required for the setup to succeed.
+5. **Triggers the workflows** via `POST /repos/{owner}/{repo}/actions/workflows/<file>/dispatches`: `deploy-render.yml` (if a hook was saved) and `deploy-worker.yml` (if Cloudflare creds were saved).
+6. Shows result cards with links: Pages URL, Render URL, Worker URL, Actions runs, cron-job.org keep-alive (with copyable URL/settings).
+
+**Extra buttons:**
+- **🍴 Fork this repo to my account** — `GET /user` → `POST /repos/{owner}/{repo}/forks` → fills Owner/Repository with your fork. (Lets anyone make their own PitTool stack.)
+- **🔍 Verify tokens** — read-only checks (GitHub user/repo, hook format, Cloudflare token).
+- **🧹 Clear secrets from this page** — wipes all secret fields and log.
+- **📋 Copy URL** — copies the Render URL for the keep-alive cron; link to cron-job.org create page.
+
+**Tokens you need (only what you want to automate):**
+- **GitHub classic PAT** with scopes `repo` + `workflow` — one-click create link on the page (`https://github.com/settings/tokens/new?scopes=repo,workflow&description=PitTool%20Stackflow%20Setup`). (Fine-grained alternative: Contents read, Actions read/write, Secrets read/write, Variables read/write, Pages read/write, Metadata read.)
+- **Render Deploy Hook URL** — Render → service → Settings → Deploy → Deploy Hook (copy).
+- **Cloudflare API token + Account ID** — token with Workers Scripts:Edit + Account D1:Edit; account id from Workers & Pages overview.
+- Optional: Hypixel API key (Render/local live data).
+
+**Security model:** tokens live only in the input fields/page memory; they are **never** written to localStorage, never sent to our server, and only sent to `api.github.com` / `api.cloudflare.com` when you click a button. Reload = gone. Use a temporary token and revoke it after setup if you like. Nothing is logged anywhere except the on-page log.
+
+**What it cannot do (still manual, one-time):**
+- Create the Render service itself (Render's Blueprint flow: dashboard.render.com → New → Blueprint → repo → Apply).
+- Create a Cloudflare account / API token (links provided).
+- Create the cron-job.org job (values provided + copy button + direct link; cron-job.org has no open browser API used here).
+
+---
+
+## Rebuild the whole stack from scratch (checklist)
+
+1. **Fork** `BountyHunterCrypto/PitTool` (or use `#/setup` → Fork button). Keep the folder structure as-is (`server.py`, `static/`, `worker/`, `docs/`, `site/`, workflows).
+2. **GitHub Pages:** Settings → Pages → Deploy from branch → `main` / `/docs` (or `#/setup` does it). Site: `https://<you>.github.io/<repo>/`.
+3. **Render (optional, full Python backend):** dashboard.render.com → New → Blueprint → pick repo → Apply. Service `pittool-<something>` (globally unique). Optional env var `HYPIXEL_API_KEY`.
+4. **Render auto-deploy:** Settings → Deploy → **Auto-Deploy = On Commit**; and/or copy the **Deploy Hook** into GitHub secret `RENDER_DEPLOY_HOOK` (`.github/workflows/deploy-render.yml` calls it on push). Both = double insurance.
+5. **Keep Render awake (optional):** cron-job.org job → Render URL, every 10 min, GET, no auth, timeout 60/30. (750 free hours/month covers one always-on service.)
+6. **Cloudflare Worker (optional, always-on):** account → API token (Edit Cloudflare Workers + D1:Edit) + Account ID → GitHub secrets `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` → run `Deploy Cloudflare Worker (PitTool)` workflow (or push). It creates D1 `pittool-db`, applies `worker/schema.sql`, deploys → `https://pittool.<subdomain>.workers.dev`.
+7. **Or skip 2–6 and use the Setup page:** open `https://<your-site>/#/setup`, paste GitHub token + Render hook + Cloudflare creds, press **🚀 Run full setup** — it does steps 2, 4, 6 for you and prints all links.
+8. **Verify:** open Pages URL (nav has Home, Players, Leaderboards, Item Search, Item Tracking, Price Check, Enchant Guide, Seed Tools, Setup, Settings); search `vile` in top bar → price/glossary/currency sections; Price Check → calculator shows `1 vile → 5,000g`; `#/players` loads Active Players; `#/players/ElReyCurro` loads a profile; Actions tab shows green runs.
+
+---
+
+## Local development
 
 ```powershell
 cd pitpanda-local
 python server.py                 # http://localhost:8777 — works immediately, no API key needed
-python server.py --demo          # same, plus 3 sample players with fake history
+python server.py --demo          # + 3 sample players with fake history
 python server.py --port 9000
-python server.py --poll-interval 600 --poll-limit 20   # online-status poller (defaults; 0 disables)
-python server.py test            # 122 offline self-tests
+python server.py --poll-interval 600 --poll-limit 20   # presence poller (0 disables)
+python server.py test            # 135 offline self-tests
 ```
 
-## Multi-source aggregation (works without a key)
+Hypixel API key (optional): Settings → paste → Save (stored in `data/config.json`), or `python server.py --key YOUR_KEY`, or env `HYPIXEL_API_KEY`. Free key: https://developer.hypixel.net/.
 
-Player lookups combine several sources, in order:
+```powershell
+# rebuild static outputs
+python build_pages.py            # docs/ (GitHub Pages)
+python build_worker_site.py      # site/ + worker/data/{prices,enchants}.json (Worker)
+node --check static\app.js       # JS syntax checks
+node --check static\static-api.js
+node --check worker\api.js
 
-| Source | Key needed | What it provides |
-| --- | --- | --- |
-| **Hypixel API** | yes (free) | Live stats, inventories, loadout, item tracking, online status |
-| **PitPanda public API** | no | `/api/bot/profile` (inventories: main, armor, ender chest, stash, well + perks, killstreaks, upgrades, renown shop + stats, progress bars, global rankings), `/api/chattriggers` (prestige history, displays/scammer flags, last logout), `/api/playerDoc` (stats fallback), `/api/leaderboard/<stat>` (global top 100), `/api/position`, `/api/randomplayers` |
-| **Mojang API** | no | Username → UUID resolution |
-| **Skin providers (13)** | no | Raw skin PNG: Mojang session server → Minetools → PlayerDB → Ashcon → mc-heads → Minotar → Visage → Mineatar → Crafthead → Laby.net → Crafatar → Starlight Skins → mcapi.ca. First valid 64×64 PNG wins and is cached in `data/skins/<uuid>.png` (6h TTL) |
-| **Avatar providers (15)** | no | Face image fallbacks in the browser: local `/api/face` first, then mc-heads, Minotar (helm/avatar/skin), Visage, Crafthead, Mineatar (face/head), mc-heads head, Minotar cube, Laby.net head, PitPal face, Crafatar (avatar/render) |
-| **Skin & name history (8)** | no | Crafty.gg (`/api/v2/players/<id>`: skins with embedded PNGs + `changed_at`, username history), names.amplitudes.me (`/api/history/<id>`: `skin_history` with texture hashes + dates, `username_history`), Mineskin (`/history/<id>.json`), MinecraftAPI.net (`/v3/profile/<id>`), MCProfiles (`/api/player/<id>`), PitPal (`/api/ign/name-history/<id>`: names; `/api/ign/playtime-history/<id>`: historical stat snapshots imported into the profile's Recent Gains charts), NameMC (attempted; Cloudflare-protected), and this server's own observations. Merged by skin pixel-content hash; each historical skin is downloadable and rendered as face/body |
-| **PitPal public API** | no | Face images, name history, playtime/stat history snapshots (its player lookup needs a client token, so it is not used as a stats source) |
-
-- **No key:** lookups fall back to PitPanda's public cache automatically — stats, inventories, ender chest, stash/well, loadout, prestige history, global ranks, scammer flags and nonce-based item tracking all work keyless. Profiles show a "PitPanda public API" source notice. Players not in PitPanda's cache need a Hypixel key for live data.
-- **With a key:** live Hypixel data is enriched with PitPanda's global ranks and scammer flag, and cached as `source: hypixel`.
-- **Leaderboards** have a toggle: *Local cache* (players you've looked up) vs *🌍 Global (PitPanda)* — top 100 global players for 41 stats, keyless. The home page falls back to global top lists when the local cache is empty.
-- **Random player** works with an empty cache via PitPanda's random players.
-
-Add a Hypixel API key for full data:
-
-- **In the UI:** Settings → paste key → Save (stored in `data/config.json`), or
-- **CLI:** `python server.py --key YOUR_KEY`, or
-- **Env:** `set HYPIXEL_API_KEY=YOUR_KEY`
-
-Get a free key at <https://developer.hypixel.net/> (create an app → API key).
-
-## Features
-
-- **Player search** — username or UUID; resolves via Mojang, fetches Hypixel `/v2/player` + `/v2/status`, caches for 10 minutes. Live autocomplete dropdown from cached players; press `/` to focus search.
-- **Profile page** — rank/prefix, level + prestige badge, gold, playtime, online status, last seen, bounty (with bump count), prestige XP/gold progress, highlights strip, full stats table (combat, economy, progression, misc).
-- **Inventories** — parses the gzipped NBT from Hypixel (`inv_contents`, `inv_armor`, `inv_enderchest`, `item_stash`, `mystic_well_item/pants`) or uses PitPanda's `bot/profile` inventories; renders Inventory (with hotbar moved to bottom), armor, ender chest, stash and mystic well; hover tooltips render Minecraft `§` color codes; click any item for a detail popup with a "Find similar items" button.
-- **Real Minecraft item textures** — items are drawn with the sprite atlas from the open-source PitPanda frontend (`static/imgs/blocks_items.png`, `blocks_items_potions.png`, `188.png`, `298-301.png`, mapped by `static/itemStyles.css`): swords, bows, armor, colored leather armor (dyed via `display.color` / meta), Tier III colored pants (e.g. `item_300_FFFF55` Yellow Pants, `item_300_FFAA00` Gold Pants), potions, heads, blocks, etc. Unknown items fall back to an emoji icon.
-- **Loadout tab** — equipped perks and killstreaks (names, descriptions, kill intervals) from the Pit tables, plus Renown Shop unlocks.
-- **Prestige tab** — timeline of completed prestiges with dates, gold earned per run, and unlocks.
-- **Leaderboard Positions card** — your rank/percentile vs every player cached on this server (kills, K/D, streak, lifetime gold, playtime, XP, renown, tier IIIs, bounty, level, prestige).
-- **Recent Gains + sparklines** — every lookup stores a snapshot in SQLite; the profile shows "+X kills / +Y gold / +Z XP since last refresh" and small charts of kills, lifetime gold, and XP over time.
-- **Stat Card** — generates a shareable 900×430 SVG card (`/api/card/<name>.svg`) with name, level, kills, K/D, streak, lifetime gold, playtime, bounty; view in a popup and download.
-- **Compare Players** — `#/compare?a=Name1&b=Name2` (or the ⚖ Compare button on a profile) puts two players head-to-head across 25 stats with the winner highlighted.
-- **Export JSON** — download the processed player object from a profile.
-- **Leaderboards** — 47 stats, computed from players cached locally, with pagination; home page shows Top Killers and Top Lifetime Gold.
-- **Mystic Item Search** — searches cached mystic items by enchant, item name, nonce, or owner, with item-type (sword/bow/pants/other) and minimum-tier filters.
-- **Find Similar Items** — similarity means the *exact same enchantments and tiers* (e.g. McSwimmer III + Assassin III). Searches the local cache **and** PitPanda's global mystic database (`/api/itemsearch/<enchant><tier>,...`) with owner names resolved via Mojang; shows local close matches (same keys, different tiers) separately. Enchants are parsed from item lore using the pitmaster mystic table when an API only provides lore.
-- **Skin history tab** — aggregates every skin a player has been seen wearing (Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles, NameMC attempt, local observations): body/face renders per skin, first seen, applied/changed date, last seen, estimated time worn, source chips, download buttons, plus name history with dates. Skin creators are not published by these APIs (noted in the UI).
-- **UUID formats** — profile card with dashed, undashed, uppercase variants, Bukkit `OfflinePlayer:` and the NBT `[I; ...]` int-array form, each with a copy button.
-- **Display modes: Names / Tags / Obscure** — a top-bar "Display:" switch controls the whole page (persisted in localStorage), and a permanent bar under the header spells out exactly what the current mode does and how to change it per page or per card. Modes: **Names** (default) shows player names + skin faces + nonces; **Tags** replaces names with short UUID tags (`#57f83d34`) and hides faces/skins; **Obscure** covers names, skins, faces and nonces with blocks. Every item card (similar items, item search, tracking rows, item history rows, passport) also has its own 👁 button to cycle its display mode independently of the page.
-- **Similar-item cards** show the owner's face + name, nonce, last seen, a 📜 Item history button (passport) and a per-item 👁 mode button. Owner names are resolved through Mojang → Crafty → PlayerDB and cached.
-- **Item Tracking / passports — ALL items, not just mystics** — mystic items are tracked per Nonce in `item_events` (first sighting, ownership changes when the nonce appears on a different player between lookups, and modifications with a line-by-line diff). **Regular items** (iron helmets, boots, potions, blocks, etc.) have no nonce, so they get a synthetic key `p:<itemId>:<meta>:<lowercase name>` and are tracked per player: first seen, last seen, inventory slot, count/lore changes, and every cached player seen with that item type. Every item popup, item-search card, similar-item card and the Item History tab now links to an item passport; the passport explains whether it is a mystic (nonce) or regular (type-keyed) item. Each nonce gets a passport page (`#/item/<nonce>`) with current holder, known owners, first/last seen, and timeline; a "currently appears in multiple inventories" warning flags nonces held by more than one cached player. `#/tracking` lists recent events with filters; the home page shows recent item activity; profiles get an **Item History** tab and item popups link to the passport.
-- **Real player skins** — `/api/skin/<uuid>.png` fetches the current skin through a 12-provider chain (Mojang session server first, then JSON/PNG mirrors) and caches it locally; `/api/face/<uuid>.png` and `/api/body/<uuid>.png` are rendered server-side from that PNG (pure-Python PNG decoder/encoder, no dependencies). Profiles show a full-body skin card with a "View skin" popup (body render + raw 64×64 texture + provider used + downloads); every avatar tries the local face render first and falls back through 12 external avatar services.
-- **Online sessions** — every lookup records the player's online state, and a background poller (default every 600s, up to 20 recently tracked players) checks tracked players via Hypixel `/v2/status` (if a key is set) or PitPanda's `bot/profile`. Sessions are stored in `presence_sessions` / `presence_state`: the profile's **Sessions** tab lists every tracked session (start, end, duration, source, ongoing) with total tracked online time, and the status card shows last online / tracked session count. Hypixel has no login-history API, so only sessions observed from tracking start are recorded.
-- **Seed Tools (`#/tools`)** — a Chunkbase launcher: enter your seed, platform/version, dimension and coordinates once, and every one of Chunkbase's 39 apps (Seed Map, Seed Finder, Biome, Slime Chunk, Stronghold, Nether Fortress, End City, Village, Mansion, Monument, Ancient City, Trial Chamber, Bastion, Ruined Portal, Buried Treasure, Shipwreck, Ocean Ruin, Desert/Jungle Temple, Witch Hut, Igloo, Pillager Outpost, Mineshaft, Dungeon, Cave, Ravine, Amethyst Geode, Fossil, Trail Ruins, Abandoned Camp, Desert Well, Lava Pool, Ore Vein, End Gateway, Enchanted Golden Apple, Slime Seed Finder, Spawn Chunks Reader, Superflat Generator, Block Compendium) opens in a new tab with your seed pre-filled (Chunkbase sends `X-Frame-Options: deny`, so apps open in a new tab rather than embedded). Backup seed tools are listed too (MCSeedMap.net, Seedmap.app, MCSeedMap.com, Cubiomes Viewer web/GitHub, Amidst). Includes an **offline Local Slime Chunk Finder** (Java Random algorithm in BigInt) with a 17×17 chunk grid and nearest-chunk list.
-- **Global search (`#/search`, top search bar)** — searches everything at once: players (cached matches + "Look up player" button), every item in cached inventories (mystics and regular items like bread/iron boots/diamond chestplate), enchantments (smart parsing: `exe` → Executioner, `tier 3 exe` → Executioner III, slang aliases), leaderboards and pages. Filters: optional player, enchant tier, min/max enchant count, min/max **tokens** (sum of enchant tiers — max 8 on normal Tier III, explained in a tooltip), item type, rare-enchants-only. Result cards show tokens, enchant count, RARE! chip, owner face+name, item history and per-item display-mode buttons.
-- **Price Check & Pit Slang (`#/prices`, nav "Price Check")** — **cross-referenced price items**: every quote for an item from every source is grouped in one card, newest first, each quote showing the price, who said it (guide/forum user/wiki), the source name, the date, and an "Open source ↗" link; the newest quote is tagged "latest" (38 items / 97 quotes). Covers pure items, ghelm, feathers, gems, cactus, water, top mystic enchants...; 23-term Pit slang glossary (water = IRL money, pure = fresh/PB/vile/feathers/cactus/gems, PB, stack, tokens, gemmed, RARE!, exe, perun, cf, moct, rgm, dag, mlb, telebow, pcts, ghelm, cac, fedur, sharked...); 15 sources with links; recent PitPal trade listings (live feed, keyless); big IRL-trading warning (bannable + scam risk). Item popups have a 💰 Price check button.
-- **Leaderboards everywhere** — home mini leaderboards are scrollable (10 rows), their titles are links to the full leaderboard, each has a "Show:" dropdown to choose which stat is displayed (saved as `pt_home_lbs`), a "View full leaderboard →" button, and player names are styled as links with a ↗ hint ("Click a player name to open their profile"). The leaderboard page groups stats into Combat / Economy / Items & Resources / Activity & Misc, has Local cache vs 🌍 Global (PitPanda) scope, and a 25/50/100 rows-per-page selector.
-- **Owner history chain** — item popup "Owners tracked" is a collapsible dropdown listing owners in order (first seen → latest/current) with first/last-seen timestamps, event counts and clickable names; the passport's Known Owners list shows the same ordered chain with timestamps.
-- **Skin history reliability** — sources are fetched in parallel (~2–3s instead of ~10s), the tab retries network failures and shows a Retry button instead of a raw "Failed to fetch".
-- **Privacy & browser storage (Settings)** — full disclosure of every localStorage key (`pt_display_mode`, `pt_tools`, `pt_prefs_enabled`), a "Store my preferences in this browser" checkbox (on by default; turning it off stops all reads/writes and deletes stored values), a "Clear saved preferences now" button, and a footer notice linking to Settings.
-- **Item passport clarity** — regular items no longer show the scary "same nonce on multiple players" warning; instead an info box explains that any number of players can own the same regular item and defines "cached players". Mystic duplicate-nonce warnings explain what a nonce is. Item changes render as a **Before → After** table (item name, lives, each enchant's tier change, added/removed enchants) with an optional collapsible full-lore diff.
-- **Enchant Guide (`#/enchants`)** — all 154 Pit enchants from the pitmaster table with full per-tier descriptions (I / II / III), RARE! flag, item type/pool, classes and slang aliases; mechanics cards for **tokens** (sum of enchant tiers; T1 1–2, T2 1–2, T3 1–4, max 8), Mystic Well costs, gemming, RARE! prefixes, re-enchanting and per-pool notes. Filters: search, item type/pool, RARE!-only. Item popups have **✨ Possible enchants** (jumps to the guide filtered to that item's pool) and, for enchanted items, **📈 Enchant history** (every enchant set the item has had, newest first, from tracked lookups).
-- **Currency comparison table (`#/prices`)** — 28 rows comparing gold / vile / fresh pants / PB / water (USD) across everything: vile, fresh pants, PB, stack, water, fresh sword/bow, sewer/aqua/dark/rage fresh pants, aqua/dark/rage PBs, feathers, funky feather, gems, cactus, ghelm, mini cake, hidden jewel pants/sword, archangel chestplate, armageddon boots, bread, sewer rubbish, fish, milk/worm/aegis — each with ranges, notes and clickable source links; plus **fixed NPC shop prices**: Mystic Well table, perks (gold costs), killstreaks (gold costs), renown upgrades (renown costs per tier) from pitmaster.
-- **GitHub Pages static build (`docs/`, `build_pages.py`)** — `python build_pages.py` builds a static version deployed at https://bountyhuntercrypto.github.io/PitTool/ using `static/static-api.js` (intercepts `/api/*` and serves bundled prices/enchants JSON + live PitPanda API + Crafty.gg skin history via CORS-enabled endpoints, with client-side canvas face/body skin renders). Player lookup, global leaderboards, similar items, skin history, price check, currency table, enchant guide, seed tools and the offline slime finder work on GitHub Pages; local-only features (item tracking DB, local cache, inventory-wide global search, Hypixel API key) need the Python server.
-- **Item pricing everywhere** — every item hover tooltip shows a pricing line (vile / PB / water equivalents for the base item + matched enchant prices); every item popup has a **💰 Pricing** section with the currency values (gold / vile / fresh pants / PB / water), latest quote per base item + enchant (speaker, source, date, “Open source ↗”) and a **💰 View prices** button that opens Price Check filtered to that item; item cards in Similar Items / Global Search / Item Search show a price line + **💰 View prices** link. Matching uses the item's base type (sword, bow, regular/sewer/aqua/dark/rage pants, ghelm, archangel, armageddon, jewel, bread, vile, cactus, gems, feathers, mini cake, PB…) plus any enchant price entries (single enchants and combos like Sweaty III + Critically Funky III, Regularity III + Solitude III, etc.).
-- **Price search fixed** — searches now match item names/aliases/categories first (exact phrase, then tokens) and only fall back to quote text when no name matches, so `vile` returns only the Chunk of Vile entry (+ Vile glossary term), `exe 3` returns Executioner III (plain), `sweaty cf` returns the Sweaty + CF combo, `bread` returns Bread, etc.
-- **Global Search includes prices, glossary & currencies** — searching anything now also shows 💰 Price guide matches (latest quote, source, speaker, date, link + “All quotes & currency values →”), 📖 Pit slang glossary matches, and 💱 currency rows (gold/vile/fresh/PB/water) — e.g. `vile`, `fresh sword`, `exe`, `water`, `pants` all surface the relevant pricing info.
-- **Players hub (`#/players`, nav “Players”)** — everything PitPal's player page offers, improved: player search with PitPal autocomplete (+ local fallback), **⭐ Favorite accounts** and **🕘 Recent searches** stored locally in the browser (no login needed, covered by the privacy opt-out), **🟢 Active Players** (random high-XP Pit players from PitPal with faces, level and pure: vile/cactus/feathers/gems + Shuffle), **recently looked up on this site**, the global **📅 The Pit this year** stats (players this year, total players, wipes this year, resources lost to wipes) and the latest wipe.
-- **Year in the Pit (`#/wrapped`)** — Pit Wrapped-style recap: global yearly stats + per-player recap built from our data (playtime, kills, K/D, K+A/D, XP, lifetime gold, best streak, renown, contracts, Tier III mystics, mystic items held, enchant tokens, RARE! enchants, tracked sessions/time, bounty), favourite enchants, and PitPal year rankings (kills/playtime/XP rank among players this year). Linked from the Players hub and every player profile (📅 Year in the Pit + ☆ Favorite buttons).
-- **PitPal proxy endpoints** (`/api/pitpal/active`, `/api/pitpal/autocomplete`, `/api/pitpal/wrapped-stats`, `/api/pitpal/latest-wipe`, `/api/pitpal/wrapped?uuid=`) — PitPal only allows CORS from its own origins, so the Python server and the Cloudflare Worker proxy these; the static GitHub Pages build explains that they need the full backend.
-- **Button help tooltips** — every button, tab, link button, select and input has a hover description (custom tooltip), e.g. JSON explains exactly what file it downloads. Applied automatically after every render.
-- **Settings** — save the Hypixel API key locally; demo-mode status.
-
-## Layout
-
-```
-pitpanda-local/
-  server.py          # HTTP server, API, NBT parser, stat processing, SQLite cache, demo data, tests
-  static/
-    index.html
-    style.css
-    itemStyles.css   # item id/meta -> atlas sprite mapping (from the open-source PitPanda frontend)
-    imgs/            # blocks_items.png sprite atlas + potion/leather sprites
-    app.js           # vanilla JS SPA (hash routing)
-  data/
-    skins/           # cached raw skin PNGs fetched from the provider chain
-  data/
-    pitmaster.json   # level/prestige tables + rank/leaderboard metadata (from the open-source PitPanda)
-    pitpanda.db      # created on first run: cached players + indexed mystics
-    config.json      # created when you save an API key (don't commit this)
+# Cloudflare Worker locally (after `npm install`)
+npx wrangler d1 execute pittool-db --local --file=worker/schema.sql
+npm run worker:dev               # http://127.0.0.1:8788 (local D1 in .wrangler/state)
+npm run worker:deploy            # node worker/deploy.mjs (needs CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID)
 ```
 
-## API (local)
+---
 
-| Endpoint | What it does |
-| --- | --- |
-| `GET /api/info` | key/demo status, cached counts |
-| `GET /api/player/<name-or-uuid>[?refresh=1]` | processed player data + history + leaderboard positions |
-| `GET /api/leaderboard?stat=kills&page=1&per_page=25` | leaderboard from cache (`&scope=global` → PitPanda global top 100) |
-| `GET /api/items?q=gamble&type=sword&tier=3&limit=60` | mystic item search (type: sword/bow/pants/other, tier = min enchant tier) |
-| `GET /api/search?q=pit` | cached player autocomplete |
-| `GET /api/card/<name-or-uuid>.svg` | shareable SVG stat card |
-| `GET /api/skin/<uuid>.png[?refresh=1]` | raw skin PNG (multi-provider, cached) |
-| `GET /api/face/<uuid>.png` | 64×64 face render (base + hat overlay) |
-| `GET /api/body/<uuid>.png` | 96×192 front-facing body render |
-| `GET /api/skininfo/<uuid>` | which provider supplied the skin + dimensions |
-| `GET /api/skinhistory/<uuid-or-name>[?refresh=1]` | aggregated skin + name history with timestamps and sources |
-| `GET /api/skinhash/<hash>.png` / `facehash` / `bodyhash` | historical skin PNG and renders |
-| `GET /api/similar?e=key:tier,key:tier&nonce=...` | exact-enchant similar items (local + PitPanda global DB) |
-| `GET /api/item/<nonce>` | item passport: timeline, owners, current holders |
-| `GET /api/tracking?type=owner_change&limit=50` | recent item events (first_seen / owner_change / state_change) |
-| `GET /api/recent?limit=12` | recently cached players |
-| `GET /api/random` | random cached player |
-| `POST /api/config` `{"api_key": "..."}` | save Hypixel key |
+## API reference
 
-## Notes / limitations
+Implemented by `server.py` and `worker/api.js` (same response shapes); `static-api.js` implements the subset marked ✅ for Pages.
 
-- The original site also had Discord bot integration, scammer flags / Trade Center plaques, leaderboard positions, image generation and a global indexer. This local remake focuses on the core stats site: profiles, inventories, leaderboards, and item search.
-- **Sources that could not be used automatically** (tested 2026-12-25): NameMC (Cloudflare challenge), Plancke (403 Cloudflare), namet.ag / PitMart (403), mcprofile.io (503), r3born.gay (unreachable), 25karma (uses Hypixel API key server-side), mcuuid.net (HTML form only), skinmc.net / minecraft-statistic.net / mcchecker.net (no per-player API), PitPal player lookup (requires client token; its keyless endpoints are used instead).
-- **Item history is observation-based, not a trade log.** The Hypixel API exposes no trade or creation records, so the tracker can only record what it sees when a player is looked up: the first cached player seen holding an item, later sightings on other players (ownership changes), and changes to the item's lore/enchants. Exact trade contents cannot be recovered automatically, and "first seen" means first seen by this tracker, not necessarily the creator.
-- Hypixel rate-limits API keys (roughly 300 requests / 5 min). Lookups are cached; the Refresh button bypasses the cache.
-- Crafatar avatars are used for real players; demo players show a panda placeholder.
-- `pitmaster.json` comes from the open-source PitPanda project (`PitPanda/PitPandaFrontend`).
+| Endpoint | Notes | Pages |
+|---|---|---|
+| `GET /api/info` | key/demo status, cached players/items, `serverless` flag on Worker | ✅ |
+| `GET /api/player/<name-or-uuid>[?refresh=1]` | processed player + `history`, `positions`, `itemHistory`, `presence` | ✅ (PitPanda live; history/positions empty) |
+| `GET /api/leaderboard?stat=kills&page=1&per_page=25[&scope=global]` | local cache, or **paginated global leaderboard** (100 rows/PitPanda page; `page` deep into hundreds of thousands; returns `rank`, `startRank`, `hasMore`) | global ✅ (deep pages too) / local ❌ |
+| `GET /api/leaderboard/player?ident=<name-or-uuid>&stat=<stat>` | any player's global rank for a stat (PitPal positions + PitPanda page binary-search fallback) + all tracked ranks | value only ❌ rank |
+| `GET /api/items?q=&type=sword|bow|pants|other&tier=3&limit=60` | cached item search | ❌ |
+| `GET /api/search?q=pit` | cached player autocomplete | ❌ |
+| `GET /api/search/global?q=&player=&tier=&min_ench=&max_ench=&type=&rare=&min_tokens=&max_tokens=&limit=` | items + players + enchant suggestions + stats + pages + **prices / glossary / currencies** | ✅ (PitPanda items + price sections) |
+| `GET /api/similar?e=key:tier,key:tier&nonce=` | local + close + PitPanda global external | ✅ external |
+| `GET /api/item/<key>` | item passport (events, owners, holders, current) | ❌ |
+| `GET /api/tracking?type=first_seen|owner_change|state_change&limit=50` | recent item events | ❌ |
+| `GET /api/recent?limit=12` | recently cached players | ❌ (empty) |
+| `GET /api/random` | random cached player or PitPanda random | ✅ |
+| `GET /api/prices?q=` | items + quotes (with dateKey/latest), glossary, sources, disclaimer, currencies, **units**, calc, fixed NPC prices, live PitPal listings | ✅ (no listings) |
+| `GET /api/enchants` | 154 enchants + tiers + mechanics | ✅ |
+| `GET /api/card/<name>.svg` | stat card | ❌ |
+| `GET /api/face/<id>.png`, `/api/body/<id>.png`, `/api/skin/<id>.png`, `/api/skininfo/<id>` | images (Python renders; Worker proxies providers) | ❌ (browser fallbacks) |
+| `GET /api/skinhistory/<uuid-or-name>[?refresh=1]` | skins + names + providers | ✅ Crafty only |
+| `GET /api/skinhash|facehash|bodyhash/<hash>.png` | Python-rendered history skins | ❌ |
+| `GET /api/pitpal/active?limit=8` | random high-XP players (+pure) | ❌ (CORS notice) |
+| `GET /api/pitpal/autocomplete?q=&limit=8` | player suggestions | ❌ |
+| `GET /api/pitpal/wrapped-stats` | yearly global stats | ❌ |
+| `GET /api/pitpal/latest-wipe` | latest wipe info | ❌ |
+| `GET /api/pitpal/wrapped?uuid=` | year positions/ranks | ❌ |
+| `POST /api/config` `{"api_key":"…"}` | save Hypixel key (Python only) | ❌ |
+
+---
+
+## Data model & pricing rates (how to update)
+
+**SQLite / D1 tables** (`worker/schema.sql` = `SCHEMA_SQL` in `server.py`): `players` (uuid, name, name_lower, data JSON, updated_at), `items` (per-player current items: uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, item_key, updated_at), `item_events` (nonce/key, ts, last_seen_ts, event, uuid, player_name, prev_*, state, prev_state, state_hash), `snapshots` (uuid, ts, data JSON; 60 kept), `presence_sessions`, `presence_state`, plus `skin_history`, `name_history`, `known_names` in Python.
+
+**Pricing data in `server.py`:**
+- `PRICE_ITEMS` — 38 entries, each `{name, aliases, category, quotes:[{price, source, speaker, url, date, note}]}`. Add a quote → it automatically appears in Price Check, global search, item pricing and the "latest" logic (sorted by parsed date).
+- `PRICE_SOURCES` — 15 source links shown on Price Check.
+- `GLOSSARY` — 23 slang terms.
+- `CURRENCY_ROWS` — 28-row comparison table (strings, notes + sources).
+- `CURRENCY_UNITS` — numeric rates used by the calculator + quick conversions, expressed in **vile**: `{id, name, kind, vileLow, vileHigh, vileMid, aliases}`. Gold: `1/7000 … 1/3000` vile (mid `1/5000`); water: `11–16` vile (mid 13.5); fresh pants `2–4` (mid 3); PB `18–20` (mid 19); stack `64`; rage `17`; dark `4–5`; aqua `0.3–0.8`; sewer `4–9`; dark PB `40–50`; rage PB `170`; sword `6–8`; bow `3–4`; feathers `10`; funky `40`; gems `45–60`; cactus `2.5–3`; ghelm `27–32`; mini cake `4–6`; hidden jewel pants `13–17` / sword `60–75`; archangel `62–64`; armageddon `64`; bread `1`; sewer rubbish `0.1–0.2`. **Change a rate → rebuild `docs/` + `site/`/`worker/data/`** (`python build_pages.py` + `python build_worker_site.py`).
+- `CURRENCY_ROWS`, `CURRENCY_UNITS`, `PRICE_ITEMS` are served through `api_prices_full()` → `/api/prices`, `docs/static/prices.json`, `worker/data/prices.json`.
+- Enchant data comes from `data/pitmaster.json` (`Pit.Mystics`, 154 entries) → `api_enchants()` → `/api/enchants` + bundled `enchants.json`.
+
+---
+
+## Updating the site after code changes
+
+1. Edit `static/app.js` / `static/style.css` / `static/index.html` (frontend) and/or `server.py` (Python backend/data) and/or `worker/*.js` (Worker backend).
+2. Run checks: `node --check static\app.js`, `node --check worker\api.js`, `python server.py test`.
+3. Rebuild outputs: `python build_pages.py` and `python build_worker_site.py` (always do both if you touched `static/` or pricing/enchant tables; this keeps `docs/`, `site/`, `worker/data/` in sync).
+4. Commit + push to `main` → Pages rebuilds, `Deploy Render` hook fires, `Deploy Cloudflare Worker` fires (if secrets set).
+5. Verify on live sites (hard-refresh **Ctrl+F5**).
+
+> Note: GitHub Pages serves `docs/` (built), the Worker serves `site/` (built), so **editing `static/` alone is not enough** — rebuild first.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Render still shows old UI after a push | Auto-Deploy or the hook wasn't set at that time. Service → **Manual Deploy ▾ → Deploy latest commit** once; then ensure Settings → Deploy → Auto-Deploy = On Commit and/or `RENDER_DEPLOY_HOOK` secret exists (run `#/setup`). |
+| "Deploy Render (PitTool)" run is green but nothing deployed | That run skipped because `RENDER_DEPLOY_HOOK` was missing (see its notice). Add the secret (or use `#/setup`). |
+| "Deploy Cloudflare Worker" green but skipped | `CLOUDFLARE_API_TOKEN` / `CLOUDFLARE_ACCOUNT_ID` missing. Add them or use `#/setup`. |
+| Render takes ~1 min on first visit | Free instance was asleep (15 min idle). Add the cron-job keep-alive. |
+| Render data resets | Free disk is ephemeral (SQLite resets on restart/spin-down); use the Cloudflare Worker (D1) or Render Starter + disk for persistence. |
+| GitHub Pages doesn't show a change | `docs/` wasn't rebuilt (`python build_pages.py`) or Pages deploy still running (~30 s); hard-refresh. |
+| Calculator shows wrong numbers / zeros | Hard-refresh (old JS cached); `/api/prices` must include `units` (rebuild `docs/`/`worker/data` after editing `CURRENCY_UNITS`). |
+| Worker "fetchJson is not defined" / 500 | Make sure `worker/api.js` imports `fetchJson` from `./pitpanda.js`; redeploy. |
+| `wrangler deploy` fails on D1 | Run the workflow again (it creates the DB) or set variable `D1_DATABASE_ID`. |
+| Setup page: "Could not load tweetnacl" | Ad-blocker/offline blocked jsDelivr; allow `cdn.jsdelivr.net` or add the secrets manually in GitHub → Settings → Secrets → Actions. |
+| Setup page: Cloudflare "Could not verify token from browser" | CORS/network blocked the Cloudflare API call; secrets are still saved — the workflow creates D1 and deploys; check Actions log for the Worker URL. |
+| PitPal features say "need the full backend" | You're on the static GitHub Pages site (PitPal blocks browser CORS); use Render or the Worker. |
+| `python server.py test` fails after data edits | The tests check pitmaster tables + helpers; run `python server.py test` and read the assertion. |
+
+---
+
+## Privacy & security
+
+- **Browser storage:** only `pt_*` keys in localStorage (display mode, seed tools, home leaderboard choices, favorites, recent players, prefs-enabled flag). Settings discloses them, lets you turn storage off (deletes values) or clear them. Footer links to Settings.
+- **Setup page tokens:** memory-only, never stored/sent to our servers; only sent to `api.github.com` / `api.cloudflare.com` on button click. Reload clears them.
+- **Render deploy hook URL** is a write-only trigger secret: keep it in GitHub Actions secrets, not in code. If leaked, regenerate it in Render → Settings → Deploy → Deploy Hook → Regenerate, then update the secret (`gh secret set RENDER_DEPLOY_HOOK` or `#/setup`).
+- **Hypixel key** (Python server): stored in `data/config.json` or env var; only sent to `api.hypixel.net`. Never commit `data/config.json`, `data/pitpanda.db`, `data/skins/` (all gitignored).
+- **No passwords are collected anywhere.** Setup uses API tokens / hook URLs only.
+- **IRL trading ("water")** is against Hypixel rules and bannable; the price pages warn about it and only aggregate public community price guides.
+
+---
+
+## Limitations / HAVE-NOT
+
+- **Hypixel API key on the Cloudflare Worker** — not ported (no direct Hypixel NBT/inventory parsing in JS); Worker uses PitPanda's cache. Python server/Render support the key.
+- **PitPal login-only features** (synced favorites, wipe-statistics admin charts, incognito/index toggles, profile viewers) — need PitPal accounts/tokens; our favorites/recents are local, no login.
+- **PitPal-driven features on static GitHub Pages** (active players, autocomplete, year stats, latest wipe) — PitPal blocks cross-origin browser requests; works on Render/Worker/local, Pages shows a notice + recently looked-up players.
+- **NameMC / Laby history / Plancke / namet.ag / PitMart / mcprofile.io / r3born / 25karma** — blocked or key-required (see Data sources); no bypass attempted.
+- **Skin creators, trade logs, login history** — not exposed by any API; sessions only from observed lookups + poller; item history is observation-based, not a trade log.
+- **Chunkbase embedding** — `X-Frame-Options: deny`; apps open in a new tab with seed pre-filled.
+- **Render free tier** — sleeps after 15 min idle unless the cron-job pings it; ephemeral disk; 750 h/month.
+- **Piracy-site finder / killaura-cheat mod requests** — refused (harmful/illegal); not part of this project.
+- **cron-job.org API** — not automated from the Setup page (values + link + copy button provided); create the job in their UI once.
+
+---
+
+## Credits & disclaimer
+
+- Pitmaster data (`data/pitmaster.json`) and item sprite atlas/styles come from the open-source [PitPanda](https://github.com/PitPanda/PitPandaFrontend) project.
+- Data from Hypixel API, PitPanda public API, PitPal public API, Crafty.gg, Mojang, names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles, mc-heads, Minotar, Crafatar, Visage, Crafthead, Mineatar, Laby, cron-job.org, GitHub, Render, Cloudflare.
+- Not affiliated with Hypixel, Mojang, PitPanda or PitPal. Use at your own risk; respect Hypixel's rules (no IRL trading, no cheating mods).

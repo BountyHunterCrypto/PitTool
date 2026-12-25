@@ -1238,6 +1238,20 @@ def pitpanda_get(path: str, ttl_ms: int = _PP_TTL_MS):
             data = json.loads(resp.read().decode("utf-8", errors="replace"))
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", errors="replace")
+        if exc.code == 429:
+            if hit:
+                return hit[1]  # a stale cached copy is better than an error
+            time.sleep(1.5)
+            try:
+                with urllib.request.urlopen(req, timeout=20) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if len(_PP_CACHE) > 400:
+                    _PP_CACHE.clear()
+                _PP_CACHE[path] = (now, data)
+                return data
+            except Exception:
+                pass
+            raise RuntimeError("PitPanda rate limit reached (429) — wait a few seconds and try again.")
         try:
             msg = json.loads(body).get("error") or body
         except Exception:
@@ -4481,30 +4495,46 @@ def api_leaderboard(stat: str, page: int = 1, per_page: int = 25, scope: str = "
     per_page = max(1, min(100, int(per_page)))
 
     if scope == "global":
+        # PitPanda's public leaderboard is paginated 100 rows per page via ?page=N
+        # (page 0 = ranks 1-100, page 1 = 101-200, ... deep pages work: page 2000+ = 200k+ players).
         pp_stat = stat if stat in PITPANDA_LB_STATS else "kills"
+        offset = (page - 1) * per_page
+        pp_page = offset // 100
+        in_page = offset % 100
+        pages_needed = (in_page + per_page + 99) // 100
+        rows = []
+        last_full = False
         try:
-            resp = pitpanda_get("/api/leaderboard/" + pp_stat, ttl_ms=10 * 60 * 1000)
+            for k in range(pages_needed):
+                resp = pitpanda_get(f"/api/leaderboard/{pp_stat}?page={pp_page + k}", ttl_ms=10 * 60 * 1000)
+                batch = resp.get("leaderboard") or []
+                last_full = len(batch) >= 100
+                for i, r in enumerate(batch):
+                    rows.append({
+                        "rank": (pp_page + k) * 100 + i + 1,
+                        "uuid": dash_uuid(str(r.get("uuid") or "")),
+                        "name": strip_mc(r.get("name") or ""),
+                        "formattedName": r.get("name") or "",
+                        "value": r.get("score"),
+                    })
+                if not last_full:
+                    break
         except Exception as exc:
             return {"success": False, "error": str(exc)}
-        rows = []
-        for r in resp.get("leaderboard") or []:
-            rows.append({
-                "uuid": dash_uuid(str(r.get("uuid") or "")),
-                "name": strip_mc(r.get("name") or ""),
-                "formattedName": r.get("name") or "",
-                "value": r.get("score"),
-            })
-        total = len(rows)
-        start = (page - 1) * per_page
+        sliced = rows[in_page:in_page + per_page]
+        has_more = (len(rows) > in_page + per_page) or (len(rows) == in_page + per_page and last_full)
         return {
             "success": True,
             "stat": pp_stat,
+            "requestedStat": stat,
             "scope": "global",
             "source": "pitpanda",
-            "total": total,
+            "total": None,
             "page": page,
             "perPage": per_page,
-            "rows": rows[start:start + per_page],
+            "startRank": offset + 1,
+            "hasMore": has_more,
+            "rows": sliced,
         }
 
     stat = stat if stat in LEADERBOARD_STATS else "kills"
@@ -4534,6 +4564,169 @@ def api_leaderboard(stat: str, page: int = 1, per_page: int = 25, scope: str = "
         "page": page,
         "perPage": per_page,
         "rows": rows[start:start + per_page],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Global rank lookup for any player (leaderboard "Find a player's rank")
+# ---------------------------------------------------------------------------
+
+PITPAL_STAT_MAP = {
+    "kills": "kills", "deaths": "deaths", "assists": "assists", "highestStreak": "max_streak",
+    "damageDealt": "damage_dealt", "damageReceived": "damage_received", "xp": "total_xp",
+    "gold": "current_gold", "lifetimeGold": "lifetime_gold", "playtime": "playtime",
+    "contracts": "contracts_completed", "gapples": "golden_apples_eaten", "gheads": "golden_heads_eaten",
+    "tierThrees": "tier_3_enchantments", "darkPants": "dark_pants_crafted", "leftClicks": "left_clicks",
+    "chatMessages": "chat_messages", "wheatFarmed": "wheat_farmed", "fishedAnything": "fished_anything",
+    "blocksBroken": "blocks_broken", "blocksPlaced": "blocks_placed", "kingsQuests": "kings_quest_completions",
+    "sewerTreasures": "sewer_treasures", "nightQuests": "night_quests", "renown": "renown",
+    "lifetimeRenown": "lifetime_renown", "arrowShots": "arrows_shot", "arrowHits": "arrow_hits",
+    "bountiesClaimed": "bounties_claimed", "joins": "joins", "enderchestOpened": "enderchests_opened",
+    "diamondItemsPurchased": "diamond_items_purchased", "fishingRodCasts": "fishing_rod_casts",
+    "vampireHealedHp": "vampire_healing", "obsidianBroken": "obsidian_broken", "ingotsPickedUp": "ingots_gathered",
+    "lavaBuckets": "lava_buckets_emptied", "jumpsIntoPit": "jumps_into_mid", "launcherLaunches": "launcher_launches",
+    "hiddenJewelsTriggered": "hidden_jewels_triggered", "ragePotatoesEaten": "rage_potatoes_eaten",
+    "tierOnes": "tier_1_enchantments", "tierTwos": "tier_2_enchantments",
+    "meleeDamageDealt": "melee_damage_dealt", "meleeDamageReceived": "melee_damage_received",
+    "bowDamageDealt": "bow_damage_dealt", "bowDamageReceived": "bow_damage_received",
+}
+
+PITPAL_POSITION_LABELS = {
+    "arrow_hits": "Arrow Hits", "arrows_shot": "Arrows Fired", "assists": "Assists",
+    "blocks_broken": "Blocks Broken", "blocks_placed": "Blocks Placed", "bow_damage_dealt": "Bow Damage Dealt",
+    "bow_damage_received": "Bow Damage Received", "chat_messages": "Chat Messages",
+    "contracts_completed": "Contracts Completed", "contracts_started": "Contracts Started",
+    "current_gold": "Gold (current)", "damage_dealt": "Damage Dealt", "damage_received": "Damage Received",
+    "dark_pants_crafted": "Dark Pants Crafted", "deaths": "Deaths", "diamond_items_purchased": "Diamond Items Purchased",
+    "enderchests_opened": "Ender Chests Opened", "endless_quiver_arrows": "Endless Quiver Arrows",
+    "extra_gold_from_trickle_down": "Extra Gold from Trickle Down", "fished_anything": "Things Fished",
+    "fishing_rod_casts": "Fishing Rod Casts", "gold_from_farming": "Gold from Farming", "gold_from_ingots": "Gold from Ingots",
+    "golden_apples_eaten": "Golden Apples Eaten", "golden_heads_eaten": "Gheads Eaten",
+    "hidden_jewels_triggered": "Hidden Jewels Triggered", "ingots_gathered": "Ingots Picked Up", "joins": "Joins",
+    "jumps_into_mid": "Jumps into the Pit", "kills": "Kills", "kings_quest_completions": "Kings Quests",
+    "launched_by_angel_spawn": "Launched by Angel Spawn", "launcher_launches": "Launcher Launches",
+    "lava_buckets_emptied": "Lava Buckets Emptied", "left_clicks": "Left Clicks", "lifetime_gold": "Lifetime Gold",
+    "max_streak": "Highest Streak", "melee_damage_dealt": "Melee Damage Dealt",
+    "melee_damage_received": "Melee Damage Received", "mystics_enchanted": "Mystics Enchanted",
+    "night_quests": "Night Quests", "obsidian_broken": "Obsidian Broken", "playtime": "Playtime",
+    "rage_pants_crafted": "Rage Pants Crafted", "rage_potatoes_eaten": "Rage Potatoes Eaten",
+    "sewer_treasures": "Sewer Treasures", "tier_1_enchantments": "Tier I Mystics",
+    "tier_2_enchantments": "Tier II Mystics", "total_xp": "XP", "vampire_healing": "Vampire HP Healed",
+    "wheat_farmed": "Wheat Farmed", "vile": "Vile", "profile_views_monthly": "Profile Views (monthly)",
+    "profile_views_total": "Profile Views (total)", "playtime_weekly": "Playtime (weekly)",
+    "playtime_weekly_prestige5": "Playtime (weekly, pres 5+)",
+}
+
+
+def _pp_lb_page(pp_stat: str, page: int) -> list:
+    resp = pitpanda_get(f"/api/leaderboard/{pp_stat}?page={page}", ttl_ms=10 * 60 * 1000)
+    return resp.get("leaderboard") or []
+
+
+def _pitpanda_rank_of(uuid: str, pp_stat: str, value=None):
+    """Find a player's rank on a PitPanda leaderboard by scanning page 0 then binary-searching pages."""
+    uuid = dash_uuid(uuid)
+    first = _pp_lb_page(pp_stat, 0)
+    for i, r in enumerate(first):
+        if dash_uuid(str(r.get("uuid") or "")) == uuid:
+            return {"rank": i + 1, "value": r.get("score")}
+    if len(first) < 100 or value is None:
+        return None
+    lo, hi = 1, 2
+    found_page = None
+    while hi <= 20000:
+        batch = _pp_lb_page(pp_stat, hi)
+        if not batch:
+            found_page = hi  # empty -> target is before this page
+            break
+        for i, r in enumerate(batch):
+            if dash_uuid(str(r.get("uuid") or "")) == uuid:
+                return {"rank": hi * 100 + i + 1, "value": r.get("score")}
+        try:
+            if float(value) > float(batch[0].get("score") or 0):
+                found_page = hi
+                break
+        except Exception:
+            pass
+        if len(batch) < 100:
+            return None
+        lo = hi + 1
+        hi *= 2
+    if found_page is not None:
+        hi = found_page - 1
+    else:
+        hi = 20000
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        batch = _pp_lb_page(pp_stat, mid)
+        if not batch:
+            hi = mid - 1
+            continue
+        for i, r in enumerate(batch):
+            if dash_uuid(str(r.get("uuid") or "")) == uuid:
+                return {"rank": mid * 100 + i + 1, "value": r.get("score")}
+        try:
+            if float(value) > float(batch[0].get("score") or 0):
+                hi = mid - 1
+            elif float(value) < float(batch[-1].get("score") or 0):
+                lo = mid + 1
+            else:
+                return None
+        except Exception:
+            return None
+    return None
+
+
+def api_leaderboard_player(ident: str, stat: str = "kills") -> dict:
+    """Look up any player's global rank for a stat (PitPal positions first, PitPanda page search fallback)."""
+    ident = (ident or "").strip()
+    if not ident:
+        return {"success": False, "error": "Enter a player name or UUID."}
+    stat = stat if stat in LEADERBOARD_STATS else "kills"
+    try:
+        data = lookup_player(ident)
+    except Exception as exc:
+        try:
+            uuid = resolve_uuid(ident)
+        except Exception:
+            return {"success": False, "error": str(exc)}
+        data = {"uuid": uuid, "name": ident, "formattedName": ident, "stats": {}}
+    uuid = data["uuid"]
+    value = data.get(stat) if stat in ("level", "prestige", "bounty") else (data.get("stats") or {}).get(stat)
+    pp_type = PITPAL_STAT_MAP.get(stat)
+    positions = []
+    rank_info = None
+    try:
+        pj = _pitpal_get("/api/ign/leaderboard-positions/" + urllib.parse.quote(uuid), timeout=15)
+        raw = pj.get("data") or []
+        for p in raw:
+            if not isinstance(p, dict) or not p.get("type"):
+                continue
+            positions.append({
+                "type": p.get("type"), "label": PITPAL_POSITION_LABELS.get(p.get("type"), p.get("type")),
+                "rank": p.get("rank"), "value": p.get("value"),
+            })
+        if pp_type:
+            hit = next((p for p in raw if isinstance(p, dict) and p.get("type") == pp_type), None)
+            if hit and hit.get("rank"):
+                rank_info = {"rank": hit.get("rank"), "value": hit.get("value"), "source": "pitpal.rocks"}
+    except Exception:
+        pass
+    if rank_info is None and stat in PITPANDA_LB_STATS:
+        try:
+            found = _pitpanda_rank_of(uuid, stat, value)
+            if found:
+                rank_info = {"rank": found["rank"], "value": found["value"], "source": "pitpanda.rocks"}
+        except Exception:
+            pass
+    ranks = [p.get("rank") for p in positions if isinstance(p.get("rank"), (int, float)) and p.get("rank") > 0]
+    return {
+        "success": True, "uuid": uuid, "name": data.get("name"),
+        "formattedName": data.get("formattedName") or data.get("name"),
+        "level": data.get("level"), "prestige": data.get("prestige"),
+        "stat": stat, "label": STAT_LABELS_SERVER.get(stat, stat), "value": value,
+        "rank": rank_info, "positions": positions,
+        "trackedPlayers": max(ranks) if ranks else None,
     }
 
 
@@ -4878,6 +5071,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(200, {"success": False, "error": str(exc)})
                 except LookupError as exc:
                     self._json(200, {"success": False, "error": str(exc)})
+            elif path == "/api/leaderboard/player":
+                self._json(200, api_leaderboard_player(qs.get("ident", [""])[0], qs.get("stat", ["kills"])[0]))
             elif path == "/api/leaderboard":
                 stat = qs.get("stat", ["kills"])[0]
                 page = int(qs.get("page", ["1"])[0] or 1)

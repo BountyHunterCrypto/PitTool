@@ -1709,7 +1709,7 @@
       '<div class="card">' +
         '<h2>Leaderboards</h2>' +
         '<p class="muted small">' + (scope === 'global'
-          ? 'Top 100 global players from PitPanda\'s public leaderboard API — no key needed.'
+          ? 'Live global leaderboard from PitPanda\'s public API — 100 players per page. Press <b>Next</b>, jump to any page (ranks go into the hundreds of thousands), or use <b>Find a player’s rank</b> to look up anyone by name.'
           : 'Computed from players cached on this server. Look up more players to fill them out, or switch to the global leaderboard.') + '</p>' +
         '<div class="lb-controls">' +
           '<div class="scope-toggle">' +
@@ -1724,6 +1724,11 @@
           '</select>' +
           '<span id="lbCount" class="muted small"></span>' +
         '</div>' +
+        '<div class="lb-find">' +
+          '<input id="lbFindInput" type="text" placeholder="Find a player’s rank — IGN or UUID…" autocomplete="off" data-help="Type any player name or UUID to look up their global rank for the selected stat (works for any rank, not just the top 100). Uses PitPal rank positions and a PitPanda page search as fallback.">' +
+          '<button class="btn ghost sm" id="lbFindBtn" type="button" data-help="Look up this player’s global rank for the selected stat.">🔎 Find rank</button>' +
+        '</div>' +
+        '<div id="lbPlayerResult"></div>' +
         '<div id="lbBody" class="spinner">Loading…</div>' +
       '</div>';
 
@@ -1745,31 +1750,94 @@
     const body = $('#lbBody');
     body.classList.remove('spinner');
     if (!res.success) {
-      body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load leaderboard.') + '</div>';
+      body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load leaderboard.') + ' <button class="btn ghost sm" id="lbRetry" type="button" data-help="Try loading this leaderboard page again.">Retry</button></div>';
+      const rb = $('#lbRetry');
+      if (rb) rb.onclick = () => route();
       return;
     }
-    $('#lbCount').textContent = scope === 'global'
-      ? res.total + ' global players ranked'
+    const startRank = res.startRank || ((page - 1) * perPage + 1);
+    const isGlobal = scope === 'global';
+    const hasMore = isGlobal ? (res.hasMore !== undefined ? !!res.hasMore : res.rows.length === perPage) : (startRank + res.rows.length - 1 < res.total);
+    const totalPages = isGlobal ? null : Math.max(1, Math.ceil(res.total / perPage));
+    $('#lbCount').textContent = isGlobal
+      ? (res.rows.length
+          ? 'Page ' + page + ' · ranks ' + startRank + '–' + (startRank + res.rows.length - 1) + ' · 100 players per page'
+          : 'Page ' + page + ' · no players on this page')
       : res.total + ' cached player' + (res.total === 1 ? '' : 's') + ' with this stat';
+    const baseHash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(stat) + '&page=';
+
+    // ---- Find a player's rank (works for ANY rank, not just the top 100) ----
+    const runFindRank = async () => {
+      const input = $('#lbFindInput');
+      const out = $('#lbPlayerResult');
+      if (!input || !out) return;
+      const ident = input.value.trim();
+      if (!ident) { out.innerHTML = '<div class="error">Type a player name or UUID first.</div>'; return; }
+      out.innerHTML = '<div class="spinner">Looking up ' + esc(ident) + '’s ' + esc(STAT_LABELS[stat] || stat) + ' rank…</div>';
+      let r;
+      try {
+        r = await api('/api/leaderboard/player?ident=' + encodeURIComponent(ident) + '&stat=' + encodeURIComponent(stat));
+      } catch (err) {
+        r = { success: false, error: String(err) };
+      }
+      if (!r.success) { out.innerHTML = '<div class="error">' + esc(r.error || 'Could not look up that player.') + '</div>'; return; }
+      const rk = r.rank;
+      const label = STAT_LABELS[stat] || stat;
+      const pos = r.positions || [];
+      const nameHtml = state.displayMode === 'names' ? mcText(r.formattedName || r.name || ident) : ownerLinkHtml(r.uuid, r.name || ident, state.displayMode, false);
+      let html = '<div class="lb-rank-card">' +
+        '<div class="lb-rank-head">' +
+          '<a href="#/players/' + encodeURIComponent(r.uuid) + '"><b>' + nameHtml + '</b></a>' +
+          '<span class="muted small">' + esc(label) + ': <b>' + esc(fmtStat(stat, r.value)) + '</b></span>' +
+          (rk && rk.rank ? '<span class="chip warn">🌍 Global rank #' + fmtInt(rk.rank) + '</span>' : '') +
+          (rk && rk.source ? '<span class="muted small">source: ' + esc(rk.source) + '</span>' : '') +
+        '</div>';
+      if (!rk || !rk.rank) {
+        html += '<div class="muted small">' + esc(r.note || 'Global rank for this stat was not found in the rank sources (the player may be unranked for it, or the stat has no public global ranking).') + '</div>';
+      } else {
+        html += '<div class="muted small">' + esc(label) + ' global rank <b>#' + fmtInt(rk.rank) + '</b> (value ' + esc(fmtStat(stat, rk.value)) + ')' +
+          (r.trackedPlayers ? ' · rank sources index up to ~' + fmtInt(r.trackedPlayers) + '+ players' : '') + '.</div>';
+      }
+      if (pos.length) {
+        const sorted = pos.slice().sort((a, b) => (a.rank || 9999999) - (b.rank || 9999999));
+        html += '<details class="sbs-table-wrap" style="margin-top:6px"><summary>All ' + pos.length + ' tracked global ranks for this player (best first)</summary>' +
+          '<div class="table-wrap"><table class="lb"><thead><tr><th>Stat</th><th>Rank</th><th class="val">Value</th></tr></thead><tbody>' +
+          sorted.map((p) => '<tr><td>' + esc(p.label || p.type) + '</td><td class="rank">#' + fmtInt(p.rank) + '</td><td class="val">' + esc(p.value == null ? '—' : (p.type === 'playtime' ? fmtPlaytime(p.value) + ' (' + fmtInt(p.value) + ' min)' : fmtInt(p.value))) + '</td></tr>').join('') +
+          '</tbody></table></div></details>';
+      }
+      html += '<div class="tool-actions"><a class="btn ghost sm" href="#/players/' + encodeURIComponent(r.uuid) + '">Open profile →</a>' +
+        '<button class="btn ghost sm" type="button" id="lbRankClear" data-help="Hide this rank result.">Clear</button></div></div>';
+      out.innerHTML = html;
+      const clr = $('#lbRankClear');
+      if (clr) clr.onclick = () => { out.innerHTML = ''; };
+    };
+    const findBtn = $('#lbFindBtn');
+    if (findBtn) findBtn.onclick = runFindRank;
+    const findInput = $('#lbFindInput');
+    if (findInput) findInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); runFindRank(); } };
+
     if (!res.rows.length) {
-      body.innerHTML = '<div class="empty">' + (scope === 'global' ? 'No global leaderboard for this stat.' : 'No cached players have this stat yet.') + '</div>';
+      body.innerHTML = '<div class="empty">' + (isGlobal
+        ? 'No players on page ' + page + ' — the global leaderboard ends before rank ' + startRank + '. <a href="' + baseHash + Math.max(1, page - 1) + '">← Go back to page ' + Math.max(1, page - 1) + '</a>'
+        : 'No cached players have this stat yet.') + '</div>';
       return;
     }
-    const startRank = (page - 1) * perPage + 1;
     const rows = res.rows.map((r, i) =>
       '<tr>' +
-        '<td class="rank">#' + (startRank + i) + '</td>' +
+        '<td class="rank">#' + fmtInt(r.rank || (startRank + i)) + '</td>' +
         '<td>' + (state.displayMode === 'names'
-          ? '<a href="#/players/' + encodeURIComponent(r.uuid) + '">' + (scope === 'global' ? mcText(r.formattedName || r.name) : esc(r.name)) + '</a>'
+          ? '<a href="#/players/' + encodeURIComponent(r.uuid) + '">' + (isGlobal ? mcText(r.formattedName || r.name) : esc(r.name)) + '</a>'
           : ownerLinkHtml(r.uuid, r.name, state.displayMode, false)) + '</td>' +
         '<td class="val">' + esc(fmtStat(stat, r.value)) + '</td>' +
       '</tr>').join('');
-    const totalPages = Math.max(1, Math.ceil(res.total / perPage));
     const pager =
       '<div class="pager">' +
-        '<button class="btn ghost sm" id="prevPage"' + (page <= 1 ? ' disabled' : '') + '>← Prev</button>' +
-        '<span class="muted small">Page ' + page + ' of ' + totalPages + '</span>' +
-        '<button class="btn ghost sm" id="nextPage"' + (page >= totalPages ? ' disabled' : '') + '>Next →</button>' +
+        '<button class="btn ghost sm" id="prevPage"' + (page <= 1 ? ' disabled' : '') + ' data-help="Go to the previous page of the leaderboard.">← Prev</button>' +
+        '<span class="muted small">Page ' + page + (isGlobal ? '' : ' of ' + totalPages) + '</span>' +
+        '<button class="btn ghost sm" id="nextPage"' + (hasMore ? '' : ' disabled') + ' data-help="Load the next page — global pages load on demand from PitPanda, so you can keep going past the top 100.">Next →</button>' +
+        (isGlobal
+          ? '<span class="lb-jump"><input id="lbJumpPage" type="number" min="1" placeholder="page #" data-help="Jump to any leaderboard page (each page = 100 players; e.g. page 50 = ranks 4,901–5,000)."><button class="btn ghost sm" id="lbJumpBtn" type="button" data-help="Load that page of the global leaderboard.">Go</button></span>'
+          : '') +
       '</div>';
     body.innerHTML =
       '<div class="table-wrap"><table class="lb">' +
@@ -1777,9 +1845,15 @@
         '<tbody>' + rows + '</tbody>' +
       '</table></div>' + pager;
     const prev = $('#prevPage'), next = $('#nextPage');
-    const baseHash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(stat) + '&page=';
     if (prev) prev.onclick = () => { if (page > 1) location.hash = baseHash + (page - 1); };
-    if (next) next.onclick = () => { if (page < totalPages) location.hash = baseHash + (page + 1); };
+    if (next) next.onclick = () => { if (hasMore) location.hash = baseHash + (page + 1); };
+    const jumpBtn = $('#lbJumpBtn'), jumpInput = $('#lbJumpPage');
+    const doJump = () => {
+      const p = Math.max(1, parseInt(jumpInput && jumpInput.value, 10) || 1);
+      location.hash = baseHash + p;
+    };
+    if (jumpBtn) jumpBtn.onclick = doJump;
+    if (jumpInput) jumpInput.onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); doJump(); } };
   }
 
   /* ---------------- Item search ---------------- */
@@ -2758,20 +2832,22 @@
 
   function priceCalcHtml(units) {
     if (!units || !units.length) return '';
-    const opts = units.map((u) => '<option value="' + esc(u.id) + '"' + (u.id === 'vile' ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
+    const dl = units.map((u) => '<option value="' + esc(u.name) + '"></option>').join('');
+    const defaultUnit = units.find((u) => u.id === 'vile') || units[0];
     const presets = [
       ['1 fresh pants', 1, 'fresh'], ['$1', 1, 'water'], ['1 PB', 1, 'pb'], ['1 stack', 1, 'stack'],
       ['1 rage pants', 1, 'rage'], ['1 dark pants', 1, 'dark'], ['14 vile', 14, 'vile'], ['10k gold', 10000, 'gold'],
     ];
     return '<h3>🧮 Price calculator <span class="muted small">— convert any amount into gold, water (USD), pure/fresh pants, vile, PB and more</span></h3>' +
-      '<p class="muted small">Type <b>any amount</b> in the <b>Amount</b> box and choose its <b>Unit</b> — the results update as you type (or press Convert). Default is <b>1 vile</b>; try <code>14</code> vile, <code>1</code> fresh pants, <code>1</code> PB, <code>1</code> water, <code>10000</code> gold, <code>1</code> rage pants, <code>1</code> dark pants… Results show a typical value and the community range (low–high) with the math shown. Rates include <b>rage pants</b> (17 vile craft floor), <b>dark pants</b> (4–5 vile), aqua/sewer pants and their bundles.</p>' +
+      '<p class="muted small">Type <b>any amount</b> in <b>Amount</b>, then type or pick a <b>Unit</b> (the unit box is searchable — type “rage”, “pb”, “dark”, “gold”, “water”…). Results update as you type. Default is <b>1 vile</b>. Rates include <b>rage pants</b> (17 vile craft floor), <b>dark pants</b> (4–5 vile), aqua/sewer pants and their bundles.</p>' +
       '<div class="calc-box">' +
         '<div class="calc-inputs">' +
-          '<label class="calc-field calc-field-amt"><span>Amount <em>(type any number)</em></span>' +
-            '<input id="calcAmount" type="number" min="0" step="any" value="1" placeholder="e.g. 14" inputmode="decimal" aria-label="Amount to convert" data-help="Type the amount you want to convert — any number, e.g. 1, 14, 0.5, 10000. This box is editable; results update as you type.">' +
+          '<label class="calc-field calc-field-amt"><span>Amount</span>' +
+            '<input id="calcAmount" type="number" min="0" step="any" value="1" placeholder="e.g. 14" inputmode="decimal" aria-label="Amount to convert" data-help="Type the amount you want to convert — any number, e.g. 1, 14, 0.5, 10000. Results update as you type.">' +
           '</label>' +
-          '<label class="calc-field calc-field-unit"><span>Unit</span>' +
-            '<select id="calcUnit" aria-label="Unit of the amount" data-help="Unit of the amount: vile, fresh pants (pure), PB, stack, gold, water ($1 USD), rage/dark/aqua/sewer pants, sword, bow, cactus, feathers, gems, ghelm and more.">' + opts + '</select>' +
+          '<label class="calc-field calc-field-unit"><span>Unit <em>(type to search)</em></span>' +
+            '<input id="calcUnitInput" type="text" list="calcUnitList" value="' + esc(defaultUnit.name) + '" placeholder="Search units — vile, fresh pants, PB, rage pants, dark pants, gold, water…" autocomplete="off" spellcheck="false" aria-label="Unit — type to search" data-help="Searchable unit picker: type e.g. rage, dark, aqua, sewer, pb, stack, fresh, gold, water, gems, cactus, feathers, ghelm, bread… then pick from the dropdown.">' +
+            '<datalist id="calcUnitList">' + dl + '</datalist>' +
           '</label>' +
           '<button class="btn calc-go" id="calcGo" type="button" data-help="Convert the amount using the community rates.">Convert</button>' +
         '</div>' +
@@ -2780,11 +2856,37 @@
       '</div>';
   }
 
+  function findUnitByText(units, text) {
+    const q = String(text || '').trim().toLowerCase();
+    if (!q) return null;
+    let u = units.find((x) => x.id === q);
+    if (u) return u;
+    u = units.find((x) => String(x.name || '').toLowerCase() === q);
+    if (u) return u;
+    for (const x of units) if ((x.aliases || []).some((a) => String(a).toLowerCase() === q)) return x;
+    u = units.find((x) => String(x.name || '').toLowerCase().startsWith(q));
+    if (u) return u;
+    for (const x of units) if ((x.aliases || []).some((a) => String(a).toLowerCase().startsWith(q))) return x;
+    u = units.find((x) => String(x.name || '').toLowerCase().includes(q));
+    if (u) return u;
+    for (const x of units) if ((x.aliases || []).some((a) => String(a).toLowerCase().includes(q))) return x;
+    return null;
+  }
+
   function renderCalcResult(units) {
     const out = $('#calcOut');
     if (!out) return;
     const amount = parseFloat($('#calcAmount').value);
-    const from = units.find((u) => u.id === $('#calcUnit').value) || units[0];
+    const unitInput = $('#calcUnitInput');
+    let from = findUnitByText(units, unitInput ? unitInput.value : '');
+    if (!from) {
+      // keep the last valid unit while the user is still typing a search term
+      from = units.find((u) => u.id === state.calcUnitId) || units.find((u) => u.id === 'vile') || units[0];
+      if (unitInput) unitInput.classList.add('calc-invalid');
+    } else {
+      if (unitInput) unitInput.classList.remove('calc-invalid');
+      state.calcUnitId = from.id;
+    }
     if (!from || !isFinite(amount) || amount < 0) { out.innerHTML = '<div class="error">Enter a valid amount (0 or more).</div>'; return; }
     const byId = {};
     units.forEach((u) => { byId[u.id] = u; });
@@ -2824,14 +2926,28 @@
   }
 
   function initPriceCalc(units) {
-    const amt = $('#calcAmount'), unitSel = $('#calcUnit'), go = $('#calcGo');
-    if (!amt || !unitSel || !units || !units.length) return;
+    const amt = $('#calcAmount'), unitInput = $('#calcUnitInput'), go = $('#calcGo');
+    if (!amt || !unitInput || !units || !units.length) return;
     const run = () => renderCalcResult(units);
-    go.onclick = run;
+    const normalize = () => {
+      const u = findUnitByText(units, unitInput.value);
+      if (u) { unitInput.value = u.name; unitInput.classList.remove('calc-invalid'); state.calcUnitId = u.id; run(); }
+    };
+    go.onclick = normalize;
     amt.oninput = run;
     amt.onchange = run;
-    unitSel.onchange = run;
-    $$('.calc-preset').forEach((b) => { b.onclick = () => { amt.value = b.dataset.amt; unitSel.value = b.dataset.unit; run(); }; });
+    unitInput.addEventListener('input', run);
+    unitInput.addEventListener('change', normalize);
+    unitInput.addEventListener('blur', normalize);
+    $$('.calc-preset').forEach((b) => {
+      b.onclick = () => {
+        amt.value = b.dataset.amt;
+        const u = units.find((x) => x.id === b.dataset.unit);
+        if (u) unitInput.value = u.name;
+        unitInput.classList.remove('calc-invalid');
+        run();
+      };
+    });
     run();
   }
 
@@ -3571,6 +3687,7 @@
     app.innerHTML =
       '<div class="card narrow">' +
         '<h2>Settings</h2>' +
+        '<p class="muted small">🚀 <a href="#/setup" data-help="Open Stackflow Setup: fill in tokens/hooks once and it configures GitHub Pages, Render, Cloudflare Worker + D1 and the keep-alive cron for you.">Open Stackflow Setup</a> — automate the whole deploy stack (GitHub Pages, Render, Cloudflare Worker + D1, keep-alive cron) from one page.</p>' +
         keySection +
         '<hr>' +
         '<p class="muted small">Demo mode: <b>' + (info.demo ? 'on' : 'off') + '</b> · Cached players: ' + info.cachedPlayers +
@@ -3659,6 +3776,404 @@
     };
   }
 
+  /* ---------------- Stackflow Setup (automates GitHub / Render / Cloudflare / keep-alive) ---------------- */
+  let NACL_LOADING = null;
+  function loadNacl() {
+    if (window.nacl && window.nacl.box) return Promise.resolve(window.nacl);
+    if (!NACL_LOADING) {
+      NACL_LOADING = new Promise((resolve, reject) => {
+        const s = document.createElement('script');
+        s.src = 'https://cdn.jsdelivr.net/npm/tweetnacl@1.0.3/nacl-fast.min.js';
+        s.onload = () => (window.nacl && window.nacl.box) ? resolve(window.nacl) : reject(new Error('tweetnacl loaded but nacl.box is missing'));
+        s.onerror = () => { NACL_LOADING = null; reject(new Error('Could not load tweetnacl (needed to encrypt GitHub secrets in the browser). Check your connection/ad-blocker and try again.')); };
+        document.head.appendChild(s);
+      });
+    }
+    return NACL_LOADING;
+  }
+  function b64ToBytes(b64) {
+    const bin = atob(String(b64 || '').replace(/\s+/g, ''));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToB64(bytes) {
+    let s = '';
+    for (let i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
+    return btoa(s);
+  }
+  async function ghEncryptSecret(nacl, value, pubKeyB64) {
+    const pk = b64ToBytes(pubKeyB64);
+    const msg = new TextEncoder().encode(value);
+    const eph = nacl.box.keyPair();
+    const nonce = new Uint8Array(nacl.box.nonceLength);
+    const enc = nacl.box(msg, nonce, pk, eph.secretKey);
+    const out = new Uint8Array(eph.publicKey.length + enc.length);
+    out.set(eph.publicKey, 0);
+    out.set(enc, eph.publicKey.length);
+    return bytesToB64(out);
+  }
+  async function ghApi(token, method, path, body) {
+    const res = await fetch('https://api.github.com' + path, {
+      method: method || 'GET',
+      headers: Object.assign({
+        'Authorization': 'Bearer ' + token,
+        'Accept': 'application/vnd.github+json',
+        'X-GitHub-Api-Version': '2022-11-28',
+      }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      const msg = (data && data.message) ? data.message : ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+  async function saveGhSecret(token, owner, repo, name, value) {
+    const nacl = await loadNacl();
+    const pk = await ghApi(token, 'GET', '/repos/' + owner + '/' + repo + '/actions/secrets/public-key');
+    const enc = await ghEncryptSecret(nacl, value, pk.key);
+    await ghApi(token, 'PUT', '/repos/' + owner + '/' + repo + '/actions/secrets/' + encodeURIComponent(name), { encrypted_value: enc, key_id: pk.key_id });
+  }
+  async function saveGhVariable(token, owner, repo, name, value) {
+    try {
+      await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/actions/variables', { name: name, value: value });
+    } catch (e) {
+      if (e.status === 409) await ghApi(token, 'PATCH', '/repos/' + owner + '/' + repo + '/actions/variables/' + encodeURIComponent(name), { name: name, value: value });
+      else throw e;
+    }
+  }
+  async function cfApi(token, method, path, body) {
+    const res = await fetch('https://api.cloudflare.com/client/v4' + path, {
+      method: method || 'GET',
+      headers: Object.assign({ 'Authorization': 'Bearer ' + token }, body ? { 'Content-Type': 'application/json' } : {}),
+      body: body ? JSON.stringify(body) : undefined,
+    });
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok || (data && data.success === false)) {
+      const msg = (data && data.errors && data.errors[0] && data.errors[0].message) || ('HTTP ' + res.status);
+      const err = new Error(msg);
+      err.status = res.status;
+      err.data = data;
+      throw err;
+    }
+    return data;
+  }
+  function setupLog(msg, kind) {
+    const el = $('#setupLog');
+    if (!el) return;
+    const t = new Date().toLocaleTimeString();
+    const cls = kind === 'ok' ? 'ok' : kind === 'err' ? 'bad' : kind === 'warn' ? 'gold' : 'muted';
+    el.innerHTML += '<div class="setup-line"><span class="muted small">' + esc(t) + '</span> <span class="' + cls + '">' + msg + '</span></div>';
+    el.scrollTop = el.scrollHeight;
+  }
+  function setupVal(id) {
+    const el = document.getElementById(id);
+    return el ? String(el.value || '').trim() : '';
+  }
+  function setupResultHtml(links) {
+    const cards = links.filter((l) => l && l.url).map((l) =>
+      '<a class="setup-link-card" href="' + esc(l.url) + '" target="_blank" rel="noopener">' +
+        '<div class="setup-link-title">' + esc(l.title) + '</div>' +
+        '<div class="setup-link-url">' + esc(l.url) + '</div>' +
+        (l.note ? '<div class="muted small">' + esc(l.note) + '</div>' : '') +
+      '</a>').join('');
+    return cards ? '<h3>Your stack</h3><div class="setup-links">' + cards + '</div>' : '';
+  }
+
+  async function renderSetup(app) {
+    const defaultOwner = 'BountyHunterCrypto';
+    const defaultRepo = 'PitTool';
+    app.innerHTML =
+      '<div class="setup-page">' +
+        '<div class="card">' +
+          '<h2>🚀 Stackflow Setup <span class="muted small">— automate the whole stack</span></h2>' +
+          '<p class="muted small">Fill in the fields below and this page configures the entire stack for you using each provider’s own API from your browser: enables <b>GitHub Pages</b>, saves <b>GitHub Actions secrets/variables</b> (Render deploy hook, Cloudflare token + account, optional Hypixel key), forks the repo if you want your own copy, and triggers the <b>Render</b> and <b>Cloudflare Worker + D1</b> deploy workflows. No command line needed — just fill in the fields and press <b>Run full setup</b>.</p>' +
+          '<div class="notice">🔐 <b>Secrets stay in this page’s memory only.</b> Tokens typed here are <b>never saved</b> to localStorage, never sent to this site’s server, and only sent to <code>api.github.com</code> / <code>api.cloudflare.com</code> when you click a button. Reload the page and they are gone. You can use a temporary token and revoke it after setup.</div>' +
+
+          '<h3>1 · GitHub repository</h3>' +
+          '<div class="setup-grid">' +
+            '<label class="calc-field"><span>Owner (user or org)</span><input id="setupOwner" type="text" value="' + defaultOwner + '" placeholder="your-github-username" data-help="GitHub account or organisation that owns the repo you want to configure."></label>' +
+            '<label class="calc-field"><span>Repository</span><input id="setupRepo" type="text" value="' + defaultRepo + '" placeholder="PitTool" data-help="Repository name (the fork or the original PitTool repo)."></label>' +
+            '<label class="calc-field"><span>Branch</span><input id="setupBranch" type="text" value="main" data-help="Branch to deploy from and to enable Pages on (default: main)."></label>' +
+          '</div>' +
+          '<label class="calc-field" style="margin-top:8px"><span>GitHub token <em>(classic PAT with <code>repo</code> + <code>workflow</code> scopes)</em></span>' +
+            '<input id="setupGhToken" type="password" autocomplete="off" placeholder="ghp_…" data-help="A GitHub Personal Access Token. Create one with the link below (classic token, scopes repo + workflow). It is only kept in this page and sent to api.github.com.">' +
+          '</label>' +
+          '<div class="tool-actions" style="margin-top:6px">' +
+            '<a class="btn ghost sm" href="https://github.com/settings/tokens/new?scopes=repo,workflow&description=PitTool%20Stackflow%20Setup" target="_blank" rel="noopener" data-help="Open GitHub’s token creation page with the repo and workflow scopes pre-selected.">🔑 Create GitHub token ↗</a>' +
+            '<button class="btn ghost sm" id="setupFork" type="button" data-help="Fork the PitTool repo to your own GitHub account using the token above, and fill in Owner/Repository automatically.">🍴 Fork this repo to my account</button>' +
+          '</div>' +
+
+          '<h3>2 · Render — full Python backend (free, optional)</h3>' +
+          '<p class="muted small">First time only: create the Render service from this repo (<a href="https://dashboard.render.com/blueprints" target="_blank" rel="noopener">dashboard.render.com → New → Blueprint → pick the repo → Apply</a>). After that, copy its <b>Deploy Hook</b> (Render → your service → <b>Settings → Deploy</b> → Deploy Hook → copy) and paste it here — this page saves it as the <code>RENDER_DEPLOY_HOOK</code> secret so every push auto-deploys Render.</p>' +
+          '<div class="setup-grid">' +
+            '<label class="calc-field" style="grid-column:1/-1"><span>Render Deploy Hook URL</span><input id="setupHook" type="password" autocomplete="off" placeholder="https://api.render.com/deploy/srv-…?key=…" data-help="Render → service → Settings → Deploy → Deploy Hook. Saved as the GitHub secret RENDER_DEPLOY_HOOK."></label>' +
+            '<label class="calc-field"><span>Render service URL (optional)</span><input id="setupRenderUrl" type="text" placeholder="https://pittool-bountyhuntercrypto.onrender.com" data-help="Your Render service URL — used for the result links and the keep-alive cron settings."></label>' +
+          '</div>' +
+
+          '<h3>3 · Cloudflare Worker + D1 — always-on free backend (optional)</h3>' +
+          '<p class="muted small">Create a free Cloudflare account, make an API token with <b>Workers Scripts: Edit</b> + <b>Account → D1: Edit</b>, and paste it here with your Account ID. The <code>Deploy Cloudflare Worker</code> workflow then creates the <code>pittool-db</code> D1 database automatically, applies the schema and deploys your Worker at <code>https://pittool.&lt;your-subdomain&gt;.workers.dev</code>.</p>' +
+          '<div class="setup-grid">' +
+            '<label class="calc-field"><span>Cloudflare API token</span><input id="setupCfToken" type="password" autocomplete="off" placeholder="cf token…" data-help="Cloudflare API token with Workers Scripts:Edit and D1:Edit. Saved as GitHub secret CLOUDFLARE_API_TOKEN."></label>' +
+            '<label class="calc-field"><span>Cloudflare Account ID</span><input id="setupCfAccount" type="text" placeholder="32-char account id" data-help="Found on the Cloudflare dashboard → Workers & Pages overview (right sidebar). Saved as GitHub secret CLOUDFLARE_ACCOUNT_ID."></label>' +
+          '</div>' +
+          '<div class="tool-actions" style="margin-top:6px">' +
+            '<a class="btn ghost sm" href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noopener" data-help="Open Cloudflare API token creation.">🔑 Create Cloudflare token ↗</a>' +
+            '<a class="btn ghost sm" href="https://dash.cloudflare.com/" target="_blank" rel="noopener" data-help="Open the Cloudflare dashboard (Account ID is in Workers & Pages → Overview).">🌐 Cloudflare dashboard ↗</a>' +
+          '</div>' +
+
+          '<h3>4 · Optional extras</h3>' +
+          '<label class="calc-field"><span>Hypixel API key <em>(optional — only used by the Render/local Python backend for live Hypixel data)</em></span>' +
+            '<input id="setupHypixelKey" type="password" autocomplete="off" placeholder="hypixel api key (optional)" data-help="Saved as the GitHub secret HYPIXEL_API_KEY. Optional: without it the site uses PitPanda’s public cache.">' +
+          '</label>' +
+
+          '<h3>5 · Run the setup</h3>' +
+          '<div class="tool-actions">' +
+            '<button class="btn" id="setupVerifyBtn" type="button" data-help="Check the GitHub token, repo access, deploy hook format and Cloudflare token without changing anything.">🔍 Verify tokens</button>' +
+            '<button class="btn" id="setupRunBtn" type="button" data-help="Run the full automated setup: enable Pages, save secrets/variables, create the D1 database (via the workflow) and trigger the Render + Cloudflare deploys.">🚀 Run full setup</button>' +
+            '<button class="btn ghost" id="setupClearBtn" type="button" data-help="Wipe all token/hook fields from this page (nothing was stored anyway).">🧹 Clear secrets from this page</button>' +
+          '</div>' +
+          '<div id="setupLog" class="setup-log"><div class="setup-line muted">Ready. Fill in the fields above and press “Run full setup”.</div></div>' +
+          '<div id="setupResult"></div>' +
+        '</div>' +
+
+        '<div class="card">' +
+          '<h2>⏰ Keep-alive cron-job <span class="muted small">(optional — only needed for Render free)</span></h2>' +
+          '<p class="muted small">Render’s free instance sleeps after 15 minutes without visitors; GitHub Pages and Cloudflare Workers never sleep. To keep Render awake 24/7 for free, create a cron-job.org job that pings your Render URL every 10 minutes. Copy these exact settings:</p>' +
+          '<div class="setup-cron">' +
+            '<div class="kv"><span>URL</span><b id="cronUrlText">https://pittool-bountyhuntercrypto.onrender.com/</b></div>' +
+            '<div class="kv"><span>Schedule</span><b>Every 10 minutes (<code>*/10 * * * *</code>)</b></div>' +
+            '<div class="kv"><span>Request method</span><b>GET</b></div>' +
+            '<div class="kv"><span>Timeout</span><b>60 seconds if allowed (else 30)</b></div>' +
+            '<div class="kv"><span>Auth / headers / body</span><b>None</b></div>' +
+          '</div>' +
+          '<div class="tool-actions">' +
+            '<button class="btn ghost sm" id="cronCopyBtn" type="button" data-help="Copy the keep-alive URL to your clipboard.">📋 Copy URL</button>' +
+            '<a class="btn ghost sm" href="https://console.cron-job.org/jobs/create" target="_blank" rel="noopener" data-help="Open cron-job.org to create the keep-alive job.">⏰ Open cron-job.org ↗</a>' +
+          '</div>' +
+        '</div>' +
+
+        '<div class="card">' +
+          '<h2>🧰 Manual fallback links</h2>' +
+          '<div class="tool-actions">' +
+            '<a class="btn ghost sm" id="setupSecretsLink" href="https://github.com/BountyHunterCrypto/PitTool/settings/secrets/actions" target="_blank" rel="noopener" data-help="Open GitHub → Settings → Secrets and variables → Actions to add secrets manually.">🔑 GitHub Actions secrets ↗</a>' +
+            '<a class="btn ghost sm" href="https://github.com/BountyHunterCrypto/PitTool/actions" target="_blank" rel="noopener" data-help="Open the repository’s GitHub Actions runs.">⚙️ GitHub Actions runs ↗</a>' +
+            '<a class="btn ghost sm" href="https://dashboard.render.com/" target="_blank" rel="noopener" data-help="Open the Render dashboard.">🟣 Render dashboard ↗</a>' +
+            '<a class="btn ghost sm" href="https://dash.cloudflare.com/" target="_blank" rel="noopener" data-help="Open the Cloudflare dashboard.">🟠 Cloudflare dashboard ↗</a>' +
+          '</div>' +
+          '<p class="muted small" style="margin-top:8px">Every push to <code>main</code> auto-deploys: GitHub Pages (rebuilds <code>docs/</code>), Render (via its Auto-Deploy + the <code>Deploy Render</code> hook workflow), and the Cloudflare Worker (via <code>Deploy Cloudflare Worker</code>). If a workflow says “skipping deploy”, the matching secret is missing — run this page again with the token/hook filled in.</p>' +
+        '</div>' +
+      '</div>';
+
+    const updateCronUrl = () => {
+      const el = $('#cronUrlText');
+      const u = setupVal('setupRenderUrl');
+      if (el && u) el.textContent = u.replace(/\/+$/, '') + '/';
+    };
+    const renderUrlInput = $('#setupRenderUrl');
+    if (renderUrlInput) renderUrlInput.addEventListener('input', updateCronUrl);
+    updateCronUrl();
+
+    const secretsLink = $('#setupSecretsLink');
+    const refreshManualLinks = () => {
+      const o = setupVal('setupOwner') || defaultOwner;
+      const r = setupVal('setupRepo') || defaultRepo;
+      const base = 'https://github.com/' + encodeURIComponent(o) + '/' + encodeURIComponent(r);
+      const a = $('#setupSecretsLink');
+      if (a) a.href = base + '/settings/secrets/actions';
+      $$('a[href^="https://github.com/BountyHunterCrypto/PitTool/actions"]').forEach((x) => { x.href = base + '/actions'; });
+    };
+    ['setupOwner', 'setupRepo'].forEach((id) => { const el = document.getElementById(id); if (el) el.addEventListener('input', refreshManualLinks); });
+    refreshManualLinks();
+
+    const clearSecrets = () => {
+      ['setupGhToken', 'setupHook', 'setupCfToken', 'setupCfAccount', 'setupHypixelKey'].forEach((id) => { const el = document.getElementById(id); if (el) el.value = ''; });
+      const log = $('#setupLog');
+      if (log) log.innerHTML = '<div class="setup-line muted">Secrets cleared from this page.</div>';
+      const res = $('#setupResult');
+      if (res) res.innerHTML = '';
+    };
+    $('#setupClearBtn').onclick = clearSecrets;
+
+    $('#cronCopyBtn').onclick = async () => {
+      const u = ($('#cronUrlText') ? $('#cronUrlText').textContent : '').trim();
+      try { await navigator.clipboard.writeText(u); setupLog('Copied keep-alive URL: ' + esc(u), 'ok'); }
+      catch (e) { setupLog('Copy failed — select the URL manually: ' + esc(u), 'warn'); }
+    };
+
+    $('#setupFork').onclick = async () => {
+      const token = setupVal('setupGhToken');
+      if (!token) { setupLog('Enter a GitHub token first (needed to fork).', 'err'); return; }
+      try {
+        const me = await ghApi(token, 'GET', '/user');
+        const srcOwner = setupVal('setupOwner') || defaultOwner;
+        const srcRepo = setupVal('setupRepo') || defaultRepo;
+        if (srcOwner.toLowerCase() === String(me.login).toLowerCase()) {
+          setupLog('✓ This repo is already under your account (@' + esc(me.login) + ') — nothing to fork.', 'ok');
+          return;
+        }
+        setupLog('Forking ' + esc(srcOwner + '/' + srcRepo) + ' to @' + esc(me.login) + '…', 'muted');
+        const forked = await ghApi(token, 'POST', '/repos/' + srcOwner + '/' + srcRepo + '/forks', {});
+        $('#setupOwner').value = forked.owner.login;
+        $('#setupRepo').value = forked.name;
+        refreshManualLinks();
+        setupLog('✓ Forked → ' + esc(forked.full_name) + ' (GitHub finishes creating forks in a few seconds). Owner/Repository fields updated.', 'ok');
+      } catch (e) {
+        setupLog('Fork failed: ' + esc(e.message) + (e.status === 403 ? ' — token needs repo scope / access.' : ''), 'err');
+      }
+    };
+
+    const verifyAll = async () => {
+      const token = setupVal('setupGhToken');
+      const owner = setupVal('setupOwner');
+      const repo = setupVal('setupRepo');
+      let ok = true;
+      if (!token) { setupLog('GitHub token is empty.', 'err'); ok = false; }
+      else if (!owner || !repo) { setupLog('Owner and Repository are required.', 'err'); ok = false; }
+      else {
+        try {
+          const me = await ghApi(token, 'GET', '/user');
+          setupLog('✓ GitHub token valid — signed in as @' + esc(me.login) + '.', 'ok');
+          const r = await ghApi(token, 'GET', '/repos/' + owner + '/' + repo);
+          const canPush = r.permissions && r.permissions.push;
+          setupLog('✓ Repo ' + esc(r.full_name) + ' found · default branch ' + esc(r.default_branch) + (canPush ? ' · push access ✓' : ' · ⚠ no push access with this token'), canPush ? 'ok' : 'warn');
+        } catch (e) {
+          ok = false;
+          setupLog('GitHub check failed: ' + esc(e.message) + (e.status === 401 ? ' — token invalid/expired.' : e.status === 404 ? ' — repo not found or token has no access.' : ''), 'err');
+        }
+      }
+      const hook = setupVal('setupHook');
+      if (hook) {
+        if (/^https:\/\/api\.render\.com\/deploy\/srv-[A-Za-z0-9]+\?key=.+/.test(hook)) setupLog('✓ Render deploy hook format looks right.', 'ok');
+        else { setupLog('⚠ Render deploy hook should look like https://api.render.com/deploy/srv-…?key=…', 'warn'); ok = false; }
+      }
+      const cfToken = setupVal('setupCfToken');
+      const cfAccount = setupVal('setupCfAccount');
+      if (cfToken || cfAccount) {
+        if (!cfToken || !cfAccount) { setupLog('⚠ Cloudflare needs BOTH the API token and the Account ID — fill in both (or neither).', 'warn'); ok = false; }
+        else {
+          try {
+            const v = await cfApi(cfToken, 'GET', '/user/tokens/verify');
+            setupLog('✓ Cloudflare token is active' + (v && v.result && v.result.status ? ' (' + esc(v.result.status) + ')' : '') + '.', 'ok');
+          } catch (e) {
+            setupLog('⚠ Could not verify Cloudflare token from the browser: ' + esc(e.message) + ' — the secrets can still be saved and the GitHub Action will use them.', 'warn');
+          }
+        }
+      }
+      return ok;
+    };
+    $('#setupVerifyBtn').onclick = async () => {
+      const log = $('#setupLog'); if (log) log.innerHTML = '';
+      setupLog('Verifying tokens (no changes made)…', 'muted');
+      await verifyAll();
+    };
+
+    $('#setupRunBtn').onclick = async () => {
+      const btn = $('#setupRunBtn');
+      const log = $('#setupLog'); if (log) log.innerHTML = '';
+      const token = setupVal('setupGhToken');
+      const owner = setupVal('setupOwner');
+      const repo = setupVal('setupRepo');
+      const branch = setupVal('setupBranch') || 'main';
+      const hook = setupVal('setupHook');
+      const cfToken = setupVal('setupCfToken');
+      const cfAccount = setupVal('setupCfAccount');
+      const hypixelKey = setupVal('setupHypixelKey');
+      const renderUrl = setupVal('setupRenderUrl') || ('https://' + (owner || defaultOwner).toLowerCase() + '.onrender.com');
+      if (!token || !owner || !repo) { setupLog('GitHub token, Owner and Repository are required.', 'err'); return; }
+      btn.disabled = true;
+      const links = [];
+      let workerUrl = '';
+      let pagesUrl = '';
+      try {
+        setupLog('1/6 · Checking GitHub token and repo…', 'muted');
+        const me = await ghApi(token, 'GET', '/user');
+        setupLog('✓ Signed in as @' + esc(me.login) + '.', 'ok');
+        const r = await ghApi(token, 'GET', '/repos/' + owner + '/' + repo);
+        setupLog('✓ Repo ' + esc(r.full_name) + ' · branch ' + esc(branch) + '.', 'ok');
+
+        setupLog('2/6 · Enabling GitHub Pages (branch ' + esc(branch) + ', folder /docs)…', 'muted');
+        try {
+          const pg = await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/pages', { source: { branch: branch, path: '/docs' } });
+          pagesUrl = (pg && pg.html_url) || ('https://' + owner.toLowerCase() + '.github.io/' + repo + '/');
+          setupLog('✓ GitHub Pages enabled → ' + esc(pagesUrl), 'ok');
+        } catch (e) {
+          if (e.status === 409) { pagesUrl = 'https://' + owner.toLowerCase() + '.github.io/' + repo + '/'; setupLog('✓ GitHub Pages already enabled → ' + esc(pagesUrl), 'ok'); }
+          else setupLog('⚠ Could not enable Pages automatically: ' + esc(e.message) + ' (enable it manually in Settings → Pages → branch ' + esc(branch) + ', folder /docs).', 'warn');
+        }
+        if (pagesUrl) {
+          try { await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/pages/builds', {}); setupLog('✓ Pages rebuild triggered.', 'ok'); }
+          catch (e) { /* not fatal */ }
+          links.push({ title: 'GitHub Pages (always-on static site)', url: pagesUrl, note: 'Rebuilds automatically from docs/ on every push.' });
+        }
+
+        setupLog('3/6 · Saving GitHub Actions secrets…', 'muted');
+        let savedAny = false;
+        const saveOne = async (name, value) => {
+          try { await saveGhSecret(token, owner, repo, name, value); setupLog('✓ Secret ' + name + ' saved.', 'ok'); savedAny = true; return true; }
+          catch (e) { setupLog('✗ Could not save ' + name + ': ' + esc(e.message) + (e.status === 403 ? ' — the token needs repo (classic) or Secrets: write permission.' : ''), 'err'); return false; }
+        };
+        let hookSaved = false;
+        if (hook) {
+          if (!/^https:\/\/api\.render\.com\/deploy\/srv-/.test(hook)) setupLog('⚠ The Render deploy hook URL looks unusual — saving it anyway.', 'warn');
+          hookSaved = await saveOne('RENDER_DEPLOY_HOOK', hook);
+        } else setupLog('– No Render deploy hook given (skipping Render secret).', 'muted');
+        let cfSaved = false;
+        if (cfToken && cfAccount) {
+          const a = await saveOne('CLOUDFLARE_API_TOKEN', cfToken);
+          const b = await saveOne('CLOUDFLARE_ACCOUNT_ID', cfAccount);
+          cfSaved = a && b;
+        } else if (cfToken || cfAccount) {
+          setupLog('⚠ Cloudflare needs BOTH token and Account ID — skipped saving Cloudflare secrets.', 'warn');
+        } else setupLog('– No Cloudflare credentials given (skipping Worker secrets).', 'muted');
+        if (hypixelKey) await saveOne('HYPIXEL_API_KEY', hypixelKey);
+
+        setupLog('4/6 · Cloudflare Worker info…', 'muted');
+        if (cfSaved) {
+          try {
+            const sd = await cfApi(cfToken, 'GET', '/accounts/' + encodeURIComponent(cfAccount) + '/workers/subdomain');
+            const sub = sd && sd.result && sd.result.subdomain;
+            if (sub) { workerUrl = 'https://pittool.' + sub + '.workers.dev'; setupLog('✓ Worker URL will be ' + esc(workerUrl), 'ok'); }
+          } catch (e) {
+            setupLog('– Could not read the workers.dev subdomain from the browser (' + esc(e.message) + ') — the workflow log prints the final URL; the Worker name is “pittool”.', 'warn');
+          }
+        }
+
+        setupLog('5/6 · Triggering deploy workflows…', 'muted');
+        const dispatch = async (file, label) => {
+          try {
+            await ghApi(token, 'POST', '/repos/' + owner + '/' + repo + '/actions/workflows/' + file + '/dispatches', { ref: branch });
+            setupLog('✓ ' + label + ' workflow started (' + file + ').', 'ok');
+          } catch (e) {
+            setupLog('✗ Could not start ' + label + ': ' + esc(e.message) + ' (you can run it from the Actions tab).', 'err');
+          }
+        };
+        if (hookSaved) await dispatch('deploy-render.yml', 'Deploy Render');
+        if (cfSaved) await dispatch('deploy-worker.yml', 'Deploy Cloudflare Worker');
+        if (!hookSaved && !cfSaved) setupLog('– No deploy workflows triggered (no hook / Cloudflare credentials saved). Pages + secrets are enough for the static site.', 'muted');
+
+        setupLog('6/6 · Done. Deploys run in the background — watch the Actions tab for green ticks.', 'ok');
+        if (renderUrl) links.push({ title: 'Render — full backend', url: renderUrl, note: 'Auto-deploys on push (Auto-Deploy + Deploy Render hook workflow). Free instance: sleeps after 15 min idle unless kept awake.' });
+        if (workerUrl) links.push({ title: 'Cloudflare Worker + D1 — always-on full backend', url: workerUrl, note: 'Never sleeps. Deployed by the Deploy Cloudflare Worker workflow.' });
+        links.push({ title: 'GitHub Actions runs', url: 'https://github.com/' + owner + '/' + repo + '/actions', note: 'Watch the Deploy Render / Deploy Cloudflare Worker / Pages builds here.' });
+        links.push({ title: 'Keep-alive cron-job (Render only)', url: 'https://console.cron-job.org/jobs/create', note: 'URL ' + renderUrl + ' · every 10 minutes · GET · no auth.' });
+        const resEl = $('#setupResult');
+        if (resEl) resEl.innerHTML = setupResultHtml(links);
+      } catch (e) {
+        setupLog('Setup stopped: ' + esc(e.message) + (e.status === 401 ? ' — GitHub token invalid/expired.' : e.status === 403 ? ' — token lacks permissions (classic PAT needs repo + workflow scopes).' : ''), 'err');
+      } finally {
+        btn.disabled = false;
+      }
+    };
+  }
+
   /* ---------------- Router ---------------- */
   function parseHash() {
     const raw = (location.hash || '#/').slice(1);
@@ -3715,6 +4230,8 @@
       await renderLeaderboard(app, parsed.query);
     } else if (path === '/items') {
       await renderItems(app, parsed.query);
+    } else if (path === '/setup') {
+      await renderSetup(app);
     } else if (path === '/settings') {
       await renderSettings(app);
     } else {

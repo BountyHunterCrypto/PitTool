@@ -1,7 +1,7 @@
 /* PitTool Cloudflare Worker API router — full backend on Workers + D1. */
 import { json, stripMc, dashUuid, escapeXml, fmtInt, fmtPlaytime, PITPANDA_BASE } from './util.js';
 import { ENCHANTS, PRICES, enchantIndex, parseEnchantsFromLore } from './data.js';
-import { fetchJson, ppGet, buildPlayerFromPitPanda, fetchPitPalListings, resolveNames } from './pitpanda.js';
+import { fetchJson, ppGet, buildPlayerFromPitPanda, fetchPitPalListings, resolveNames, resolveUuid } from './pitpanda.js';
 import * as DB from './db.js';
 import { handleImage, handleSkinInfo, handleSkinHistory } from './images.js';
 
@@ -152,19 +152,39 @@ async function apiLeaderboard(env, qs) {
   let stat = (qs.get('stat') || 'kills').trim();
 
   if (scope === 'global') {
+    // PitPanda leaderboard is paginated 100 rows per page via ?page=N (0 = ranks 1-100, 1 = 101-200, ...).
+    const offset = (page - 1) * perPage;
+    const ppPage = Math.floor(offset / 100);
+    const inPage = offset % 100;
+    const pagesNeeded = Math.ceil((inPage + perPage) / 100);
+    const rows = [];
+    let lastFull = false;
     try {
-      const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(stat), 15000);
-      const rows = (resp.leaderboard || []).map((r) => ({
-        uuid: dashUuid(String(r.uuid || '')),
-        name: stripMc(r.name || ''),
-        formattedName: r.name || '',
-        value: r.score,
-      }));
-      const start = (page - 1) * perPage;
-      return { success: true, stat, scope: 'global', source: 'pitpanda', total: rows.length, page, perPage, rows: rows.slice(start, start + perPage) };
+      for (let k = 0; k < pagesNeeded; k++) {
+        const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(stat) + '?page=' + (ppPage + k), 15000);
+        const batch = resp.leaderboard || [];
+        lastFull = batch.length >= 100;
+        for (let i = 0; i < batch.length; i++) {
+          const r = batch[i];
+          rows.push({
+            rank: (ppPage + k) * 100 + i + 1,
+            uuid: dashUuid(String(r.uuid || '')),
+            name: stripMc(r.name || ''),
+            formattedName: r.name || '',
+            value: r.score,
+          });
+        }
+        if (!lastFull) break;
+      }
     } catch (e) {
-      return { success: false, error: String(e.message || e) };
+      return { success: false, error: String((e && e.message) || e) };
     }
+    const sliced = rows.slice(inPage, inPage + perPage);
+    const hasMore = (rows.length > inPage + perPage) || (rows.length === inPage + perPage && lastFull);
+    return {
+      success: true, stat, requestedStat: (qs.get('stat') || 'kills'), scope: 'global', source: 'pitpanda',
+      total: null, page, perPage, startRank: offset + 1, hasMore, rows: sliced,
+    };
   }
 
   if (!STAT_LABELS[stat]) stat = 'kills';
@@ -187,6 +207,145 @@ async function apiLeaderboard(env, qs) {
   rows.sort((a, b) => b.value - a.value);
   const start = (page - 1) * perPage;
   return { success: true, stat, scope: 'local', source: 'local', total: rows.length, page, perPage, rows: rows.slice(start, start + perPage) };
+}
+
+/* ---------------- global rank lookup for any player ---------------- */
+
+const PITPAL_STAT_MAP = {
+  kills: 'kills', deaths: 'deaths', assists: 'assists', highestStreak: 'max_streak',
+  damageDealt: 'damage_dealt', damageReceived: 'damage_received', xp: 'total_xp',
+  gold: 'current_gold', lifetimeGold: 'lifetime_gold', playtime: 'playtime',
+  contracts: 'contracts_completed', gapples: 'golden_apples_eaten', gheads: 'golden_heads_eaten',
+  tierThrees: 'tier_3_enchantments', darkPants: 'dark_pants_crafted', leftClicks: 'left_clicks',
+  chatMessages: 'chat_messages', wheatFarmed: 'wheat_farmed', fishedAnything: 'fished_anything',
+  blocksBroken: 'blocks_broken', blocksPlaced: 'blocks_placed', kingsQuests: 'kings_quest_completions',
+  sewerTreasures: 'sewer_treasures', nightQuests: 'night_quests', renown: 'renown',
+  lifetimeRenown: 'lifetime_renown', arrowShots: 'arrows_shot', arrowHits: 'arrow_hits',
+  bountiesClaimed: 'bounties_claimed', joins: 'joins', enderchestOpened: 'enderchests_opened',
+  diamondItemsPurchased: 'diamond_items_purchased', fishingRodCasts: 'fishing_rod_casts',
+  vampireHealedHp: 'vampire_healing', obsidianBroken: 'obsidian_broken', ingotsPickedUp: 'ingots_gathered',
+  lavaBuckets: 'lava_buckets_emptied', jumpsIntoPit: 'jumps_into_mid', launcherLaunches: 'launcher_launches',
+  hiddenJewelsTriggered: 'hidden_jewels_triggered', ragePotatoesEaten: 'rage_potatoes_eaten',
+  tierOnes: 'tier_1_enchantments', tierTwos: 'tier_2_enchantments',
+  meleeDamageDealt: 'melee_damage_dealt', meleeDamageReceived: 'melee_damage_received',
+  bowDamageDealt: 'bow_damage_dealt', bowDamageReceived: 'bow_damage_received',
+};
+
+const PITPAL_POSITION_LABELS = {
+  arrow_hits: 'Arrow Hits', arrows_shot: 'Arrows Fired', assists: 'Assists',
+  blocks_broken: 'Blocks Broken', blocks_placed: 'Blocks Placed', bow_damage_dealt: 'Bow Damage Dealt',
+  bow_damage_received: 'Bow Damage Received', chat_messages: 'Chat Messages',
+  contracts_completed: 'Contracts Completed', contracts_started: 'Contracts Started',
+  current_gold: 'Gold (current)', damage_dealt: 'Damage Dealt', damage_received: 'Damage Received',
+  dark_pants_crafted: 'Dark Pants Crafted', deaths: 'Deaths', diamond_items_purchased: 'Diamond Items Purchased',
+  enderchests_opened: 'Ender Chests Opened', endless_quiver_arrows: 'Endless Quiver Arrows',
+  extra_gold_from_trickle_down: 'Extra Gold from Trickle Down', fished_anything: 'Things Fished',
+  fishing_rod_casts: 'Fishing Rod Casts', gold_from_farming: 'Gold from Farming', gold_from_ingots: 'Gold from Ingots',
+  golden_apples_eaten: 'Golden Apples Eaten', golden_heads_eaten: 'Gheads Eaten',
+  hidden_jewels_triggered: 'Hidden Jewels Triggered', ingots_gathered: 'Ingots Picked Up', joins: 'Joins',
+  jumps_into_mid: 'Jumps into the Pit', kills: 'Kills', kings_quest_completions: 'Kings Quests',
+  launched_by_angel_spawn: 'Launched by Angel Spawn', launcher_launches: 'Launcher Launches',
+  lava_buckets_emptied: 'Lava Buckets Emptied', left_clicks: 'Left Clicks', lifetime_gold: 'Lifetime Gold',
+  max_streak: 'Highest Streak', melee_damage_dealt: 'Melee Damage Dealt',
+  melee_damage_received: 'Melee Damage Received', mystics_enchanted: 'Mystics Enchanted',
+  night_quests: 'Night Quests', obsidian_broken: 'Obsidian Broken', playtime: 'Playtime',
+  rage_pants_crafted: 'Rage Pants Crafted', rage_potatoes_eaten: 'Rage Potatoes Eaten',
+  sewer_treasures: 'Sewer Treasures', tier_1_enchantments: 'Tier I Mystics',
+  tier_2_enchantments: 'Tier II Mystics', total_xp: 'XP', vampire_healing: 'Vampire HP Healed',
+  wheat_farmed: 'Wheat Farmed', vile: 'Vile', profile_views_monthly: 'Profile Views (monthly)',
+  profile_views_total: 'Profile Views (total)', playtime_weekly: 'Playtime (weekly)',
+  playtime_weekly_prestige5: 'Playtime (weekly, pres 5+)',
+};
+
+async function ppLbPage(ppStat, page) {
+  const resp = await ppGet('/api/leaderboard/' + encodeURIComponent(ppStat) + '?page=' + page, 15000);
+  return resp.leaderboard || [];
+}
+
+async function pitPandaRankOf(uuid, ppStat, value) {
+  uuid = dashUuid(uuid);
+  const first = await ppLbPage(ppStat, 0);
+  for (let i = 0; i < first.length; i++) {
+    if (dashUuid(String(first[i].uuid || '')) === uuid) return { rank: i + 1, value: first[i].score };
+  }
+  if (first.length < 100 || value === null || value === undefined || !isFinite(Number(value))) return null;
+  let lo = 1;
+  let hi = 2;
+  let foundPage = null;
+  while (hi <= 20000) {
+    const batch = await ppLbPage(ppStat, hi);
+    if (!batch.length) { foundPage = hi; break; }
+    for (let i = 0; i < batch.length; i++) {
+      if (dashUuid(String(batch[i].uuid || '')) === uuid) return { rank: hi * 100 + i + 1, value: batch[i].score };
+    }
+    if (Number(value) > Number(batch[0].score || 0)) { foundPage = hi; break; }
+    if (batch.length < 100) return null;
+    lo = hi + 1;
+    hi *= 2;
+  }
+  hi = foundPage !== null ? foundPage - 1 : 20000;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const batch = await ppLbPage(ppStat, mid);
+    if (!batch.length) { hi = mid - 1; continue; }
+    for (let i = 0; i < batch.length; i++) {
+      if (dashUuid(String(batch[i].uuid || '')) === uuid) return { rank: mid * 100 + i + 1, value: batch[i].score };
+    }
+    if (Number(value) > Number(batch[0].score || 0)) hi = mid - 1;
+    else if (Number(value) < Number(batch[batch.length - 1].score || 0)) lo = mid + 1;
+    else return null;
+  }
+  return null;
+}
+
+async function apiLeaderboardPlayer(env, qs) {
+  const ident = (qs.get('ident') || '').trim();
+  if (!ident) return { success: false, error: 'Enter a player name or UUID.' };
+  let stat = (qs.get('stat') || 'kills').trim();
+  if (!STAT_LABELS[stat]) stat = 'kills';
+  let data = null;
+  try {
+    data = await buildPlayerFromPitPanda(ident);
+  } catch (e) {
+    try {
+      const uuid = await resolveUuid(ident);
+      data = { uuid, name: ident, formattedName: ident, stats: {} };
+    } catch (e2) {
+      return { success: false, error: String((e && e.message) || e) };
+    }
+  }
+  const uuid = data.uuid;
+  let value = null;
+  if (stat === 'level' || stat === 'prestige' || stat === 'bounty') value = data[stat];
+  else value = (data.stats || {})[stat];
+  const ppType = PITPAL_STAT_MAP[stat];
+  const positions = [];
+  let rankInfo = null;
+  try {
+    const pj = await fetchJson('https://pitpal.rocks/api/ign/leaderboard-positions/' + encodeURIComponent(uuid), {}, 15000);
+    const raw = pj.data || [];
+    for (const p of raw) {
+      if (!p || typeof p !== 'object' || !p.type) continue;
+      positions.push({ type: p.type, label: PITPAL_POSITION_LABELS[p.type] || p.type, rank: p.rank, value: p.value });
+    }
+    if (ppType) {
+      const hit = raw.find((p) => p && p.type === ppType);
+      if (hit && hit.rank) rankInfo = { rank: hit.rank, value: hit.value, source: 'pitpal.rocks' };
+    }
+  } catch (e) { /* ignore */ }
+  if (!rankInfo && PITPAL_STAT_MAP[stat]) {
+    try {
+      const found = await pitPandaRankOf(uuid, stat, value);
+      if (found) rankInfo = { rank: found.rank, value: found.value, source: 'pitpanda.rocks' };
+    } catch (e) { /* ignore */ }
+  }
+  const ranks = positions.map((p) => p.rank).filter((r) => typeof r === 'number' && r > 0);
+  return {
+    success: true, uuid, name: data.name, formattedName: data.formattedName || data.name,
+    level: data.level, prestige: data.prestige,
+    stat, label: STAT_LABELS[stat] || stat, value, rank: rankInfo, positions,
+    trackedPlayers: ranks.length ? Math.max(...ranks) : null,
+  };
 }
 
 /* ---------------- items / search / tracking ---------------- */
@@ -867,6 +1026,7 @@ export async function handleApi(request, env, url) {
     return json(await apiPlayer(env, ident));
   }
 
+  if (path === '/api/leaderboard/player') return json(await apiLeaderboardPlayer(env, qs));
   if (path === '/api/leaderboard') return json(await apiLeaderboard(env, qs));
   if (path === '/api/items') return json(await apiItems(env, qs));
   if (path === '/api/search/global') return json(await apiGlobalSearch(env, qs));
