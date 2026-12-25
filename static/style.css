@@ -959,3 +959,105 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 .mode-bar-label { color: var(--accent); font-weight: 700; }
 .mode-bar b { color: var(--text); }
 .mode-bar .muted { color: var(--muted); }
+
+/* ---------- Before → After state diff (item passport) ---------- */
+.sbs {
+  margin-top: 8px;
+  background: #0b120d;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.sbs-item { font-weight: 700; margin-bottom: 6px; font-family: Consolas, "Cascadia Mono", monospace; font-size: 13px; }
+.sbs-row {
+  display: grid;
+  grid-template-columns: 96px minmax(0, 1fr) 22px minmax(0, 1fr);
+  gap: 6px;
+  align-items: center;
+  padding: 4px 0;
+  border-top: 1px solid rgba(38, 56, 44, 0.55);
+  font-size: 13px;
+}
+.sbs-header { border-top: none; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.7px; }
+.sbs-label { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.4px; }
+.sbs-before, .sbs-after { font-family: Consolas, "Cascadia Mono", monospace; word-break: break-word; }
+.sbs-before.old { color: #ff8a8a; text-decoration: line-through; }
+.sbs-after.new { color: #8ff09a; }
+.sbs-arrow { text-align: center; color: var(--accent); font-weight: 800; }
+.sbs-header .sbs-before, .sbs-header .sbs-after { color: var(--muted); font-family: inherit; }
+
+.ev-details { margin-top: 8px; }
+.ev-details summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
+.ev-details summary:hover { color: var(--text); }
+
+.info-box {
+  margin-top: 10px;
+  background: rgba(124, 196, 255, 0.08);
+  border: 1px solid rgba(124, 196, 255, 0.32);
+  color: #d7ecff;
+  border-radius: 10px;
+  padding: 10px 12px;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.info-box .muted { color: #9fb6c9; }
+
+/* ---------- Global search / price check / leaderboard toolbar / privacy ---------- */
+.toolbar { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+.toolbar h3 { margin: 0; }
+.mini-lb.scroll { max-height: 250px; overflow-y: auto; padding-right: 4px; }
+
+.filter-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(160px, 1fr)); gap: 10px; margin-top: 6px; }
+.filter-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.filter-field input, .filter-field select {
+  background: #0b130d;
+  border: 1px solid var(--border2);
+  color: var(--text);
+  border-radius: 9px;
+  padding: 8px 10px;
+  font-size: 13.5px;
+  outline: none;
+}
+.filter-field input:focus, .filter-field select:focus { border-color: var(--accent); }
+
+.price-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 12px; margin-top: 10px; }
+.price-card {
+  background: #0f1712;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.price-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+.price-name { font-weight: 700; font-size: 14.5px; }
+.price-value { color: var(--gold); font-weight: 700; font-size: 15px; line-height: 1.4; }
+.price-aliases { line-height: 1.5; }
+.price-source { line-height: 1.45; }
+
+.glossary { display: flex; flex-direction: column; gap: 2px; margin-top: 8px; }
+.gloss-row {
+  display: grid;
+  grid-template-columns: 190px minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px 4px;
+  border-bottom: 1px solid rgba(38, 56, 44, 0.55);
+  font-size: 13.5px;
+}
+.gloss-row:last-child { border-bottom: none; }
+.gloss-term { font-weight: 700; color: var(--accent); }
+.gloss-body { line-height: 1.5; }
+
+.pref-box {
+  background: #0f1712;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin: 10px 0;
+}
+.pref-toggle { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+.pref-toggle input { width: 16px; height: 16px; accent-color: var(--accent); }
+@media (max-width: 640px) {
+  .gloss-row { grid-template-columns: 1fr; gap: 2px; }
+}

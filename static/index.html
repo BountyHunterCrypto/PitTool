@@ -15,10 +15,11 @@
       <nav class="nav">
         <a href="#/" data-nav="/" data-help="Home: search players and see recent lookups, top killers and recent item activity.">Home</a>
         <a href="#/leaderboard" data-nav="/leaderboard" data-help="Leaderboards: local cache rankings or global top-100 stats from PitPanda.">Leaderboards</a>
-        <a href="#/items" data-nav="/items" data-help="Item Search: search cached mystic items by enchant, name, nonce or owner.">Item Search</a>
+        <a href="#/items" data-nav="/items" data-help="Item Search: search cached items by enchant, name, nonce or owner.">Item Search</a>
         <a href="#/tracking" data-nav="/tracking" data-help="Item Tracking: recent first sightings, ownership changes and item modifications.">Item Tracking</a>
+        <a href="#/prices" data-nav="/prices" data-help="Price Check & Pit Slang: community item prices with sources, dates and links; glossary for water, pure, tokens, gemmed and more.">Price Check</a>
         <a href="#/tools" data-nav="/tools" data-help="Seed Tools: launch every Chunkbase app with your seed, backup seed tools, and an offline slime chunk finder.">Seed Tools</a>
-        <a href="#/settings" data-nav="/settings" data-help="Settings: save your Hypixel API key and see which data sources are active.">Settings</a>
+        <a href="#/settings" data-nav="/settings" data-help="Settings: save your Hypixel API key, manage browser-stored preferences and see which data sources are active.">Settings</a>
       </nav>
       <span class="mode-label" data-help="Display mode controls how player names, skins/faces and nonce codes are shown across the page.">Display:</span>
       <div class="mode-switch" id="modeSwitch">
@@ -27,8 +28,8 @@
         <button type="button" data-mode="obf" data-help="Cover player names, skins, faces and nonce codes with blocks.">Obscure</button>
       </div>
       <form id="searchForm" class="topsearch" autocomplete="off">
-        <input id="searchInput" type="text" placeholder="Search a player…  ( / )" aria-label="Search a player by username or UUID" data-help="Type a Minecraft username or UUID to look up a player. Press / to focus this box.">
-        <button type="submit" data-help="Search for the typed player name or UUID.">🔍</button>
+        <input id="searchInput" type="text" placeholder="Search anything: players, items, enchants…  ( / )" aria-label="Global search: players, items, enchants, leaderboards" data-help="Global search: type anything — a player name/UUID, an item name (e.g. bread), an enchant (e.g. exe, tier 3 exe) or a feature. Press / to focus this box.">
+        <button type="submit" data-help="Search everything: players, items in inventories, enchants, leaderboards and pages.">🔍</button>
         <div id="acList" class="ac-list"></div>
       </form>
     </div>
@@ -39,7 +40,8 @@
   </main>
   <div id="tooltip" class="tooltip" style="display:none"></div>
   <div id="modalRoot"></div>
-  <footer class="footer">Local remake · stats from the Hypixel API · not affiliated with Hypixel or the original PitPanda</footer>
+  <footer class="footer">Local remake · stats from the Hypixel API · not affiliated with Hypixel or the original PitPanda<br>
+    Preferences (display mode, seed tools) are saved in <b>this browser only</b> — <a href="#/settings">manage or remove them in Settings</a>.</footer>
   <script src="/static/app.js"></script>
 </body>
 </html>

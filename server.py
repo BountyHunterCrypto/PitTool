@@ -3309,6 +3309,416 @@ def api_similar(enchants_param: str, exclude_nonce: str = "", limit: int = 40) -
 
 
 # ---------------------------------------------------------------------------
+# Global search (players, all items, enchants, leaderboards, pages) + token/rare filters
+# ---------------------------------------------------------------------------
+
+ENCHANT_SLANG = {
+    "exe": "executioner", "perun": "perun's wrath", "cf": "critically funky", "moct": "moctezuma",
+    "rgm": "retro-gravity microcosm", "dag": "david and goliath", "mlb": "mega longbow",
+    "pcts": "punisher", "pct": "punisher", "ls": "lifesteal", "gboost": "gold boost",
+    "gbump": "gold bump", "booboo": "boo-boo", "sweat": "sweaty", "telebow": "telebow",
+}
+
+STAT_LABELS_SERVER = {
+    "kills": "Kills", "assists": "Assists", "deaths": "Deaths", "kdr": "K/D Ratio", "kadr": "K+A/D Ratio",
+    "highestStreak": "Highest Streak", "damageDealt": "Damage Dealt", "damageReceived": "Damage Received",
+    "damageRatio": "Damage Ratio", "xp": "XP", "gold": "Gold", "lifetimeGold": "Lifetime Gold",
+    "playtime": "Playtime", "contracts": "Contracts Completed", "gapples": "Golden Apples Eaten",
+    "gheads": "Gheads Eaten", "soups": "Soups Drank", "tierThrees": "Tier III Mystics",
+    "darkPants": "Dark Pants Created", "leftClicks": "Left Clicks", "chatMessages": "Chat Messages",
+    "wheatFarmed": "Wheat Farmed", "fishedAnything": "Things Fished", "blocksBroken": "Blocks Broken",
+    "blocksPlaced": "Blocks Placed", "kingsQuests": "Kings Quests", "sewerTreasures": "Sewer Treasures",
+    "nightQuests": "Night Quests", "renown": "Renown", "lifetimeRenown": "Lifetime Renown",
+    "arrowShots": "Arrows Fired", "arrowHits": "Arrow Hits", "swordHits": "Sword Hits",
+    "bountiesClaimed": "Bounties Claimed", "joins": "Joins", "enderchestOpened": "Ender Chests Opened",
+    "diamondItemsPurchased": "Diamond Items Purchased", "fishingRodCasts": "Fishing Rod Casts",
+    "vampireHealedHp": "Vampire HP Healed", "obsidianBroken": "Obsidian Broken", "ingotsPickedUp": "Ingots Picked Up",
+    "level": "Level", "prestige": "Prestige", "bounty": "Bounty", "tierOnes": "Tier I Mystics", "tierTwos": "Tier II Mystics",
+}
+
+SEARCH_PAGES = [
+    {"title": "Home", "href": "#/", "desc": "Search players, recent lookups, top killers and item activity."},
+    {"title": "Leaderboards", "href": "#/leaderboard", "desc": "Local-cache and global top-100 leaderboards across 47 stats."},
+    {"title": "Item Search", "href": "#/items", "desc": "Search cached mystic items by enchant, name, nonce or owner."},
+    {"title": "Item Tracking", "href": "#/tracking", "desc": "First sightings, ownership changes and item modifications."},
+    {"title": "Price Check & Pit Slang", "href": "#/prices", "desc": "Community item prices with sources, dates and links; slang glossary (water, pure, tokens, gemmed...)."},
+    {"title": "Seed Tools (Chunkbase)", "href": "#/tools", "desc": "Launch all 39 Chunkbase apps with your seed, backups, offline slime finder."},
+    {"title": "Compare Players", "href": "#/compare", "desc": "Head-to-head comparison across 25 stats."},
+    {"title": "Settings & Privacy", "href": "#/settings", "desc": "Hypixel API key, browser-storage preferences and data sources."},
+]
+
+
+def _parse_tier_token(tok: str):
+    tok = str(tok or "").strip().lower()
+    if tok.isdigit() and 1 <= int(tok) <= 3:
+        return int(tok)
+    return {"i": 1, "ii": 2, "iii": 3, "1": 1, "2": 2, "3": 3}.get(tok)
+
+
+SEARCH_TEXT_STOPWORDS = {
+    "diamond", "gold", "iron", "wood", "wooden", "stone", "leather", "chainmail", "netherite",
+    "emerald", "red", "green", "blue", "yellow", "orange", "aqua", "dark", "fresh", "sword",
+    "bow", "pants", "helmet", "chestplate", "leggings", "boots", "tier", "item", "items",
+    "bread", "vile", "cactus", "feather", "feathers", "gem", "gems", "potion", "apple",
+}
+
+
+def _match_enchant_token(token: str) -> list:
+    """Match a query token (or Pit slang) to mystic enchant definitions."""
+    idx = _mystic_name_index()
+    pm = load_pitmaster()
+    defs = pm["Pit"].get("Mystics") or {}
+    t = (token or "").strip().lower()
+    if not t or t in SEARCH_TEXT_STOPWORDS:
+        return []
+    t = ENCHANT_SLANG.get(t, t)
+    if not t:
+        return []
+    hits = []
+    for name, key in idx.items():
+        # prefix match only (plus slang aliases expanded above), so words like "diamond" stay text searches
+        if name.startswith(t) or name == t:
+            info = defs.get(key) or {}
+            hits.append({
+                "key": key,
+                "name": strip_mc(info.get("Name") or name).replace("RARE!", "").strip(),
+                "type": info.get("Type"),
+                "rare": "RARE!" in (info.get("Name") or "").upper(),
+            })
+    return hits
+
+
+def _rare_keys() -> set:
+    pm = load_pitmaster()
+    return {k for k, v in (pm["Pit"].get("Mystics") or {}).items() if "RARE!" in (v.get("Name") or "").upper()}
+
+
+def _enrich_item_row(r) -> dict:
+    d = _item_row_to_dict(r)
+    ench = d.get("enchants") or []
+    d["enchCount"] = len(ench)
+    d["tokens"] = sum(int(e.get("tier") or 0) for e in ench if isinstance(e, dict))
+    d["rare"] = any(e.get("key") in _rare_keys() for e in ench if isinstance(e, dict))
+    return d
+
+
+def api_global_search(q: str, player: str = "", tier: int = 0, min_ench: int = 0, max_ench: int = 0,
+                      item_type: str = "", rare: int = 0, min_tokens: int = 0, max_tokens: int = 0,
+                      limit: int = 40) -> dict:
+    q = (q or "").strip()
+    limit = max(1, min(100, int(limit or 40)))
+    tokens = [t for t in re.split(r"\s+", q.lower()) if t]
+    parsed_tier = int(tier or 0)
+    text_tokens = []
+    matched = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in ("tier", "t") and i + 1 < len(tokens):
+            tv = _parse_tier_token(tokens[i + 1])
+            if tv:
+                parsed_tier = tv
+                i += 2
+                continue
+        if re.fullmatch(r"t[123]", tok):
+            parsed_tier = int(tok[1])
+            i += 1
+            continue
+        if tok in ("tokens", "token") and i + 1 < len(tokens) and tokens[i + 1].isdigit():
+            min_tokens = max(min_tokens, int(tokens[i + 1]))
+            i += 2
+            continue
+        hits = _match_enchant_token(tok)
+        if hits:
+            matched.extend(hits)
+            i += 1
+            continue
+        text_tokens.append(tok)
+        i += 1
+
+    matched_keys = []
+    for h in matched:
+        if h["key"] not in matched_keys:
+            matched_keys.append(h["key"])
+
+    player = (player or "").strip()
+    item_type = (item_type or "").strip().lower()
+    rare_keys = _rare_keys()
+
+    with db_connect() as conn:
+        rows = conn.execute(
+            """SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, item_key, updated_at
+               FROM items ORDER BY updated_at DESC"""
+        ).fetchall()
+        player_rows = []
+        if q:
+            like = f"%{q.lower()}%"
+            player_rows = conn.execute(
+                "SELECT uuid, name, data FROM players WHERE name_lower LIKE ? ORDER BY name_lower LIMIT 6",
+                (like,),
+            ).fetchall()
+
+    items = []
+    total = 0
+    for r in rows:
+        it = _enrich_item_row(r)
+        ench = it.get("enchants") or []
+        pairs = _enchant_pairs(ench)
+        keys = {k for k, _t in pairs}
+        hay = ((it.get("name") or "") + " " + " ".join(it.get("lore") or []) + " " + str(it.get("nonce") or "") + " " + str(it.get("key") or "")).lower()
+        if player:
+            pl = player.lower()
+            if pl not in (it.get("player") or "").lower() and pl.replace("-", "") not in (it.get("uuid") or "").replace("-", "").lower():
+                continue
+        if text_tokens and not all(tok in hay for tok in text_tokens):
+            continue
+        if matched_keys:
+            ok = True
+            for k in matched_keys:
+                tiers = [t for kk, t in pairs if kk == k]
+                if not tiers:
+                    ok = False
+                    break
+                if parsed_tier and parsed_tier not in tiers:
+                    ok = False
+                    break
+            if not ok:
+                continue
+        elif parsed_tier:
+            # tier filter without a specific enchant: item must have an enchant at that tier
+            if not any(t == parsed_tier for _k, t in pairs):
+                continue
+        if item_type:
+            ids = ITEM_TYPE_MAP.get(item_type)
+            if item_type == "other":
+                if any(it.get("itemId") in v for v in ITEM_TYPE_MAP.values()):
+                    continue
+            elif ids is not None and it.get("itemId") not in ids:
+                continue
+        if min_ench and it["enchCount"] < int(min_ench):
+            continue
+        if max_ench and it["enchCount"] > int(max_ench):
+            continue
+        if min_tokens and it["tokens"] < int(min_tokens):
+            continue
+        if max_tokens and it["tokens"] > int(max_tokens):
+            continue
+        if rare and not any(e.get("key") in rare_keys for e in ench if isinstance(e, dict)):
+            continue
+        total += 1
+        if len(items) < limit:
+            items.append(it)
+
+    players_out = []
+    for r in player_rows:
+        try:
+            d = json.loads(r["data"])
+        except Exception:
+            continue
+        players_out.append({
+            "uuid": r["uuid"], "name": r["name"], "formattedName": d.get("formattedName"),
+            "level": d.get("level"), "prestige": d.get("prestige"), "isDemo": bool(d.get("isDemo")),
+        })
+
+    enchant_suggestions = []
+    seen_keys = set()
+    for tok in tokens + [q]:
+        for h in _match_enchant_token(tok):
+            if h["key"] not in seen_keys:
+                seen_keys.add(h["key"])
+                enchant_suggestions.append(h)
+    enchant_suggestions = enchant_suggestions[:10]
+
+    stats_out = []
+    ql = q.lower()
+    if ql:
+        for k, label in STAT_LABELS_SERVER.items():
+            if ql in k.lower() or ql in label.lower():
+                stats_out.append({"key": k, "label": label})
+        stats_out = stats_out[:8]
+
+    pages_out = []
+    if ql:
+        for pg in SEARCH_PAGES:
+            if ql in pg["title"].lower() or ql in pg["desc"].lower() or any(t in (pg["title"] + " " + pg["desc"]).lower() for t in text_tokens):
+                pages_out.append(pg)
+        if any(t in ("skin", "skins", "history", "name") for t in tokens):
+            pages_out.append({"title": "Skin History (open any player → Skin History tab)", "href": "#/", "desc": "Search a player, then open the Skin History tab."})
+
+    return {
+        "success": True,
+        "query": q,
+        "parsed": {
+            "tier": parsed_tier or None,
+            "enchants": matched,
+            "text": text_tokens,
+            "player": player or None,
+            "minEnch": int(min_ench or 0), "maxEnch": int(max_ench or 0),
+            "minTokens": int(min_tokens or 0), "maxTokens": int(max_tokens or 0),
+            "rare": bool(rare), "type": item_type or None,
+        },
+        "items": items,
+        "itemCount": total,
+        "players": players_out,
+        "enchantSuggestions": enchant_suggestions,
+        "stats": stats_out,
+        "pages": pages_out,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Price check & Pit slang (community-sourced, with sources + dates + links)
+# ---------------------------------------------------------------------------
+
+PRICE_SOURCES = [
+    {"name": "Pure Price Check guide (22/11/2023) — Hypixel Forums", "url": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "what": "Pure item values in gold / vile / fresh / PB."},
+    {"name": "Hypixel/The Pit — NamuWiki item value table", "url": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "what": "Pure + mystic enchant values in vile, stacks, water; water = $1 USD."},
+    {"name": "The Hypixel Pit Wiki — Chunk of Vile", "url": "https://pit.wiki/Chunk_of_Vile", "what": "What vile is and why it is used as trade currency."},
+    {"name": "The Hypixel Pit Wiki — Mystic Well (tokens)", "url": "https://pit.wiki/Mystic_Well", "what": "Definition of 'tokens' (sum of enchant tiers, max 8 on normal Tier III)."},
+    {"name": "The Hypixel Pit Wiki — Totally Legit Gem", "url": "https://pit.wiki/Totally_Legit_Gem", "what": "'Gemmed' items: +1 tier to one non-RARE! enchant, once per item."},
+    {"name": "Pit Catalogs — Hypixel Forums", "url": "https://hypixel.net/threads/guide-pit-catalogs.3595205/", "what": "Glossary of Pit terms: Pure, Water, PB, etc. (notes IRL trading is bannable)."},
+    {"name": "Pit slang — Hypixel Forums", "url": "https://hypixel.net/threads/pit-slang.4325777/", "what": "Community slang: pure, fresh, pb, water, fedur, etc."},
+    {"name": "What is water and pure — Hypixel Forums", "url": "https://hypixel.net/threads/what-is-water-and-pure.3817361/", "what": "Water = IRL money; pure = feathers, PBs, cactus, fresh, gems, vile."},
+    {"name": "Current prices for items? (Aug 2025) — Hypixel Forums", "url": "https://hypixel.net/threads/current-prices-for-items.5968113/", "what": "Fresh sword/bow, mini cake, vile, aqua values."},
+    {"name": "Fair prices for mystic items? (Apr 2026) — Hypixel Forums", "url": "https://hypixel.net/threads/fair-prices-for-mystic-items.6082775/", "what": "Fresh sword 6–8v, bow 3–4v, Gamble 3 ~stack."},
+    {"name": "Prices on Mystic Items (Apr 2026) — Hypixel Forums", "url": "https://hypixel.net/threads/prices-on-mystic-items.6088227/", "what": "Ghelm ~27–32 vile; PB 18–20v."},
+    {"name": "PitPal — Hypixel Pit trading platform", "url": "https://pitpal.rocks/trades/browse", "what": "Live player trade listings (browse tab); API listing feed used for recent offers."},
+    {"name": "PitMart — Pit marketplace", "url": "https://pitmart.net/", "what": "Community Pit marketplace (Cloudflare-protected; open in browser)."},
+    {"name": "A Guide to Trading in The Pit — Hypixel Forums", "url": "https://hypixel.net/threads/a-guide-to-trading-in-the-pit.3304832/", "what": "How Pit trading works, avoiding sharking, pricing resources."},
+    {"name": "The Pit Pricing Guide Discord thread — Hypixel Forums", "url": "https://hypixel.net/threads/the-pit-pricing-guide-discord.3236143/", "what": "Community pricing Discord."},
+]
+
+PRICE_ENTRIES = [
+    {"name": "Chunk of Vile", "aliases": ["vile", "viles"], "category": "Pure", "price": "~5,000 gold each (1 fresh bow in some trades)", "source": "Pure Price Check guide (22/11/2023) + Current prices (Aug 2025)", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22 / 2025-08-08"},
+    {"name": "Fresh Pants (regular colours: red/green/blue/orange/yellow)", "aliases": ["fresh", "fresh pants", "regular fresh"], "category": "Pure", "price": "10,000–25,000 gold / 2–4 vile each", "source": "NamuWiki + Pure Price Check guide (2023) + forum posts (2024)", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "2023-11-22 (NamuWiki current)"},
+    {"name": "Pants Bundle (PB) — 10 fresh pants", "aliases": ["pb", "pants bundle", "bundle"], "category": "Pure", "price": "18–20 vile (older: 38–46 vile / 150k gold)", "source": "Prices on Mystic Items (Apr 2026) + NamuWiki", "sourceUrl": "https://hypixel.net/threads/prices-on-mystic-items.6088227/", "date": "2026-04-18"},
+    {"name": "Fresh Sword", "aliases": ["fresh sword", "fresh swords"], "category": "Pure", "price": "6–8 vile", "source": "Fair prices for mystic items? (Apr 2026)", "sourceUrl": "https://hypixel.net/threads/fair-prices-for-mystic-items.6082775/", "date": "2026-04-04"},
+    {"name": "Fresh Bow", "aliases": ["fresh bow", "fresh bows"], "category": "Pure", "price": "3–4 vile", "source": "Fair prices for mystic items? (Apr 2026)", "sourceUrl": "https://hypixel.net/threads/fair-prices-for-mystic-items.6082775/", "date": "2026-04-04"},
+    {"name": "Fresh Sewer Pants", "aliases": ["sewer", "fresh sewer", "sewers"], "category": "Pure", "price": "2–3 fresh pants (6 vile)", "source": "Pure Price Check guide (2023) + forum (2024)", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Fresh Aqua Pants", "aliases": ["aqua", "aquas"], "category": "Pure", "price": "~2,000 gold (under 1 vile)", "source": "Current prices (Aug 2025) + Pure Price Check guide", "sourceUrl": "https://hypixel.net/threads/current-prices-for-items.5968113/", "date": "2025-08-08"},
+    {"name": "Fresh Dark Pants", "aliases": ["dark", "fresh dark", "darks"], "category": "Pure", "price": "~2× regular fresh (~4–5 vile)", "source": "Hypixel Forums fresh-pants thread (Feb 2024)", "sourceUrl": "https://hypixel.net/threads/how-much-do-fresh-pants-sell-for-are-they-all-worth-the-same.5601049/", "date": "2024-02-18"},
+    {"name": "Fresh Rage Pants", "aliases": ["rage", "fresh rage"], "category": "Pure", "price": "~17 vile to craft (cost floor)", "source": "Hypixel Forums fresh-pants thread (Feb 2024)", "sourceUrl": "https://hypixel.net/threads/how-much-do-fresh-pants-sell-for-are-they-all-worth-the-same.5601049/", "date": "2024-02-18"},
+    {"name": "Feathers", "aliases": ["feather", "feathers", "fedur"], "category": "Pure", "price": "~10 vile (older guides: 1 PB)", "source": "Pure Price Check guide (2023) + Eght price guide (2021)", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Gems (Totally Legit Gem)", "aliases": ["gem", "gems"], "category": "Pure", "price": "45–60 vile (2023 guide: ~50 vile; older: 4–5 fresh)", "source": "NamuWiki + Pure Price Check guide (2023)", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "2023-11-22"},
+    {"name": "Philosopher's Cactus", "aliases": ["cactus", "cac", "cacti"], "category": "Pure", "price": "2.5–3 vile each", "source": "Pure Price Check guide (2023) + NamuWiki", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Golden Helmet", "aliases": ["ghelm", "golden helmet", "ghelm"], "category": "Items", "price": "27–32 vile (full 50/50 lives); ~1–1.5 PB in 2023", "source": "Prices on Mystic Items (Apr 2026)", "sourceUrl": "https://hypixel.net/threads/prices-on-mystic-items.6088227/", "date": "2026-04-18"},
+    {"name": "Mini Cake", "aliases": ["mini cake", "minicake"], "category": "Items", "price": "40,000 gold / 4–6 vile", "source": "Pure Price Check guide (22/11/2023)", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Armageddon Boots", "aliases": ["armageddon boots", "arma boots"], "category": "Items", "price": "1.5 PB (2023); 1 stack (NamuWiki)", "source": "Pure Price Check guide + NamuWiki", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Archangel Chestplate", "aliases": ["archangel chestplate", "archangel"], "category": "Items", "price": "1.5–2 PB (2023); 62–64 vile (NamuWiki)", "source": "Pure Price Check guide + NamuWiki", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Hidden Jewel Pants", "aliases": ["hidden jewel", "hj pants"], "category": "Items", "price": "7 fresh (2023); 13–17 vile (NamuWiki)", "source": "Pure Price Check guide + NamuWiki", "sourceUrl": "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/", "date": "2023-11-22"},
+    {"name": "Funky Feather", "aliases": ["funky feather"], "category": "Items", "price": "~40 vile", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Executioner III (plain)", "aliases": ["exe 3", "executioner 3", "exe3"], "category": "Enchants", "price": "~6–6.5 PB (2021 guide)", "source": "Guide: Mystic Prices (2021)", "sourceUrl": "https://hypixel.net/threads/guide-mystic-prices.3847319/", "date": "2021-02-04"},
+    {"name": "Perun's Wrath III (plain)", "aliases": ["perun 3", "perun's wrath 3"], "category": "Enchants", "price": "~5.5–6 PB (2021 guide)", "source": "Guide: Mystic Prices (2021)", "sourceUrl": "https://hypixel.net/threads/guide-mystic-prices.3847319/", "date": "2021-02-04"},
+    {"name": "Critically Funky III (plain)", "aliases": ["cf 3", "critically funky 3", "cf3"], "category": "Enchants", "price": "~15 vile (NamuWiki)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Solitude III (plain)", "aliases": ["solitude 3", "sol 3"], "category": "Enchants", "price": "40–50 vile", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Sweaty III (plain)", "aliases": ["sweaty 3", "sweaty3"], "category": "Enchants", "price": "~1 vile per life", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Sweaty III + Critically Funky III", "aliases": ["sweaty 3 cf 3", "sweaty cf"], "category": "Enchants", "price": "30–50 water (USD)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Moctezuma III + Gold Boost III", "aliases": ["moct 3 gboost 3", "moct gboost"], "category": "Enchants", "price": "50–100 water (USD)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Regularity III + Solitude III", "aliases": ["reg 3 sol 3", "regularity solitude"], "category": "Enchants", "price": "~250 water (USD)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "New Deal + Mirror", "aliases": ["new deal mirror", "nd mirror"], "category": "Enchants", "price": "30–50 vile", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Escape Pod III", "aliases": ["escape pod 3", "epod 3"], "category": "Enchants", "price": "3+ stacks (1 stack = 64 vile)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Retro-Gravity Microcosm III", "aliases": ["rgm 3", "rgm3"], "category": "Enchants", "price": "~15 vile (RGM II ~10 vile)", "source": "NamuWiki item value table", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Gamble III (plain)", "aliases": ["gamble 3", "gam 3"], "category": "Enchants", "price": "~a stack (64 vile)", "source": "Fair prices for mystic items? (Apr 2026)", "sourceUrl": "https://hypixel.net/threads/fair-prices-for-mystic-items.6082775/", "date": "2026-04-04"},
+    {"name": "Water (USD)", "aliases": ["water", "usd", "dollar"], "category": "Currency", "price": "1 water = $1 USD (NamuWiki); 1 stack = 64 vile ≈ 4–6 water", "source": "NamuWiki item value table + Pit Catalogs", "sourceUrl": "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit", "date": "NamuWiki (accessed 2026-12-25)"},
+    {"name": "Bread (stack of 64)", "aliases": ["bread", "stack of bread"], "category": "Items", "price": "~1 vile–1 fresh per stack (2021 guide); used as a filler item", "source": "Eght price check guide (2021) + Pit FAQ", "sourceUrl": "https://hypixel.net/threads/the-official-hypixel-pit-price-check-full-guide-by-eght-pre-1-0-5-tryhard-patch-read-desc.4561793/", "date": "2021-09-22"},
+]
+
+GLOSSARY = [
+    {"term": "Water", "meaning": "IRL money (USD / PayPal / crypto / gift cards). 'Trading pure for water' = selling in-game items for real money.", "note": "IRL trading is against Hypixel rules and can get you banned — the community uses 'water' to dodge chat filters."},
+    {"term": "Pure", "meaning": "Baseline, stable trade commodities used like currency: fresh pants, pants bundles (PB), Chunk of Vile, feathers, cactus, gems (sometimes).", "note": "Mystics (enchanted items) are not pure."},
+    {"term": "Fresh", "meaning": "An unenchanted mystic item (fresh pants / fresh sword / fresh bow).", "note": "Fresh pants come in coloured variants; aqua/sewer/rage/dark are priced differently."},
+    {"term": "PB / Pants Bundle", "meaning": "A bundle of 10 fresh pants (a minecart item), a common unit of account.", "note": "Often quoted in vile (e.g. 'PB 18–20v')."},
+    {"term": "Vile", "meaning": "Chunk of Vile — used to repair mystic lives and craft special pants; the main high-value trade currency.", "note": "Pit wiki: commonly used as currency because of gold trade limits."},
+    {"term": "Stack", "meaning": "64 vile (one full inventory stack of Chunk of Vile).", "note": "~4–6 water per NamuWiki."},
+    {"term": "Tokens", "meaning": "Community term for the total enchant tiers on an item: sum of every enchant's tier (e.g. Shark II + Gold Boost III = 5 tokens).", "note": "Max 8 tokens on a normal Tier III item (Pit wiki)."},
+    {"term": "Gemmed", "meaning": "An item upgraded with a Totally Legit Gem: adds +1 tier to one non-RARE! enchant, once per item; shown with a green ♦ next to lives.", "note": "Cannot gem RARE! enchants; Tier III only."},
+    {"term": "RARE!", "meaning": "Prefix on rare enchantments; items with two RARE! enchants get prefixes like 'Extraordinary'.", "note": "Rare enchants cannot be gemmed."},
+    {"term": "Exe", "meaning": "Executioner (RARE! sword enchant: instantly kills enemies below a HP threshold).", "note": "'Exe 3' = Executioner III."},
+    {"term": "Perun", "meaning": "Perun's Wrath (RARE! sword enchant: lightning strike).", "note": "Plain Perun 3 is one of the most expensive enchants."},
+    {"term": "CF", "meaning": "Critically Funky (pants enchant: damage reduction / crit defense).", "note": "CF 3 is a staple pants enchant."},
+    {"term": "Moct", "meaning": "Moctezuma (pants enchant: earn extra gold on kill).", "note": "Moct 3 + Gold Boost 3 is a classic 'water' priced pair."},
+    {"term": "RGM", "meaning": "Retro-Gravity Microcosm (pants enchant).", "note": "RGM 2/3 are commonly traded."},
+    {"term": "DAG", "meaning": "David and Goliath (pants enchant: damage reduction vs bounty holders).", "note": "DAG 3 + CF 3 is a known combo."},
+    {"term": "MLB", "meaning": "Mega Longbow (bow enchant).", "note": "MLB 3 plain is a high-value bow."},
+    {"term": "Telebow", "meaning": "Teleport Bow (bow enchant that teleports you where the arrow lands).", "note": "Telebow 3 is a well-known utility bow."},
+    {"term": "Pcts / Punisher", "meaning": "Punisher (bow enchant: extra damage to low-HP targets).", "note": "Shown in lore as 'Pcts' in some places."},
+    {"term": "Ghelm / Dhelm / Dlegs", "meaning": "Golden Helmet / Diamond Helmet / Diamond Leggings.", "note": "Ghelm is a high-value auction item (lives matter: 50/50 is full)."},
+    {"term": "Cac", "meaning": "Philosopher's Cactus (a pure item).", "note": "1 PB ≈ 9 cac in older guides."},
+    {"term": "Fedur", "meaning": "Feather (Funky Feather / feathers, a pure item).", "note": "Slang spelling of feather."},
+    {"term": "Sharked", "meaning": "Scammed in a trade by being given far less value than your item is worth.", "note": "Always price-check before trading."},
+    {"term": "Mystic overpay", "meaning": "Paying with mystic items (usually at a loss to the payer) instead of pure.", "note": "Common when buying high-value items."},
+]
+
+
+def fetch_pitpal_listings(limit: int = 30) -> list:
+    now = int(time.time() * 1000)
+    hit = _PP_CACHE.get("pitpal:listings")
+    if hit and now - hit[0] < 5 * 60 * 1000:
+        data = hit[1]
+    else:
+        try:
+            req = urllib.request.Request("https://pitpal.rocks/api/listings",
+                                         headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace")).get("data") or []
+            if len(_PP_CACHE) > 400:
+                _PP_CACHE.clear()
+            _PP_CACHE["pitpal:listings"] = (now, data)
+        except Exception:
+            data = []
+    out = []
+    for l in data[:limit]:
+        if not isinstance(l, dict):
+            continue
+        has = []
+        for it in l.get("has") or []:
+            if isinstance(it, dict):
+                has.append({
+                    "name": it.get("name"),
+                    "nonce": it.get("nonce"),
+                    "enchants": [{"key": e.get("Key"), "tier": e.get("Level")} for e in (it.get("enchpit") or []) if isinstance(e, dict)],
+                })
+        out.append({
+            "id": l.get("_id"),
+            "user": ((l.get("user") or {}).get("username") or "unknown"),
+            "createdAt": parse_iso_ms(l.get("createdAt")),
+            "updatedAt": parse_iso_ms(l.get("updatedAt")),
+            "description": (l.get("description") or "")[:200],
+            "has": has,
+            "url": "https://pitpal.rocks/trades/browse",
+        })
+    return out
+
+
+def api_prices(q: str = "") -> dict:
+    q = (q or "").strip().lower()
+    entries = PRICE_ENTRIES
+    glossary = GLOSSARY
+    price_tokens = [t for t in q.split() if len(t) >= 3 and t not in ("the", "and", "for", "with", "stack")]
+    if q:
+        def match_entry(e):
+            hay = (e["name"] + " " + " ".join(e.get("aliases") or []) + " " + e.get("category", "")).lower()
+            return q in hay or any(tok in hay for tok in price_tokens)
+        entries = [e for e in entries if match_entry(e)]
+        glossary = [g for g in glossary if q in (g["term"] + " " + g["meaning"] + " " + g.get("note", "")).lower()
+                    or any(tok in (g["term"] + " " + g["meaning"]).lower() for tok in price_tokens)]
+    listings = fetch_pitpal_listings(40)
+    if q:
+        listings = [l for l in listings if q in " ".join(
+            [(it.get("name") or "") + " " + " ".join((e.get("key") or "") for e in it.get("enchants") or []) for it in l["has"]]
+        ).lower() or q in (l.get("description") or "").lower() or q in (l.get("user") or "").lower()]
+    return {
+        "success": True,
+        "query": q,
+        "entries": entries,
+        "glossary": glossary,
+        "sources": PRICE_SOURCES,
+        "listings": listings[:20],
+        "disclaimer": "Community-sourced estimates that change over time. Always open the linked source and check its date. IRL trading ('water') is against Hypixel rules and bannable — never send real money or items to someone you don't trust.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP API
 # ---------------------------------------------------------------------------
 
@@ -3702,6 +4112,26 @@ class Handler(BaseHTTPRequestHandler):
                 nonce = qs.get("nonce", [""])[0]
                 limit = int(qs.get("limit", ["40"])[0] or 40)
                 self._json(200, api_similar(e, nonce, limit))
+            elif path == "/api/search/global":
+                def qint(name, default=0):
+                    try:
+                        return int(qs.get(name, [str(default)])[0] or default)
+                    except Exception:
+                        return default
+                self._json(200, api_global_search(
+                    q=qs.get("q", [""])[0],
+                    player=qs.get("player", [""])[0],
+                    tier=qint("tier"),
+                    min_ench=qint("min_ench"),
+                    max_ench=qint("max_ench"),
+                    item_type=qs.get("type", [""])[0],
+                    rare=qint("rare"),
+                    min_tokens=qint("min_tokens"),
+                    max_tokens=qint("max_tokens"),
+                    limit=qint("limit", 40),
+                ))
+            elif path == "/api/prices":
+                self._json(200, api_prices(qs.get("q", [""])[0]))
             elif path.startswith("/api/skinhistory/"):
                 ident = urllib.parse.unquote(path[len("/api/skinhistory/"):]).strip()
                 refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
@@ -3958,6 +4388,15 @@ def run_tests() -> int:
     eq(plain_si["mystic"], False)
     eq(_pp_interval_from_desc(["\u00a77Triggers on: \u00a7c50 kills", "\u00a77On trigger:"]), 50)
     eq(_pp_renown_unlocks([{"name": "\u00a79Tenacity II", "count": 2}, {"name": "\u00a7cAutobuy ", "count": 0}]), [{"key": None, "name": "Tenacity II", "tier": None, "acquireDate": None}])
+
+    # global-search parsing helpers
+    eq(_parse_tier_token("3"), 3)
+    eq(_parse_tier_token("iii"), 3)
+    eq(_parse_tier_token("x"), None)
+    exe_hits = _match_enchant_token("exe")
+    assert any(h["key"] and h["name"].lower() == "executioner" for h in exe_hits), exe_hits
+    assert any(h["name"].lower() == "critically funky" for h in _match_enchant_token("cf"))
+    assert any(h["name"].lower() == "sweaty" for h in _match_enchant_token("sweat"))
 
     # item tracking: first_seen -> state_change -> owner_change on an in-memory DB
     conn = sqlite3.connect(":memory:")
