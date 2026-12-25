@@ -4202,6 +4202,131 @@ def api_prices(q: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Enchant guide data + currency comparison table + fixed shop prices
+# ---------------------------------------------------------------------------
+
+def api_enchants() -> dict:
+    pm = load_pitmaster()
+    defs = pm["Pit"].get("Mystics") or {}
+    reverse_slang = {}
+    for slang, full in ENCHANT_SLANG.items():
+        reverse_slang.setdefault(full.lower(), []).append(slang)
+    out = []
+    for key, v in defs.items():
+        raw_name = v.get("Name") or ""
+        rare = "RARE!" in raw_name.upper()
+        clean = strip_mc(raw_name).replace("RARE!", "").replace("!", "").strip()
+        descs = v.get("Descriptions") or []
+        tiers = []
+        for i, lines in enumerate(descs):
+            if isinstance(lines, list):
+                tiers.append({"tier": i + 1, "lines": [str(x) for x in lines]})
+        out.append({
+            "key": key,
+            "name": clean,
+            "rare": rare,
+            "type": v.get("Type") or "any",
+            "classes": v.get("Classes") or [],
+            "maxTier": len(tiers),
+            "tiers": tiers,
+            "slang": sorted(set(reverse_slang.get(clean.lower(), []))),
+        })
+    out.sort(key=lambda e: (e["type"], e["name"].lower()))
+    mechanics = {
+        "tokens": "Tokens = the total enchant tiers on an item (sum of every enchant's tier). A Tier I enchant gives 1–2 tokens (low-grade enchants), Tier II adds 1–2 tokens, Tier III adds 1–4 tokens — up to 8 tokens total on a normal Tier III item (Pit wiki, Mystic Well).",
+        "well": "Mystic Well costs: Tier I = 1,000g, Tier II = 4,000g, Tier III = 8,000g + a sacrifice of pants of the same colour (swords/bows sacrifice a random standard colour). Pants enchanting needs Mysticism IX; swords/bows need Mysticism I/IV.",
+        "gem": "Totally Legit Gem ('gemming'): +1 tier to ONE non-RARE! enchant, once per item, Tier III only; gemmed items show a green ♦ next to the lives.",
+        "rare": "RARE! enchants are rarer rolls and cannot be gemmed. Items with two RARE! enchants get the 'Extraordinary' prefix.",
+        "pools": {
+            "sword": "Mystic Swords roll sword enchants + universal ('any') enchants (e.g. resource enchants like Sweaty, Critically Rich).",
+            "bow": "Mystic Bows roll bow enchants + universal enchants.",
+            "pants": "Standard-colour pants (and Rage Pants) roll pants enchants + universal enchants. Rage Pants can be re-rolled by sacrificing another Rage Pants.",
+            "dark": "Dark Pants roll dark-only enchants.",
+            "sewer": "Sewer Pants roll sewer-only enchants.",
+            "aqua": "Aqua Pants only have Tier I enchants (aqua-only pool).",
+            "helmet": "Golden Helmet has its own enchant (Royalty).",
+            "chestplate": "Archangel Chestplate has its own enchant.",
+            "boots": "Armageddon Boots have their own enchant.",
+        },
+        "reroll": "Rage Pants can be re-enchanted at the Mystic Well (sacrifice another Rage Pants) — this replaces the enchants and resets lives, which is why an item's history can show enchants changing, being removed or added, and max lives changing.",
+    }
+    return {"success": True, "enchants": out, "count": len(out), "mechanics": mechanics}
+
+
+CURRENCY_ROWS = [
+    {"name": "Vile (Chunk of Vile)", "kind": "Currency", "gold": "~5,000 (range ~3,000–7,000)", "vile": "1", "fresh": "~0.3–0.5", "pb": "~0.05–0.1", "water": "1 stack (64) = $4–6 → ~$0.06–0.09 each",
+     "notes": "Main high-value trade currency; used to repair mystic lives and craft special pants.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Current prices Aug 2025", _U_CURRENT2025], ["Fresh pants thread Feb 2024", _U_FRESH2024], ["Economy guide 2021", _U_ECON2021], ["NamuWiki", _U_NAMU], ["pit.wiki", _U_PITWIKI_VILE]]},
+    {"name": "Fresh Pants (regular colours)", "kind": "Currency", "gold": "10,000–25,000 (typical 12–15k)", "vile": "2–4 (typical 2–3)", "fresh": "1", "pb": "0.1", "water": "~$0.15–0.35 (via vile)",
+     "notes": "Red/green/blue/orange/yellow fresh mystic pants; the base 'pure' unit.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU], ["Fresh pants thread Feb 2024", _U_FRESH2024], ["Pit FAQ 2020", _U_FAQ2020], ["Economy guide 2021", _U_ECON2021]]},
+    {"name": "Pants Bundle (PB) — 10 fresh pants", "kind": "Currency", "gold": "~150k (2021) – 400k (via 2026 vile)", "vile": "18–20 (2026) · 38–46 (NamuWiki)", "fresh": "10", "pb": "1", "water": "~$1.2–4 (range across sources)",
+     "notes": "10 fresh pants in a minecart item; the standard bulk unit.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Prices on Mystic Items Apr 2026", _U_MYSTIC2026], ["NamuWiki", _U_NAMU], ["Economy guide 2021", _U_ECON2021]]},
+    {"name": "Stack (64 vile)", "kind": "Currency", "gold": "~320,000 (64 × 5k)", "vile": "64", "fresh": "~21–32", "pb": "~3.2–3.5", "water": "$4–6",
+     "notes": "NamuWiki: 1 stack = 64 vile = 4–6 water.", "sources": [["NamuWiki", _U_NAMU]]},
+    {"name": "Water ($1 USD)", "kind": "Currency", "gold": "~55,000–80,000 (derived: 11–16 vile × 5k)", "vile": "~11–16 (derived from 64 vile = $4–6)", "fresh": "~4–8", "pb": "~0.3–0.9", "water": "$1",
+     "notes": "'Water' = real money. IRL trading is bannable — shown only so you understand what people mean.", "sources": [["NamuWiki", _U_NAMU], ["What is water and pure 2021", _U_WATERPURE], ["Pit slang", _U_SLANG], ["Pit Catalogs", _U_CATALOGS]]},
+    {"name": "Fresh Sword", "kind": "Pure", "gold": "5,000–8,000", "vile": "6–8", "fresh": "~2–4", "pb": "~0.3–0.4", "water": "~$0.4–0.7", "notes": "Unenchanted mystic sword.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Fair prices Apr 2026", _U_FAIR2026], ["Current prices Aug 2025", _U_CURRENT2025], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Fresh Bow", "kind": "Pure", "gold": "1,500–5,000", "vile": "3–4", "fresh": "~1–2", "pb": "~0.15–0.2", "water": "~$0.2–0.4", "notes": "Unenchanted mystic bow.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Fair prices Apr 2026", _U_FAIR2026], ["Current prices Aug 2025", _U_CURRENT2025], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Fresh Sewer Pants", "kind": "Pure", "gold": "20,000–30,000", "vile": "4–9 (2–3 fresh)", "fresh": "2–3", "pb": "~0.2–0.3", "water": "~$0.3–0.6", "notes": "Sewer pants from sewer treasures; pricier than regular fresh.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Fresh pants thread Feb 2024", _U_FRESH2024], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Fresh Aqua Pants", "kind": "Pure", "gold": "~2,000", "vile": "<1 (under 1 vile)", "fresh": "~0.15–0.3", "pb": "~0.02–0.03", "water": "~$0.05–0.1", "notes": "Cheapest colour; Aqua Pants only have Tier I enchants.", "sources": [["Current prices Aug 2025", _U_CURRENT2025], ["Fresh pants thread Feb 2024", _U_FRESH2024], ["Eght guide 2021", _U_EGHT2021], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Fresh Dark Pants", "kind": "Pure", "gold": "~30,000–50,000 (derived)", "vile": "4–5", "fresh": "~2", "pb": "~0.2–0.25", "water": "~$0.3–0.5", "notes": "About double regular fresh; 5 vile, 4 in bulk.", "sources": [["Fresh pants thread Feb 2024", _U_FRESH2024]]},
+    {"name": "Fresh Rage Pants", "kind": "Pure", "gold": "~85,000+ (derived: 17 vile × 5k)", "vile": "~17 (craft cost floor)", "fresh": "~8–9", "pb": "~1 (9 PB per rage PB per 2021 guide)", "water": "~$1–1.5", "notes": "Costs 17 vile in materials to craft (Pure Rage renown upgrade, pres 9); rarely sold cheaper.", "sources": [["Fresh pants thread Feb 2024", _U_FRESH2024], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Aqua Pants Bundle (Aqua PB)", "kind": "Derived bundle", "gold": "~20,000 (10 × ~2k)", "vile": "~3–4 (10 × <1)", "fresh": "~1.5–3", "pb": "~0.2", "water": "~$0.5", "notes": "Derived: 10 × fresh aqua price — not a commonly quoted item.", "sources": [["Current prices Aug 2025", _U_CURRENT2025]]},
+    {"name": "Dark Pants Bundle (Dark PB)", "kind": "Derived bundle", "gold": "~300,000–500,000 (derived)", "vile": "40–50 (10 × 4–5)", "fresh": "~20", "pb": "~2–2.5", "water": "~$3–5", "notes": "Derived: 10 × fresh dark price.", "sources": [["Fresh pants thread Feb 2024", _U_FRESH2024]]},
+    {"name": "Rage Pants Bundle (Rage PB)", "kind": "Derived bundle", "gold": "~850,000+ (derived)", "vile": "~170 (10 × ~17) · 9 PB per 2021 guide", "fresh": "~80–90", "pb": "~9", "water": "~$10–15", "notes": "Derived: 10 × fresh rage price; Eght 2021 lists '9 PB per rage PB'.", "sources": [["Fresh pants thread Feb 2024", _U_FRESH2024], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Feathers", "kind": "Pure", "gold": "~50,000–100,000 (derived)", "vile": "10 (2023) · 1 PB (2021)", "fresh": "~4–5", "pb": "~0.25–1", "water": "~$0.7–1.5", "notes": "Funky Feather is a separate higher-value item (~40 vile).", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Eght guide 2021", _U_EGHT2021], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Funky Feather", "kind": "Items", "gold": "~200,000 (derived: 40 vile × 5k)", "vile": "~40", "fresh": "~13–20", "pb": "~1–2", "water": "~$2.5–3.5", "notes": "NamuWiki item value table.", "sources": [["NamuWiki", _U_NAMU]]},
+    {"name": "Gems (Totally Legit Gem)", "kind": "Pure", "gold": "~225,000–300,000 (derived)", "vile": "45–60 (2023: ~50)", "fresh": "~15–30 (older guides 4–5)", "pb": "~1–1.5 (older 0.4–0.5)", "water": "~$3–5", "notes": "Adds +1 tier to one non-RARE! enchant, once per item.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Philosopher's Cactus (Cac)", "kind": "Pure", "gold": "~12,500–15,000 (derived)", "vile": "2.5–3", "fresh": "~0.7–1.2", "pb": "~0.11–0.17 (1 PB ≈ 9 cac)", "water": "~$0.15–0.3", "notes": "Common small-change pure item.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Golden Helmet (Ghelm, 50/50 lives)", "kind": "Items", "gold": "~135,000–160,000 (derived)", "vile": "27–32 (2026) · 1 vile per life", "fresh": "~9–16", "pb": "~1–1.5 (2023)", "water": "~$2–3", "notes": "Auction item; price scales with lives (1 vile/life per Eght 2021).", "sources": [["Prices on Mystic Items Apr 2026", _U_MYSTIC2026], ["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU], ["Eght guide 2021", _U_EGHT2021], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Mini Cake", "kind": "Items", "gold": "~40,000", "vile": "4–6", "fresh": "1–3", "pb": "~0.2–0.35", "water": "~$0.3–0.6", "notes": "Event item; price varies during the event (7 vile first day, 8 last, 6 middle per Aug 2025).", "sources": [["Pure Price Check 2023", _U_PURE2023], ["Current prices Aug 2025", _U_CURRENT2025], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Hidden Jewel Pants", "kind": "Items", "gold": "~105,000–150,000 (derived)", "vile": "13–17 (2023: 7 fresh)", "fresh": "7–9", "pb": "~0.35–0.8", "water": "~$1–1.5", "notes": "Hidden Jewel pants from auctions.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU], ["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Hidden Jewel Sword", "kind": "Items", "gold": "~300,000–375,000 (derived)", "vile": "~60–75 (derived)", "fresh": "~25–30", "pb": "2–2.5 (2021) · 3 stacks (NamuWiki)", "water": "~$4–5", "notes": "High-value jewel sword.", "sources": [["Eght guide 2021", _U_EGHT2021], ["NamuWiki", _U_NAMU]]},
+    {"name": "Archangel Chestplate", "kind": "Items", "gold": "~310,000–400,000 (derived)", "vile": "62–64 (NamuWiki) · 1.5–2 PB (2023)", "fresh": "~20–32", "pb": "1.5–2", "water": "~$4–5.5", "notes": "Auction chestplate.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU]]},
+    {"name": "Armageddon Boots", "kind": "Items", "gold": "~320,000 (derived)", "vile": "64 (1 stack, NamuWiki) · 1.5 PB (2023)", "fresh": "~21–32", "pb": "1.5", "water": "~$4–5", "notes": "Auction boots.", "sources": [["Pure Price Check 2023", _U_PURE2023], ["NamuWiki", _U_NAMU]]},
+    {"name": "Bread (stack of 64)", "kind": "Items", "gold": "~5,000–20,000", "vile": "~1 (or 1 fresh)", "fresh": "~0.3–1", "pb": "~0.03–0.1", "water": "~$0.06–0.15", "notes": "Filler/junk item; used as a throw-in in trades.", "sources": [["Eght guide 2021", _U_EGHT2021], ["Pit FAQ 2020", _U_FAQ2020]]},
+    {"name": "Sewer Rubbish", "kind": "Items", "gold": "500–700 (range 300–1,000)", "vile": "~0.1–0.2", "fresh": "~0.03–0.06", "pb": "~0.005", "water": "~$0.01", "notes": "Low-value junk from sewer treasures (Eght 2021).", "sources": [["Eght guide 2021", _U_EGHT2021]]},
+    {"name": "Fish / caught fish", "kind": "Items", "gold": "Sold to the NPC shop for gold (varies by fish) — no standard community trade price", "vile": "—", "fresh": "—", "pb": "—", "water": "—", "notes": "Fish are mainly a fishing/quest resource; players don't usually trade them at a fixed rate.", "sources": [["pit.wiki", "https://pit.wiki/Fishing"]]},
+    {"name": "Milk / Worm / Aegis (low-tier items)", "kind": "Items", "gold": "Milk ~3k–1 vile; Worm & Aegis max 1 fresh each", "vile": "Milk ~0.2–1", "fresh": "Milk ~0.2–1 · Worm/Aegis ≤1", "pb": "—", "water": "—", "notes": "Eght 2021 price guide.", "sources": [["Eght guide 2021", _U_EGHT2021]]},
+]
+
+
+def api_fixed_prices() -> dict:
+    pm = load_pitmaster()
+    perks = []
+    for key, v in (pm["Pit"].get("Perks") or {}).items():
+        perks.append({"key": key, "name": strip_mc(v.get("Name") or key), "cost": v.get("Cost"), "description": [strip_mc(x) for x in (v.get("Description") or [])]})
+    perks.sort(key=lambda x: (x["cost"] is None, x["cost"] or 0, x["name"]))
+    killstreaks = []
+    for key, v in (pm["Pit"].get("Killstreaks") or {}).items():
+        killstreaks.append({"key": key, "name": strip_mc(v.get("Name") or key), "cost": v.get("Cost"), "interval": v.get("Interval"), "category": v.get("Category")})
+    killstreaks.sort(key=lambda x: (x["cost"] is None, x["cost"] or 0, x["name"]))
+    renown = []
+    for key, v in (pm["Pit"].get("RenownUpgrades") or {}).items():
+        costs = v.get("Costs") or []
+        renown.append({"key": key, "name": strip_mc(v.get("Name") or key), "costs": costs, "total": sum(c for c in costs if isinstance(c, (int, float))), "category": v.get("Category"), "description": [strip_mc(x) for x in (v.get("Description") or [])][:2]})
+    renown.sort(key=lambda x: (x["total"], x["name"]))
+    upgrades = []
+    for key, v in (pm["Pit"].get("Upgrades") or {}).items():
+        upgrades.append({"key": key, "name": strip_mc(v.get("Name") or key), "levels": v.get("Levels") or []})
+    return {"perks": perks, "killstreaks": killstreaks, "renown": renown, "upgrades": upgrades}
+
+
+def api_prices_full(q: str = "") -> dict:
+    data = api_prices(q)
+    data["currencies"] = CURRENCY_ROWS
+    data["fixed"] = api_fixed_prices()
+    data["mechanics"] = {
+        "mysticWell": [
+            {"tier": "Tier I", "cost": "1,000 gold", "tokens": "1–2 tokens (low-grade enchants)"},
+            {"tier": "Tier II", "cost": "4,000 gold", "tokens": "adds 1–2 tokens"},
+            {"tier": "Tier III", "cost": "8,000 gold + sacrifice pants of the same colour", "tokens": "adds 1–4 tokens (max 8 total)"},
+        ],
+        "note": "Tokens = sum of every enchant's tier on the item. Perks, killstreaks and renown upgrades are bought from NPC shops at fixed prices (not traded), shown here for reference.",
+    }
+    return data
+
+
+# ---------------------------------------------------------------------------
 # HTTP API
 # ---------------------------------------------------------------------------
 
@@ -4622,7 +4747,9 @@ class Handler(BaseHTTPRequestHandler):
                     limit=qint("limit", 40),
                 ))
             elif path == "/api/prices":
-                self._json(200, api_prices(qs.get("q", [""])[0]))
+                self._json(200, api_prices_full(qs.get("q", [""])[0]))
+            elif path == "/api/enchants":
+                self._json(200, api_enchants())
             elif path.startswith("/api/skinhistory/"):
                 ident = urllib.parse.unquote(path[len("/api/skinhistory/"):]).strip()
                 refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")

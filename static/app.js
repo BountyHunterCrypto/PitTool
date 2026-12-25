@@ -319,7 +319,7 @@
 
   async function loadItemCssIndex() {
     try {
-      const css = await (await fetch('/static/itemStyles.css')).text();
+      const css = await (await fetch('static/itemStyles.css')).text();
       const set = new Set();
       const re = /\.(item_[A-Za-z0-9_]+)/g;
       let m;
@@ -578,6 +578,8 @@
     const hasEnchants = !!(it.enchants && it.enchants.length);
     actions += '<button class="btn ghost sm" id="findSimilar">' + (hasEnchants ? '🔍 Find similar items' : '🔍 Search items by name') + '</button>';
     actions += '<button class="btn ghost sm" id="priceCheck" data-help="Open Price Check for this item: community prices with sources, dates and links, plus a Pit slang glossary.">💰 Price check</button>';
+    actions += '<button class="btn ghost sm" id="possibleEnchants" data-help="See every enchant that can roll on this item type, with what each tier does, token rules and enchanting costs.">✨ Possible enchants</button>';
+    if (hasEnchants) actions += '<button class="btn ghost sm" id="enchantHistory" data-help="See the enchant history of this item: every enchant set it has had over time, from tracked lookups.">📈 Enchant history</button>';
     openModal(
       '<div class="modal-item">' +
         '<div class="modal-item-head">' +
@@ -614,6 +616,57 @@
       const pq = hasEnchants ? (String(it.enchants[0].key).replace(/_/g, ' ') + ' ' + roman(it.enchants[0].tier || 0)).trim() : stripMcText(it.name);
       location.hash = '#/prices?q=' + encodeURIComponent(pq);
     };
+    const possBtn = document.getElementById('possibleEnchants');
+    if (possBtn) possBtn.onclick = () => {
+      closeModal();
+      const pool = enchantPoolForItem(it);
+      location.hash = '#/enchants?type=' + encodeURIComponent(pool) + '&item=' + encodeURIComponent(stripMcText(it.name));
+    };
+    const histBtn = document.getElementById('enchantHistory');
+    if (histBtn) histBtn.onclick = () => { closeModal(); openEnchantHistoryModal(it, key); };
+  }
+
+  async function openEnchantHistoryModal(it, key) {
+    openModal('<h2 style="margin:0 0 10px">📈 Enchant History</h2><div id="enchHistBody" class="spinner">Loading tracked history…</div>');
+    let res;
+    try {
+      res = await api('/api/item/' + encodeURIComponent(key));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = document.getElementById('enchHistBody');
+    if (!body) return;
+    if (!res.success) {
+      body.innerHTML = '<div class="error">' + esc(res.error || 'No tracked history for this item yet.') + '</div>' +
+        '<p class="muted small">Enchant history is built from tracked lookups (Item Tracking). Look up players holding this item to build it.</p>';
+      return;
+    }
+    const events = (res.events || []).slice().reverse();
+    const sets = [];
+    let prevKey = '';
+    events.forEach((ev) => {
+      const info = parseLoreInfo(ev.state || {});
+      const ench = info.enchants.map((e) => ({ name: e.name, rare: e.rare, tier: e.tier }));
+      const sig = ench.map((e) => e.name.toLowerCase() + ':' + e.tier).sort().join(',') + '|' + (info.lives || '');
+      if (sig === prevKey) return;
+      prevKey = sig;
+      sets.push({ ts: ev.ts, event: ev.event, playerName: ev.playerName, uuid: ev.uuid, enchants: ench, lives: info.lives });
+    });
+    if (!sets.length) {
+      body.innerHTML = '<div class="empty">No enchant data recorded yet for this item.</div>';
+      return;
+    }
+    body.innerHTML = '<p class="muted small">Every enchant set this item has had, newest first, from tracked lookups. Enchants change when an item is re-enchanted (e.g. Rage Pants re-roll) or gemmed (+1 tier to one non-RARE! enchant).</p>' +
+      '<div class="timeline">' + sets.map((s, i) =>
+        '<div class="timeline-item"><div class="timeline-dot' + (i === 0 ? '' : ' owner') + '"></div>' +
+          '<div class="timeline-head"><span class="ev-badge ' + (i === 0 ? 'ev-state' : 'ev-first') + '">' + (i === 0 ? 'current' : 'earlier') + '</span>' +
+            '<span>' + (s.playerName ? ownerLinkHtml(s.uuid, s.playerName, state.displayMode, false) : '') + '</span>' +
+            '<span class="muted small">' + fmtDateTime(s.ts) + ' · ' + timeAgo(s.ts) + ' ago</span></div>' +
+          '<div class="chips" style="margin-top:4px">' +
+            (s.enchants.length ? s.enchants.map((e) => '<span class="chip">' + esc((e.rare ? 'RARE! ' : '') + e.name + ' ' + e.tier) + '</span>').join('') : '<span class="muted small">No enchants (fresh item)</span>') +
+            (s.lives ? '<span class="chip">Lives ' + esc(s.lives) + '</span>' : '') +
+          '</div>' +
+        '</div>').join('') + '</div>';
   }
 
   function openCardModal(p) {
@@ -861,7 +914,10 @@
     state.info = info;
 
     let html = '';
-    if (!info.hasKey && !info.demo) {
+    if (info.static) {
+      html += '<div class="notice">🌐 <b>GitHub Pages static version.</b> Live PitPanda player data, global leaderboards, similar items, skin history (Crafty.gg), price check, currency table, enchant guide, seed tools and the offline slime finder all work here. ' +
+              'Local-only features (item tracking/passports, local cache, inventory-wide global search, Hypixel API key) need the Python server — run <code>python server.py</code> locally.</div>';
+    } else if (!info.hasKey && !info.demo) {
       html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live players — ' +
               'or restart the server with <code>--demo</code> to explore with sample data.</div>';
     } else if (info.demo) {
@@ -1551,6 +1607,10 @@
   /* ---------------- Leaderboard ---------------- */
   async function renderLeaderboard(app, query) {
     const scope = query.get('scope') === 'global' ? 'global' : 'local';
+    if (scope === 'local' && state.info && state.info.static) {
+      location.hash = '#/leaderboard?scope=global&stat=' + encodeURIComponent(query.get('stat') || 'kills');
+      return;
+    }
     const statsList = scope === 'global' ? GLOBAL_LB_STATS : LB_STATS;
     let stat = query.get('stat') || 'kills';
     if (statsList.indexOf(stat) === -1) stat = 'kills';
@@ -2232,6 +2292,135 @@
     body.innerHTML = html;
   }
 
+  /* ---------------- Enchant guide ---------------- */
+  const ENCHANT_POOL_TYPES = {
+    sword: ['sword', 'any'], bow: ['bow', 'any'], pants: ['pants', 'any'],
+    dark: ['dark'], sewer: ['sewer'], aqua: ['aqua'],
+    helmet: ['helmet'], chestplate: ['chestplate'], boots: ['boots'], any: ['any']
+  };
+
+  function enchantPoolForItem(it) {
+    it = it || {};
+    const id = Number((it.id !== undefined && it.id !== null) ? it.id : it.itemId) || 0;
+    const nm = stripMcText(it.name || '');
+    if (id === 261) return 'bow';
+    if ([276, 267, 272, 268, 283].indexOf(id) !== -1) return 'sword';
+    if (id === 300) {
+      if (nm.indexOf('dark') !== -1) return 'dark';
+      if (nm.indexOf('sewer') !== -1) return 'sewer';
+      if (nm.indexOf('aqua') !== -1) return 'aqua';
+      return 'pants';
+    }
+    if (id === 310 || id === 306) return 'helmet';
+    if (id === 311 || id === 307) return 'chestplate';
+    if (id === 313 || id === 309) return 'boots';
+    return 'any';
+  }
+
+  function itemTierInfo(it) {
+    const nm = stripMcText(it && it.name || '');
+    const m = nm.match(/tier\s+(iii|ii|i)\b/i);
+    if (m) return { tier: ROMAN_INDEX[m[1].toUpperCase()] || 0, label: m[1].toUpperCase() };
+    const ench = (it && it.enchants) || [];
+    if (!ench.length) return { tier: 0, label: 'Fresh (not enchanted)' };
+    const maxTier = Math.max.apply(null, ench.map((e) => Number(e.tier) || 0));
+    const t = Math.min(3, maxTier || 1);
+    return { tier: t, label: 'Tier ' + roman(t) };
+  }
+
+  function tokensOf(it) {
+    return ((it && it.enchants) || []).reduce((sum, e) => sum + (Number(e.tier) || 0), 0);
+  }
+
+  async function loadEnchantData() {
+    if (state.enchantData) return state.enchantData;
+    try {
+      state.enchantData = await api('/api/enchants');
+    } catch (err) {
+      state.enchantData = { success: false, error: String(err) };
+    }
+    return state.enchantData;
+  }
+
+  async function renderEnchants(app, query) {
+    const q = (query.get('q') || '').trim();
+    const pool = query.get('type') || '';
+    const rare = query.get('rare') || '';
+    const itemName = query.get('item') || '';
+    app.innerHTML = '<div class="spinner">Loading enchant guide…</div>';
+    const data = await loadEnchantData();
+    if (!data || !data.success) {
+      app.innerHTML = '<div class="card narrow"><h2>Enchant Guide</h2><div class="error">' + esc((data && data.error) || 'Could not load enchant data') + '</div></div>';
+      return;
+    }
+    const mech = data.mechanics || {};
+    const allowed = pool ? (ENCHANT_POOL_TYPES[pool] || [pool]) : null;
+    const ql = q.toLowerCase();
+    const list = data.enchants.filter((e) => {
+      if (allowed && allowed.indexOf(e.type) === -1) return false;
+      if (rare === '1' && !e.rare) return false;
+      if (!ql) return true;
+      const hay = (e.name + ' ' + e.type + ' ' + (e.classes || []).join(' ') + ' ' + (e.slang || []).join(' ') + ' ' + e.tiers.map((t) => t.lines.join(' ')).join(' ')).toLowerCase();
+      return ql.split(/\s+/).every((tok) => hay.indexOf(tok) !== -1);
+    });
+
+    const typeOpts = [['', 'All item types'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants (standard / rage)'], ['dark', 'Dark Pants'], ['sewer', 'Sewer Pants'], ['aqua', 'Aqua Pants'], ['any', 'Universal (any item)'], ['helmet', 'Golden Helmet'], ['chestplate', 'Archangel Chestplate'], ['boots', 'Armageddon Boots']];
+    const poolLabel = { sword: 'Sword', bow: 'Bow', pants: 'Pants', dark: 'Dark Pants', sewer: 'Sewer Pants', aqua: 'Aqua Pants', any: 'Universal', helmet: 'Golden Helmet', chestplate: 'Archangel Chestplate', boots: 'Armageddon Boots' };
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>✨ Enchant Guide</h2>' +
+        '<p class="muted small">Every Pit enchant with what each tier does, how enchanting works (tokens, Mystic Well costs, gemming), and the possible enchants for every item type. Click any item in an inventory and choose “✨ Possible enchants” to jump here filtered to that item.</p>' +
+        (itemName ? '<div class="notice">Showing the possible enchants for <b>' + esc(itemName) + '</b>' + (pool ? ' — pool: <b>' + esc(poolLabel[pool] || pool) + '</b>' : '') + '. The pool shows every enchant that can roll on this item type; exact rolls are random.</div>' : '') +
+        '<form id="enchForm" class="inline-form" autocomplete="off">' +
+          '<input id="enchInput" placeholder="Search enchants (e.g. exe, perun, sweaty, rage, gold)…" value="' + esc(q) + '">' +
+          '<select id="enchType" data-help="Filter enchants to one item type / pool.">' + typeOpts.map((o) => '<option value="' + o[0] + '"' + (o[0] === pool ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>' +
+          '<select id="enchRare" data-help="Show only RARE! enchants or all enchants."><option value=""' + (rare !== '1' ? ' selected' : '') + '>All rarities</option><option value="1"' + (rare === '1' ? ' selected' : '') + '>RARE! only</option></select>' +
+          '<button class="btn" type="submit" data-help="Search the enchant guide.">Search</button>' +
+        '</form>' +
+        '<div class="sim-section"><h3>How enchanting works</h3>' +
+          '<div class="price-grid">' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🪙 Tokens</span></div><div class="muted small">' + esc(mech.tokens || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🔥 Mystic Well</span></div><div class="muted small">' + esc(mech.well || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">💎 Gemming</span></div><div class="muted small">' + esc(mech.gem || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">⭐ RARE! &amp; prefixes</span></div><div class="muted small">' + esc(mech.rare || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🔁 Re-enchanting</span></div><div class="muted small">' + esc(mech.reroll || '') + '</div></div>' +
+          '</div>' +
+          '<div class="price-grid" style="margin-top:10px">' +
+            Object.keys(mech.pools || {}).map((k) => '<div class="price-card"><div class="price-head"><span class="price-name">' + esc(poolLabel[k] || k) + '</span></div><div class="muted small">' + esc(mech.pools[k]) + '</div></div>').join('') +
+          '</div>' +
+        '</div>' +
+        '<div class="sim-section"><h3>Enchantments <span class="muted small">(' + list.length + ' shown · ' + data.count + ' total)</span></h3>' +
+          (list.length
+            ? '<div class="item-grid">' + list.map((e) =>
+                '<div class="item-card enchant-card">' +
+                  '<div class="ic-name">' + mcText((e.rare ? '§dRARE! ' : '') + '§9' + e.name) + '</div>' +
+                  '<div class="chips"><span class="chip">' + esc(poolLabel[e.type] || e.type) + '</span>' +
+                    (e.classes || []).map((c) => '<span class="chip">' + esc(c) + '</span>').join('') +
+                    (e.slang || []).map((s) => '<span class="chip warn">slang: ' + esc(s) + '</span>').join('') +
+                    '<span class="chip">max tier ' + roman(e.maxTier) + '</span></div>' +
+                  '<div class="ic-lore">' + (e.tiers || []).map((t) =>
+                    '<div class="ench-tier"><span class="ench-tier-badge">' + roman(t.tier) + '</span> ' + t.lines.map((l) => mcText(l)).join('<br>') + '</div>').join('') +
+                  '</div>' +
+                '</div>').join('') + '</div>'
+            : '<div class="empty">No enchants matched those filters.</div>') +
+        '</div>' +
+      '</div>';
+
+    const apply = () => {
+      const p = new URLSearchParams();
+      const v = $('#enchInput').value.trim();
+      if (v) p.set('q', v);
+      if ($('#enchType').value) p.set('type', $('#enchType').value);
+      if ($('#enchRare').value) p.set('rare', '1');
+      const s = p.toString();
+      location.hash = '#/enchants' + (s ? '?' + s : '');
+    };
+    $('#enchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
+    $('#enchType').onchange = apply;
+    $('#enchRare').onchange = apply;
+  }
+
   /* ---------------- Price check & Pit slang ---------------- */
   async function renderPrices(app, query) {
     const q = query.get('q') || '';
@@ -2281,6 +2470,45 @@
     }
     html += '</div>';
 
+    if ((res.currencies || []).length) {
+      html += '<div class="sim-section"><h3>💱 Currency comparison — what everything is worth compared to each other</h3>' +
+        '<p class="muted small">Approximate community values cross-referenced from the sources below. Ranges vary by buyer/seller and over time — treat them as guides, not fixed prices. Derived values (noted in the last column) are calculated from the source quotes (e.g. 1 vile ≈ 5,000 gold).</p>' +
+        '<div class="table-wrap"><table class="lb currency-table"><thead><tr>' +
+          '<th>Item / currency</th><th>Gold</th><th>Vile</th><th>Fresh pants</th><th>PB</th><th>Water (USD)</th><th>Notes &amp; sources</th>' +
+        '</tr></thead><tbody>' +
+        res.currencies.map((c) =>
+          '<tr>' +
+            '<td><b>' + esc(c.name) + '</b> <span class="chip">' + esc(c.kind) + '</span></td>' +
+            '<td>' + esc(c.gold || '—') + '</td>' +
+            '<td>' + esc(c.vile || '—') + '</td>' +
+            '<td>' + esc(c.fresh || '—') + '</td>' +
+            '<td>' + esc(c.pb || '—') + '</td>' +
+            '<td>' + esc(c.water || '—') + '</td>' +
+            '<td class="small">' + esc(c.notes || '') + '<div class="chips" style="margin-top:3px">' +
+              (c.sources || []).map((s) => '<a class="chip" style="text-decoration:none" href="' + s[1] + '" target="_blank" rel="noopener" data-help="Open source: ' + esc(s[0]) + '">' + esc(s[0]) + ' ↗</a>').join('') +
+            '</div></td>' +
+          '</tr>').join('') +
+        '</tbody></table></div></div>';
+    }
+    if (res.fixed) {
+      const fx = res.fixed;
+      const mech = res.mechanics || {};
+      html += '<div class="sim-section"><h3>🏪 Fixed NPC / shop prices (not traded — set by the game)</h3>' +
+        '<p class="muted small">' + esc((mech.note) || '') + '</p>' +
+        '<details class="sbs-table-wrap" open><summary>Mystic Well (enchanting costs &amp; tokens)</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Tier</th><th>Cost</th><th>Tokens</th></tr></thead><tbody>' +
+          (mech.mysticWell || []).map((w) => '<tr><td><b>' + esc(w.tier) + '</b></td><td>' + esc(w.cost) + '</td><td>' + esc(w.tokens) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Perks — gold cost (' + (fx.perks || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Perk</th><th>Gold cost</th><th>What it does</th></tr></thead><tbody>' +
+          (fx.perks || []).map((p) => '<tr><td><b>' + esc(p.name) + '</b></td><td>' + (p.cost != null ? esc(fmtInt(p.cost)) + 'g' : '—') + '</td><td class="small">' + esc((p.description || []).join(' ')) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Killstreaks — gold cost (' + (fx.killstreaks || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Killstreak</th><th>Gold cost</th><th>Interval / category</th></tr></thead><tbody>' +
+          (fx.killstreaks || []).map((k) => '<tr><td><b>' + esc(k.name) + '</b></td><td>' + (k.cost != null ? esc(fmtInt(k.cost)) + 'g' : '—') + '</td><td class="small">' + esc((k.interval ? 'every ' + k.interval + ' kills · ' : '') + (k.category || '')) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Renown upgrades — renown cost (' + (fx.renown || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Renown upgrade</th><th>Renown costs (per tier)</th><th>Total</th><th>Category</th></tr></thead><tbody>' +
+          (fx.renown || []).map((r) => '<tr><td><b>' + esc(r.name) + '</b></td><td class="small">' + esc((r.costs || []).join(' / ')) + '</td><td>' + esc(r.total) + '</td><td class="small">' + esc(r.category || '') + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+      '</div>';
+    }
     if ((res.listings || []).length) {
       html += '<div class="sim-section"><h3>Recent PitPal trade listings <span class="muted small">(' + res.listings.length + ')</span></h3>' +
         '<p class="muted small">Recent listings from PitPal\'s public feed — these show what players are offering, not fixed prices. Open PitPal to see the full listing and contact the trader.</p>' +
@@ -2574,6 +2802,7 @@
     app.innerHTML =
       '<div class="card narrow">' +
         '<h2>Settings</h2>' +
+        (info.static ? '<div class="notice">🌐 Static GitHub Pages version — saving a Hypixel API key needs the local Python server. Preferences below still work in your browser.</div>' : '') +
         '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b></p>' +
         '<form id="keyForm" class="inline-form" autocomplete="off">' +
           '<input id="keyInput" type="password" placeholder="Paste your Hypixel API key">' +
@@ -2711,6 +2940,8 @@
       await renderSearch(app, parsed.query);
     } else if (path === '/prices') {
       await renderPrices(app, parsed.query);
+    } else if (path === '/enchants') {
+      await renderEnchants(app, parsed.query);
     } else if (path === '/tools') {
       renderTools(app);
     } else if (path === '/leaderboard') {

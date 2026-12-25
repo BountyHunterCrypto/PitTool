@@ -1,0 +1,3067 @@
+/* PitPanda Local - frontend (vanilla JS, hash routing) */
+(function () {
+  'use strict';
+
+  const $ = (sel, root) => (root || document).querySelector(sel);
+  const $$ = (sel, root) => Array.from((root || document).querySelectorAll(sel));
+
+  const MC_COLORS = {
+    0: '#000000', 1: '#0000AA', 2: '#00AA00', 3: '#00AAAA', 4: '#AA0000', 5: '#AA00AA',
+    6: '#FFAA00', 7: '#AAAAAA', 8: '#555555', 9: '#5555FF', a: '#55FF55', b: '#55FFFF',
+    c: '#FF5555', d: '#FF55FF', e: '#FFFF55', f: '#FFFFFF'
+  };
+
+  const state = {
+    info: null,
+    player: null,
+    history: [],
+    positions: {},
+    itemHistory: {},
+    presence: null,
+    activeTab: 'inventory',
+    tipItems: [],
+    refreshNext: false,
+    avatarChains: {},
+    avatarSeq: 0,
+    displayMode: 'names',
+    cardModes: {}
+  };
+  function prefsEnabled() {
+    try { return localStorage.getItem('pt_prefs_enabled') !== '0'; } catch (e) { return true; }
+  }
+  function prefGet(key, fallback) {
+    if (!prefsEnabled()) return fallback;
+    try {
+      const v = localStorage.getItem(key);
+      return v === null ? fallback : v;
+    } catch (e) { return fallback; }
+  }
+  function prefSet(key, value) {
+    if (!prefsEnabled()) return;
+    try { localStorage.setItem(key, value); } catch (e) { /* ignore */ }
+  }
+  function prefClearAll() {
+    try {
+      Object.keys(localStorage).filter((k) => k.indexOf('pt_') === 0 && k !== 'pt_prefs_enabled').forEach((k) => localStorage.removeItem(k));
+    } catch (e) { /* ignore */ }
+  }
+  function setPrefsEnabled(enabled) {
+    try {
+      localStorage.setItem('pt_prefs_enabled', enabled ? '1' : '0');
+      if (!enabled) prefClearAll();
+    } catch (e) { /* ignore */ }
+  }
+  try {
+    const saved = prefsEnabled() ? localStorage.getItem('pt_display_mode') : null;
+    state.displayMode = (saved === 'names' || saved === 'tags' || saved === 'obf') ? saved : 'names';
+  } catch (e) { /* ignore */ }
+
+  const DISPLAY_MODES = ['names', 'tags', 'obf'];
+  const MODE_LABELS = { names: 'Names', tags: 'Tags', obf: 'Obscure' };
+
+  function modeFor(key) {
+    return (key && state.cardModes[key]) || state.displayMode;
+  }
+  function tagFor(uuid) {
+    return '#' + String(uuid || '').replace(/-/g, '').slice(0, 8);
+  }
+  function obfBlocks(n) {
+    return '<span class="obf">' + new Array((n || 6) + 1).join('█') + '</span>';
+  }
+  function ownerLinkHtml(uuid, name, mode, withFace) {
+    if (mode === 'obf') return obfBlocks(6);
+    if (mode === 'tags') return '<span class="owner-tag">' + esc(tagFor(uuid)) + '</span>';
+    const face = (withFace && uuid) ? avatarHtml(uuid, 'xs', false, 32) + ' ' : '';
+    const label = esc(name || (uuid ? String(uuid).slice(0, 8) : 'unknown'));
+    if (uuid) return face + '<a href="#/players/' + encodeURIComponent(uuid) + '">' + label + '</a>';
+    return face + label;
+  }
+  function playerNameHtml(uuid, name, mode) {
+    if (mode === 'obf') return obfBlocks(6);
+    if (mode === 'tags') return '<span class="owner-tag">' + esc(tagFor(uuid)) + '</span>';
+    return esc(name || 'unknown');
+  }
+  function nonceText(nonce, mode) {
+    if (nonce === null || nonce === undefined || nonce === '') return '';
+    if (mode === 'obf') return 'nonce ' + obfBlocks(6);
+    return 'nonce ' + esc(nonce);
+  }
+  function stripMcText(s) {
+    return String(s || '').replace(/\u00a7./g, '').trim().toLowerCase();
+  }
+  function itemKey(it) {
+    it = it || {};
+    if (it.nonce !== null && it.nonce !== undefined && it.nonce !== '') return String(it.nonce);
+    if (it.key) return String(it.key);
+    const id = (it.id !== undefined && it.id !== null) ? it.id : ((it.itemId !== undefined && it.itemId !== null) ? it.itemId : 0);
+    const meta = (it.damage !== undefined && it.damage !== null) ? it.damage : ((it.meta !== undefined && it.meta !== null) ? it.meta : 0);
+    return 'p:' + id + ':' + meta + ':' + stripMcText(it.name);
+  }
+  const MODE_DESCRIPTIONS = {
+    names: 'player names, skin faces and nonce codes are visible (default).',
+    tags: 'player names are replaced by short #uuid tags; skin faces, skins and nonce codes are hidden.',
+    obf: 'player names, skin faces, skins and nonce codes are covered with blocks.'
+  };
+  function updateModeBar() {
+    const bar = $('#modeBar');
+    if (!bar) return;
+    const m = state.displayMode;
+    bar.innerHTML = '<span class="mode-bar-label">👁 Display mode:</span> <b>' + esc(MODE_LABELS[m]) + '</b> — ' + esc(MODE_DESCRIPTIONS[m]) +
+      ' <span class="muted">Change the whole page with the top-right switch, or click a card\'s own 👁 button to change just that item.</span>';
+  }
+  function modeButtonHtml(key) {
+    return '<button class="mode-btn card-mode" data-mode-key="' + esc(key) + '" title="Cycle display for this item: names → tags → obscure">👁 ' + esc(MODE_LABELS[modeFor(key)]) + '</button>';
+  }
+  function rerender() {
+    const y = window.scrollY;
+    Promise.resolve(route()).then(() => window.scrollTo(0, y));
+  }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    }[c]));
+  }
+
+  /* Convert Minecraft '§' color codes into styled spans. */
+  function mcText(str) {
+    str = String(str == null ? '' : str);
+    let color = null, bold = false, italic = false, underline = false, strike = false;
+    const segs = [];
+    let buf = '';
+    const flush = () => {
+      if (buf) { segs.push({ text: buf, color, bold, italic, underline, strike }); buf = ''; }
+    };
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      if (ch === '\u00a7' && i + 1 < str.length) {
+        const code = str[i + 1].toLowerCase();
+        if (code in MC_COLORS) {
+          flush(); color = MC_COLORS[code]; bold = italic = underline = strike = false; i++; continue;
+        }
+        if (code === 'l') { flush(); bold = true; i++; continue; }
+        if (code === 'm') { flush(); strike = true; i++; continue; }
+        if (code === 'n') { flush(); underline = true; i++; continue; }
+        if (code === 'o') { flush(); italic = true; i++; continue; }
+        if (code === 'k') { i++; continue; }
+        if (code === 'r') {
+          flush(); color = null; bold = italic = underline = strike = false; i++; continue;
+        }
+      }
+      buf += ch;
+    }
+    flush();
+    return segs.map((s) => {
+      const style = [];
+      if (s.color) style.push('color:' + s.color);
+      if (s.bold) style.push('font-weight:700');
+      if (s.italic) style.push('font-style:italic');
+      if (s.underline) style.push('text-decoration:underline');
+      if (s.strike) style.push('text-decoration:line-through');
+      return '<span style="' + style.join(';') + '">' + esc(s.text) + '</span>';
+    }).join('');
+  }
+
+  function fmtInt(n) {
+    return Math.round(Number(n || 0)).toLocaleString('en-US');
+  }
+  function fmtNum(n) {
+    const v = Number(n || 0);
+    if (Math.abs(v) >= 1000) return v.toLocaleString('en-US', { maximumFractionDigits: 2 });
+    return String(Math.round(v * 100) / 100);
+  }
+  function fmtGold(n) {
+    return Number(n || 0).toLocaleString('en-US', { maximumFractionDigits: 2 }) + 'g';
+  }
+  function fmtPlaytime(min) {
+    const m = Math.floor(Number(min || 0));
+    const h = Math.floor(m / 60);
+    return h.toLocaleString('en-US') + 'h ' + (m % 60) + 'm';
+  }
+  function timeAgo(ms) {
+    if (!ms) return 'unknown';
+    const s = Math.max(0, Math.floor((Date.now() - Number(ms)) / 1000));
+    if (s < 60) return s + 's';
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ' + (m % 60) + 'm';
+    const d = Math.floor(h / 24);
+    return d + 'd ' + (h % 24) + 'h';
+  }
+  function fmtDate(ms) {
+    if (!ms) return '';
+    try { return new Date(Number(ms)).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' }); }
+    catch (e) { return ''; }
+  }
+  function roman(n) {
+    const map = [[1000, 'M'], [900, 'CM'], [500, 'D'], [400, 'CD'], [100, 'C'], [90, 'XC'], [50, 'L'], [40, 'XL'], [10, 'X'], [9, 'IX'], [5, 'V'], [4, 'IV'], [1, 'I']];
+    let out = '';
+    n = Number(n || 0);
+    map.forEach((pair) => { while (n >= pair[0]) { out += pair[1]; n -= pair[0]; } });
+    return out || String(n);
+  }
+
+  const RATIO_KEYS = new Set([
+    'kdr', 'kadr', 'damageRatio', 'meleeDamageRatio', 'bowDamageRatio', 'bowAccuracy', 'contractsRatio'
+  ]);
+
+  const STAT_LABELS = {
+    kills: 'Kills', assists: 'Assists', deaths: 'Deaths', kdr: 'K/D Ratio', kadr: 'K+A/D Ratio',
+    highestStreak: 'Highest Streak', damageDealt: 'Damage Dealt', damageReceived: 'Damage Received',
+    damageRatio: 'Damage Ratio', meleeDamageDealt: 'Melee Damage Dealt', meleeDamageReceived: 'Melee Damage Received',
+    meleeDamageRatio: 'Melee Damage Ratio', bowDamageDealt: 'Bow Damage Dealt', bowDamageReceived: 'Bow Damage Received',
+    bowDamageRatio: 'Bow Damage Ratio', swordHits: 'Sword Hits', arrowShots: 'Arrows Fired', arrowHits: 'Arrow Hits',
+    bowAccuracy: 'Bow Accuracy', xp: 'XP', gold: 'Gold', lifetimeGold: 'Lifetime Gold', playtime: 'Playtime',
+    contracts: 'Contracts Completed', contractsStarted: 'Contracts Started', contractsRatio: 'Contract Ratio',
+    gapples: 'Golden Apples Eaten', gheads: 'Gheads Eaten', lavaBuckets: 'Lava Buckets Emptied', soups: 'Soups Drank',
+    tierOnes: 'Tier I Mystics', tierTwos: 'Tier II Mystics', tierThrees: 'Tier III Mystics',
+    darkPants: 'Dark Pants Created', darkPantsT2: 'Tier II Dark Pants', leftClicks: 'Left Clicks',
+    chatMessages: 'Chat Messages', wheatFarmed: 'Wheat Farmed', fishedAnything: 'Things Fished', fishedFish: 'Fish Fished',
+    blocksBroken: 'Blocks Broken', blocksPlaced: 'Blocks Placed', kingsQuests: 'Kings Quests', sewerTreasures: 'Sewer Treasures',
+    nightQuests: 'Night Quests', renown: 'Renown', lifetimeRenown: 'Lifetime Renown', jumpsIntoPit: 'Jumps Into Pit',
+    launcherLaunches: 'Launcher Launches', totalJumps: 'Total Jumps', joins: 'Joins', enderchestOpened: 'Ender Chests Opened',
+    diamondItemsPurchased: 'Diamond Items Purchased', hiddenJewelsTriggered: 'Hidden Jewels Triggered',
+    fishingRodCasts: 'Fishing Rod Casts', bountiesClaimed: 'Bounties Claimed', ragePotatoesEaten: 'Rage Potatoes Eaten',
+    obsidianBroken: 'Obsidian Broken', ingotsPickedUp: 'Ingots Picked Up', ingotsGold: 'Gold From Ingots',
+    vampireHealedHp: 'Vampire HP Healed', genesisPoints: 'Genesis Points', xpHourly: 'XP / Hour',
+    goldHourly: 'Gold / Hour', killsHourly: 'Kills / Hour', killAssistHourly: 'K+A / Hour',
+    level: 'Level', prestige: 'Prestige', bounty: 'Bounty'
+  };
+
+  const STAT_GROUPS = [
+    { title: 'Combat', keys: ['kills', 'deaths', 'kdr', 'assists', 'kadr', 'highestStreak', 'damageDealt', 'damageReceived', 'damageRatio', 'meleeDamageDealt', 'meleeDamageReceived', 'meleeDamageRatio', 'bowDamageDealt', 'bowDamageReceived', 'bowDamageRatio', 'swordHits', 'arrowShots', 'arrowHits', 'bowAccuracy'] },
+    { title: 'Economy', keys: ['gold', 'lifetimeGold', 'xp', 'renown', 'lifetimeRenown', 'goldHourly', 'xpHourly', 'bountiesClaimed', 'ingotsGold', 'ingotsPickedUp', 'diamondItemsPurchased'] },
+    { title: 'Progression', keys: ['level', 'prestige', 'playtime', 'contracts', 'contractsStarted', 'contractsRatio', 'kingsQuests', 'nightQuests', 'sewerTreasures', 'hiddenJewelsTriggered', 'tierOnes', 'tierTwos', 'tierThrees', 'darkPants', 'darkPantsT2', 'gapples', 'gheads', 'soups', 'lavaBuckets', 'ragePotatoesEaten', 'obsidianBroken', 'vampireHealedHp', 'genesisPoints'] },
+    { title: 'Misc', keys: ['joins', 'leftClicks', 'chatMessages', 'blocksBroken', 'blocksPlaced', 'wheatFarmed', 'fishedFish', 'fishedAnything', 'fishingRodCasts', 'jumpsIntoPit', 'launcherLaunches', 'totalJumps', 'enderchestOpened', 'killsHourly', 'killAssistHourly'] }
+  ];
+
+  const LB_STATS = ['kills', 'deaths', 'kdr', 'kadr', 'assists', 'highestStreak', 'damageDealt', 'damageReceived', 'damageRatio', 'xp', 'gold', 'lifetimeGold', 'playtime', 'contracts', 'gapples', 'gheads', 'soups', 'tierThrees', 'darkPants', 'leftClicks', 'chatMessages', 'wheatFarmed', 'fishedAnything', 'blocksBroken', 'blocksPlaced', 'kingsQuests', 'sewerTreasures', 'nightQuests', 'renown', 'lifetimeRenown', 'arrowShots', 'arrowHits', 'swordHits', 'bountiesClaimed', 'joins', 'enderchestOpened', 'diamondItemsPurchased', 'fishingRodCasts', 'xpHourly', 'goldHourly', 'killsHourly', 'vampireHealedHp', 'obsidianBroken', 'ingotsPickedUp', 'level', 'prestige', 'bounty'];
+
+  const LB_GROUPS = [
+    ['Combat', ['kills', 'deaths', 'kdr', 'kadr', 'assists', 'highestStreak', 'damageDealt', 'damageReceived', 'damageRatio', 'swordHits', 'arrowShots', 'arrowHits', 'bountiesClaimed', 'bounty']],
+    ['Economy', ['gold', 'lifetimeGold', 'xp', 'renown', 'lifetimeRenown', 'xpHourly', 'goldHourly', 'killsHourly', 'contracts', 'ingotsPickedUp']],
+    ['Items & Resources', ['gapples', 'gheads', 'soups', 'tierThrees', 'darkPants', 'leftClicks', 'wheatFarmed', 'fishedAnything', 'blocksBroken', 'blocksPlaced', 'kingsQuests', 'sewerTreasures', 'nightQuests', 'obsidianBroken', 'vampireHealedHp', 'diamondItemsPurchased']],
+    ['Activity & Misc', ['playtime', 'joins', 'enderchestOpened', 'fishingRodCasts', 'chatMessages', 'level', 'prestige']]
+  ];
+
+  const LOC_LABELS = { main: 'Inventory', armor: 'Armor', enderchest: 'Ender Chest', stash: 'Stash', well: 'Mystic Well' };
+
+  const GLOBAL_LB_STATS = ['kills', 'deaths', 'assists', 'damageDealt', 'damageReceived', 'xp', 'gold', 'lifetimeGold', 'playtime', 'contracts', 'gapples', 'gheads', 'soups', 'tierThrees', 'darkPants', 'leftClicks', 'chatMessages', 'wheatFarmed', 'fishedAnything', 'blocksBroken', 'blocksPlaced', 'kingsQuests', 'sewerTreasures', 'nightQuests', 'renown', 'lifetimeRenown', 'arrowShots', 'arrowHits', 'bountiesClaimed', 'enderchestOpened', 'diamondItemsPurchased', 'fishingRodCasts', 'vampireHealedHp', 'obsidianBroken', 'ingotsPickedUp', 'lavaBuckets', 'fishedFish', 'jumpsIntoPit', 'launcherLaunches', 'hiddenJewelsTriggered', 'ragePotatoesEaten'];
+
+  function statValue(p, key) {
+    if (key === 'level') return p.level;
+    if (key === 'prestige') return p.prestige;
+    if (key === 'bounty') return p.bounty;
+    return (p.stats || {})[key];
+  }
+
+  function fmtStat(key, v) {
+    if (v === null || v === undefined) return '—';
+    if (key === 'playtime') return fmtPlaytime(v);
+    if (key === 'gold' || key === 'lifetimeGold' || key === 'ingotsGold') return fmtGold(v);
+    if (RATIO_KEYS.has(key)) return Number(v).toFixed(2);
+    if (typeof v === 'number') return Number.isInteger(v) ? fmtInt(v) : fmtNum(v);
+    return String(v);
+  }
+
+  async function api(path) {
+    const res = await fetch(path, { headers: { 'Accept': 'application/json' } });
+    return res.json();
+  }
+
+  function avatarUrl(uuid, size) {
+    return 'https://crafatar.com/avatars/' + encodeURIComponent(uuid) + '?overlay=true&size=' + (size || 64);
+  }
+
+  /* Face images: local /api/face/<uuid>.png (rendered from the skin PNG fetched through a
+     multi-provider chain), then a long list of third-party avatar services as fallbacks. */
+  const AVATAR_FALLBACKS = [
+    (u, s) => 'https://mc-heads.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/helm/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://visage.surgeplay.com/face/' + u,
+    (u, s) => 'https://crafthead.net/avatar/' + u + '/' + s,
+    (u, s) => 'https://api.mineatar.io/face/' + u + '?scale=4',
+    (u, s) => 'https://api.mineatar.io/head/' + u + '?scale=4',
+    (u, s) => 'https://mc-heads.net/head/' + u + '/' + s,
+    (u, s) => 'https://minotar.net/cube/' + u + '/' + s,
+    (u, s) => 'https://laby.net/texture/profile/head/' + u + '.png?size=' + s,
+    (u, s) => 'https://pitpal.rocks/api/ign/face/' + u,
+    (u, s) => 'https://crafatar.com/avatars/' + u + '?overlay=true&size=' + s,
+    (u, s) => 'https://crafatar.com/renders/head/' + u + '?overlay=true&scale=4',
+    (u, s) => 'https://minotar.net/skin/' + u
+  ];
+
+  window.__avatarErr = function (img) {
+    const chain = state.avatarChains && state.avatarChains[img.dataset.av];
+    const idx = (Number(img.dataset.idx) || 0) + 1;
+    if (chain && idx < chain.length) {
+      img.dataset.idx = String(idx);
+      img.src = chain[idx];
+    } else {
+      img.style.visibility = 'hidden';
+    }
+  };
+
+  function avatarHtml(uuid, cls, isDemo, size) {
+    if (isDemo) return '<div class="avatar ' + cls + ' demo">🐼</div>';
+    const s = size || 64;
+    const u = encodeURIComponent(uuid);
+    const chain = ['/api/face/' + u + '.png'].concat(AVATAR_FALLBACKS.map((fn) => fn(u, s)));
+    const key = 'av' + (state.avatarSeq++);
+    state.avatarChains[key] = chain;
+    return '<img class="avatar ' + cls + '" data-av="' + key + '" data-idx="0" src="' + chain[0] + '" alt="" loading="lazy" onerror="window.__avatarErr&&window.__avatarErr(this)">';
+  }
+
+  /* ---------- Minecraft item textures (sprite atlas from the open-source PitPanda frontend) ---------- */
+  let ITEM_CSS_KNOWN = null;
+
+  async function loadItemCssIndex() {
+    try {
+      const css = await (await fetch('static/itemStyles.css')).text();
+      const set = new Set();
+      const re = /\.(item_[A-Za-z0-9_]+)/g;
+      let m;
+      while ((m = re.exec(css))) set.add(m[1]);
+      ITEM_CSS_KNOWN = set;
+    } catch (err) {
+      ITEM_CSS_KNOWN = new Set();
+    }
+  }
+
+  const LEATHER_IDS = new Set([298, 299, 300, 301]);
+  const LEATHER_SPECIAL = new Set(['FFAA00', '55FF55', '5555FF', 'FFFF55', 'FF5555', '55FFFF', '7DC383', '000000']);
+
+  function itemImgHtml(it, big) {
+    it = it || {};
+    const id = Number((it.id !== undefined && it.id !== null) ? it.id : it.itemId) || 0;
+    const metaSrc = (it.damage !== undefined && it.damage !== null) ? it.damage : it.meta;
+    const rawMeta = (metaSrc !== undefined && metaSrc !== null) ? String(metaSrc) : '0';
+    const metaUpper = rawMeta.toUpperCase();
+    const known = ITEM_CSS_KNOWN || new Set();
+    let cls = null;
+    let style = '';
+    if (LEATHER_IDS.has(id) && !(id === 300 && LEATHER_SPECIAL.has(metaUpper))) {
+      let color = metaUpper.replace(/^#/, '');
+      if (!/^[0-9A-F]{6}$/.test(color)) color = 'A06540';
+      if (known.has('item_' + id)) {
+        cls = 'item_ item_' + id;
+        style = ' style="background-color:#' + color + '"';
+      }
+    } else if (known.has('item_' + id + '_' + rawMeta)) {
+      cls = 'item_ item_' + id + ' item_' + id + '_' + rawMeta;
+    } else if (known.has('item_' + id + '_' + metaUpper)) {
+      cls = 'item_ item_' + id + ' item_' + id + '_' + metaUpper;
+    } else if (known.has('item_' + id)) {
+      cls = 'item_ item_' + id;
+    }
+    if (cls) {
+      const count = Number(it.count) || 1;
+      const countHtml = count > 1 ? '<span class="item-count">' + esc(count) + '</span>' : '';
+      return '<div class="' + cls + (big ? ' big' : '') + '"' + style + '>' + countHtml + '</div>';
+    }
+    return '<span class="slot-emoji' + (big ? ' big' : '') + '">' + itemIcon(it) + '</span>';
+  }
+
+  function itemIcon(it) {
+    const id = it.id;
+    if ([276, 267, 272, 268, 283].indexOf(id) !== -1) return '⚔️';
+    if (id === 261) return '🏹';
+    if ([298, 299, 300, 301, 302, 303, 304, 305, 306, 307, 308, 309, 310, 311, 312, 313].indexOf(id) !== -1) return '🛡️';
+    if (id === 373) return '🧪';
+    if (id === 322) return '🍎';
+    if (id === 466) return '🍏';
+    if (id === 397) return '💀';
+    if (id === 346) return '🎣';
+    if (id === 368) return '🔮';
+    if (id === 264 || id === 388) return '💎';
+    if (id === 266) return '🪙';
+    if (id === 265) return '⛓️';
+    if (id === 262) return '➶';
+    return '📦';
+  }
+
+  /* ---------------- Tooltip ---------------- */
+  function tooltipHtml(it) {
+    let html = '<div class="tip-name">' + mcText(it.name) + '</div>';
+    (it.lore || []).forEach((l) => { html += '<div class="tip-line">' + mcText(l) + '</div>'; });
+    if (it.vanilla_enchants && it.vanilla_enchants.length) {
+      html += '<div class="tip-line muted">' + esc(it.vanilla_enchants.join(', ')) + '</div>';
+    }
+    if (it.nonce != null && !(it.lore || []).some((l) => String(l).toLowerCase().indexOf('nonce') !== -1)) {
+      html += '<div class="tip-line muted">Nonce: ' + esc(it.nonce) + '</div>';
+    }
+    return html;
+  }
+
+  function positionTip(e, tip) {
+    const pad = 14;
+    let x = e.clientX + pad, y = e.clientY + pad;
+    const r = tip.getBoundingClientRect();
+    if (x + r.width > window.innerWidth - 8) x = e.clientX - r.width - pad;
+    if (y + r.height > window.innerHeight - 8) y = e.clientY - r.height - pad;
+    tip.style.left = Math.max(4, x) + 'px';
+    tip.style.top = Math.max(4, y) + 'px';
+  }
+
+  function initTooltip() {
+    const tip = document.getElementById('tooltip');
+    document.addEventListener('mouseover', (e) => {
+      const t = e.target;
+      if (!t || !t.closest) return;
+      const el = t.closest('[data-tip]');
+      if (el) {
+        const it = state.tipItems[Number(el.dataset.tip)];
+        if (!it) return;
+        tip.className = 'tooltip';
+        tip.innerHTML = tooltipHtml(it);
+        tip.style.display = 'block';
+        positionTip(e, tip);
+        return;
+      }
+      const helpEl = t.closest('[data-help]');
+      if (helpEl) {
+        tip.className = 'tooltip help';
+        tip.textContent = helpEl.dataset.help;
+        tip.style.display = 'block';
+        positionTip(e, tip);
+      }
+    });
+    document.addEventListener('mousemove', (e) => {
+      if (tip.style.display === 'block') positionTip(e, tip);
+    });
+    document.addEventListener('mouseout', (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-tip],[data-help]') : null;
+      if (el) tip.style.display = 'none';
+    });
+  }
+
+  /* ---------------- Button help tooltips (every button gets a description) ---------------- */
+  const HELP_TEXT = {
+    'Refresh': 'Reload this player from the data sources now (bypasses the 10-minute cache).',
+    'Card': 'Open a shareable SVG stat card (level, kills, K/D, streak, lifetime gold, playtime, bounty) with a download button.',
+    'Compare': 'Open the Compare page to put this player head-to-head against another player across 25 stats.',
+    'JSON': 'Download this player\'s full processed data as a JSON file: stats, inventories, loadout, prestige history, item history and sessions.',
+    'View skin': 'Open the skin popup: body render, raw 64×64 skin texture, which provider supplied it, downloads, and a link to skin history.',
+    'Names': 'Show player names, skin faces and nonces (default).',
+    'Tags': 'Show short UUID tags (#xxxxxxxx) instead of names; hides faces, skins and nonces.',
+    'Obscure': 'Cover player names, skins, faces and nonce codes with blocks.',
+    'Inventory': 'Show the main inventory grid and armor slots with real Minecraft item textures. Hover for lore, click an item for details.',
+    'Ender Chest': 'Show the player\'s ender chest contents.',
+    'Stash / Well': 'Show the item stash and mystic well contents.',
+    'Loadout': 'Show equipped perks, killstreaks, upgrades and Renown Shop unlocks.',
+    'Item History': 'List every tracked mystic item in this player\'s inventories with trade/modification flags and links to each item passport.',
+    'Sessions': 'Show tracked online sessions (start, end, duration) and total tracked online time.',
+    'Skin History': 'Show every skin this player has worn, merged from Crafty.gg, names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles and local observations.',
+    'Prestige': 'Show the prestige timeline with dates, gold earned per prestige and unlocks.',
+    'All Stats': 'Show every tracked Pit stat grouped by Combat, Economy, Progression and Misc.',
+    'Random cached player': 'Open a random player from your local cache (or a random Pit player from PitPanda if the cache is empty).',
+    'Local cache': 'Leaderboard built from players you have looked up on this server.',
+    'Global (PitPanda)': 'Top 100 global players for the selected stat from PitPanda\'s public leaderboard API.',
+    'Save key': 'Save this Hypixel API key to data/config.json on this computer (it is only sent to api.hypixel.net).',
+    'Open raw skin': 'Open the raw 64×64 skin PNG in a new tab.',
+    'Download skin': 'Download the raw 64×64 skin PNG file.',
+    'Download body render': 'Download a 96×192 front-facing body render built from the skin PNG.',
+    'Skin history': 'Jump to the Skin History tab for this player.',
+    'Item history': 'Open the item passport: ownership timeline, first/last seen, modifications and sources for this nonce.',
+    'Find similar items': 'Find items with the exact same enchantments and tiers — searches your local cache and PitPanda\'s global item database.',
+    'Search items by name': 'This item has no detected enchantments, so search the item database by its name instead.',
+    'Copy': 'Copy this value to the clipboard.',
+    'Copy link': 'Copy this link to the clipboard.',
+    'Copy seed map link': 'Copy the Chunkbase Seed Map link with your seed, version, dimension and coordinates.',
+    'Copy seed': 'Copy the current world seed to the clipboard.',
+    'Open Seed Map on Chunkbase': 'Open Chunkbase\'s Seed Map in a new tab with your seed, platform, dimension, coordinates and zoom pre-filled.',
+    'Find slime chunks': 'Compute slime chunks around the center coordinates using the Java Edition algorithm (works offline).',
+    'All events': 'Show all item tracking events: first sightings, ownership changes and item modifications.',
+    'Ownership changes': 'Show only ownership-change events (an item seen on a different player between lookups).',
+    'Item changes': 'Show only item modification events (lore/enchant/lives changes).',
+    'First seen': 'Show only first-sighting events.',
+    'Search': 'Run the search.'
+  };
+
+  function cleanLabel(s) {
+    return String(s || '').replace(/^[^\w#(]+/, '').replace(/[→←↗]+$/g, '').trim();
+  }
+
+  function annotateHelp() {
+    const sel = 'button, a.btn, .tab, .mode-switch button, select, input[type=text], input[type=password]';
+    $$(sel).forEach((el) => {
+      if (el.dataset.help) { el.setAttribute('aria-label', el.dataset.help); return; }
+      const raw = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+      const label = cleanLabel(raw);
+      let help = null;
+      if (el.classList.contains('card-mode')) {
+        help = 'Cycle display mode for this item only: Names → Tags → Obscure.';
+      } else if (el.tagName === 'SELECT') {
+        help = 'Choose an option from this dropdown.';
+      } else if (el.tagName === 'INPUT') {
+        const ph = el.getAttribute('placeholder') || '';
+        help = ph ? ('Type here — ' + ph) : 'Text input box.';
+      } else if (HELP_TEXT[raw]) {
+        help = HELP_TEXT[raw];
+      } else if (HELP_TEXT[label]) {
+        help = HELP_TEXT[label];
+      } else if (raw.indexOf('👁') === 0 || label.indexOf('👁') === 0) {
+        help = 'Cycle display mode for this item only: Names → Tags → Obscure.';
+      } else if (label.indexOf('Open') === 0) {
+        help = 'Open this tool in a new tab (seed and platform pre-filled where supported).';
+      } else if (label.indexOf('Prev') === 0) {
+        help = 'Go to the previous page.';
+      } else if (label.indexOf('Next') === 0) {
+        help = 'Go to the next page.';
+      } else if (el.tagName === 'A' && el.getAttribute('href') && el.getAttribute('href').indexOf('#/') === 0) {
+        help = 'Open this page.';
+      }
+      if (!help) return;
+      el.dataset.help = help;
+      el.setAttribute('aria-label', help);
+    });
+  }
+
+  /* ---------------- Modal ---------------- */
+  function openModal(html) {
+    const root = document.getElementById('modalRoot');
+    root.innerHTML = '<div class="modal-overlay" id="modalOverlay"><div class="modal">' +
+      '<button class="modal-close" id="modalClose" aria-label="Close">✕</button>' + html + '</div></div>';
+    document.body.classList.add('modal-open');
+    const overlay = document.getElementById('modalOverlay');
+    overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) closeModal(); });
+    const close = document.getElementById('modalClose');
+    if (close) close.onclick = closeModal;
+  }
+
+  function closeModal() {
+    const root = document.getElementById('modalRoot');
+    if (root) root.innerHTML = '';
+    document.body.classList.remove('modal-open');
+  }
+
+  function openItemModal(it) {
+    const chips = (it.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const q = (it.enchants && it.enchants.length) ? it.enchants[0].key : it.name;
+    const nonce = it.nonce;
+    const key = itemKey(it);
+    const isPlain = (nonce === null || nonce === undefined || nonce === '');
+    let histHtml = '';
+    let actions = '';
+    const h = (state.itemHistory || {})[key];
+    if (h) {
+      const owners = h.ownerHistory || h.owners || [];
+      const chain = owners.map((o, i) => {
+        const tags = [];
+        if (i === 0) tags.push('first seen');
+        if (o.current) tags.push('latest / current');
+        const when = [];
+        if (o.firstSeen) when.push('first ' + timeAgo(o.firstSeen) + ' ago');
+        if (o.lastSeen) when.push('last ' + timeAgo(o.lastSeen) + ' ago');
+        if (o.events) when.push(o.events + ' event' + (o.events === 1 ? '' : 's'));
+        return '<li class="owner-step' + (o.current ? ' current' : '') + '">' +
+          '<a href="#/players/' + encodeURIComponent(o.uuid) + '">' + esc(o.name) + '</a>' +
+          (tags.length ? ' <span class="chip">' + esc(tags.join(' · ')) + '</span>' : '') +
+          '<div class="muted small">' + esc(when.join(' · ')) + '</div>' +
+        '</li>';
+      }).join('');
+      histHtml = '<div class="modal-track">' +
+        '<div class="kv"><span>First seen</span><b>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</b></div>' +
+        '<div class="kv"><span>Events recorded</span><b>' + (h.events || 0) + '</b></div>' +
+        '<details class="owners-dd" open>' +
+          '<summary>' + (isPlain ? 'Players seen with it' : 'Owners tracked') + ' (' + (h.ownersCount || owners.length || 1) + ') — click to expand the order &amp; timestamps</summary>' +
+          '<ol class="owner-chain">' + chain + '</ol>' +
+          '<div class="muted small">Order = who was seen with the item first → latest. Click any name to open that player\'s profile.' + (isPlain ? ' Regular items can exist in many inventories at once.' : '') + '</div>' +
+        '</details>' +
+      '</div>';
+    }
+    actions += '<button class="btn ghost sm" id="openPassport" data-help="Open the item passport: first/last seen, ownership or state changes, and every player seen with this item.">📜 Item history</button>';
+    const hasEnchants = !!(it.enchants && it.enchants.length);
+    actions += '<button class="btn ghost sm" id="findSimilar">' + (hasEnchants ? '🔍 Find similar items' : '🔍 Search items by name') + '</button>';
+    actions += '<button class="btn ghost sm" id="priceCheck" data-help="Open Price Check for this item: community prices with sources, dates and links, plus a Pit slang glossary.">💰 Price check</button>';
+    actions += '<button class="btn ghost sm" id="possibleEnchants" data-help="See every enchant that can roll on this item type, with what each tier does, token rules and enchanting costs.">✨ Possible enchants</button>';
+    if (hasEnchants) actions += '<button class="btn ghost sm" id="enchantHistory" data-help="See the enchant history of this item: every enchant set it has had over time, from tracked lookups.">📈 Enchant history</button>';
+    openModal(
+      '<div class="modal-item">' +
+        '<div class="modal-item-head">' +
+          '<div class="tex-box">' + itemImgHtml(it, true) + '</div>' +
+          '<div>' +
+            '<div class="modal-item-name">' + mcText(it.name) + '</div>' +
+            (chips ? '<div class="chips">' + chips + '</div>' : '') +
+          '</div>' +
+        '</div>' +
+        '<div class="modal-lore">' + lore +
+          (it.vanilla_enchants && it.vanilla_enchants.length ? '<div class="muted">' + esc(it.vanilla_enchants.join(', ')) + '</div>' : '') +
+        '</div>' +
+        histHtml +
+        '<div class="modal-meta muted small">' + esc(LOC_LABELS[it.location] || it.location || '') +
+          (it.nonce != null ? ' · ' + nonceText(it.nonce, modeFor(key)) : ' · regular item (tracked by type)') + '</div>' +
+        '<div class="modal-actions">' + actions + '</div>' +
+      '</div>'
+    );
+    const findBtn = document.getElementById('findSimilar');
+    if (findBtn) findBtn.onclick = () => {
+      closeModal();
+      if (hasEnchants) {
+        const e = it.enchants.map((x) => x.key + ':' + (x.tier || 0)).join(',');
+        location.hash = '#/similar?e=' + encodeURIComponent(e) + (nonce != null ? '&nonce=' + encodeURIComponent(nonce) : '');
+      } else {
+        location.hash = '#/items?q=' + encodeURIComponent(q);
+      }
+    };
+    const passportBtn = document.getElementById('openPassport');
+    if (passportBtn) passportBtn.onclick = () => { closeModal(); location.hash = '#/item/' + encodeURIComponent(key); };
+    const priceBtn = document.getElementById('priceCheck');
+    if (priceBtn) priceBtn.onclick = () => {
+      closeModal();
+      const pq = hasEnchants ? (String(it.enchants[0].key).replace(/_/g, ' ') + ' ' + roman(it.enchants[0].tier || 0)).trim() : stripMcText(it.name);
+      location.hash = '#/prices?q=' + encodeURIComponent(pq);
+    };
+    const possBtn = document.getElementById('possibleEnchants');
+    if (possBtn) possBtn.onclick = () => {
+      closeModal();
+      const pool = enchantPoolForItem(it);
+      location.hash = '#/enchants?type=' + encodeURIComponent(pool) + '&item=' + encodeURIComponent(stripMcText(it.name));
+    };
+    const histBtn = document.getElementById('enchantHistory');
+    if (histBtn) histBtn.onclick = () => { closeModal(); openEnchantHistoryModal(it, key); };
+  }
+
+  async function openEnchantHistoryModal(it, key) {
+    openModal('<h2 style="margin:0 0 10px">📈 Enchant History</h2><div id="enchHistBody" class="spinner">Loading tracked history…</div>');
+    let res;
+    try {
+      res = await api('/api/item/' + encodeURIComponent(key));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = document.getElementById('enchHistBody');
+    if (!body) return;
+    if (!res.success) {
+      body.innerHTML = '<div class="error">' + esc(res.error || 'No tracked history for this item yet.') + '</div>' +
+        '<p class="muted small">Enchant history is built from tracked lookups (Item Tracking). Look up players holding this item to build it.</p>';
+      return;
+    }
+    const events = (res.events || []).slice().reverse();
+    const sets = [];
+    let prevKey = '';
+    events.forEach((ev) => {
+      const info = parseLoreInfo(ev.state || {});
+      const ench = info.enchants.map((e) => ({ name: e.name, rare: e.rare, tier: e.tier }));
+      const sig = ench.map((e) => e.name.toLowerCase() + ':' + e.tier).sort().join(',') + '|' + (info.lives || '');
+      if (sig === prevKey) return;
+      prevKey = sig;
+      sets.push({ ts: ev.ts, event: ev.event, playerName: ev.playerName, uuid: ev.uuid, enchants: ench, lives: info.lives });
+    });
+    if (!sets.length) {
+      body.innerHTML = '<div class="empty">No enchant data recorded yet for this item.</div>';
+      return;
+    }
+    body.innerHTML = '<p class="muted small">Every enchant set this item has had, newest first, from tracked lookups. Enchants change when an item is re-enchanted (e.g. Rage Pants re-roll) or gemmed (+1 tier to one non-RARE! enchant).</p>' +
+      '<div class="timeline">' + sets.map((s, i) =>
+        '<div class="timeline-item"><div class="timeline-dot' + (i === 0 ? '' : ' owner') + '"></div>' +
+          '<div class="timeline-head"><span class="ev-badge ' + (i === 0 ? 'ev-state' : 'ev-first') + '">' + (i === 0 ? 'current' : 'earlier') + '</span>' +
+            '<span>' + (s.playerName ? ownerLinkHtml(s.uuid, s.playerName, state.displayMode, false) : '') + '</span>' +
+            '<span class="muted small">' + fmtDateTime(s.ts) + ' · ' + timeAgo(s.ts) + ' ago</span></div>' +
+          '<div class="chips" style="margin-top:4px">' +
+            (s.enchants.length ? s.enchants.map((e) => '<span class="chip">' + esc((e.rare ? 'RARE! ' : '') + e.name + ' ' + e.tier) + '</span>').join('') : '<span class="muted small">No enchants (fresh item)</span>') +
+            (s.lives ? '<span class="chip">Lives ' + esc(s.lives) + '</span>' : '') +
+          '</div>' +
+        '</div>').join('') + '</div>';
+  }
+
+  function openCardModal(p) {
+    const url = '/api/card/' + encodeURIComponent(p.uuid) + '.svg';
+    openModal(
+      '<h2 style="margin:0 0 12px">🖼 Stat Card</h2>' +
+      '<img class="card-img" src="' + url + '" alt="Stat card">' +
+      '<div class="modal-actions"><a class="btn" href="' + url + '" download="' + esc(p.name) + '-pitpanda-card.svg">⬇ Download SVG</a></div>'
+    );
+  }
+
+  async function openSkinModal(p) {
+    const u = encodeURIComponent(p.uuid);
+    openModal(
+      '<h2 style="margin:0 0 12px">🧍 Player Skin</h2>' +
+      '<div class="skin-modal-grid">' +
+        '<div class="skin-stage"><img src="/api/body/' + u + '.png" alt="Body render"></div>' +
+        '<div class="skin-stage"><img class="skin-raw" src="/api/skin/' + u + '.png" alt="Skin texture"></div>' +
+      '</div>' +
+      '<div id="skinInfo" class="muted small">Fetching skin info…</div>' +
+      '<div class="modal-actions">' +
+        '<a class="btn ghost sm" href="/api/skin/' + u + '.png" target="_blank" rel="noopener">Open raw skin</a>' +
+        '<a class="btn ghost sm" href="/api/skin/' + u + '.png" download="' + esc(p.name) + '-skin.png">⬇ Download skin</a>' +
+        '<a class="btn ghost sm" href="/api/body/' + u + '.png" download="' + esc(p.name) + '-body.png">⬇ Body render</a>' +
+        '<button class="btn ghost sm" id="skinHistBtn">📜 Skin history</button>' +
+      '</div>'
+    );
+    const histBtn = document.getElementById('skinHistBtn');
+    if (histBtn) histBtn.onclick = () => { closeModal(); openTabForPlayer(p, 'skins'); };
+    try {
+      const info = await api('/api/skininfo/' + u);
+      const el = document.getElementById('skinInfo');
+      if (el) {
+        el.innerHTML = info.success
+          ? 'Skin loaded from provider: <b class="ok">' + esc(info.provider) + '</b> · ' + info.width + '×' + info.height +
+            ' · cached locally in <code>data/skins</code>'
+          : '<span class="bad">' + esc(info.error || 'Could not fetch skin') + '</span>';
+      }
+    } catch (err) { /* ignore */ }
+  }
+
+  function uuidFormats(uuid) {
+    const u = String(uuid || '').toLowerCase();
+    const dashed = u.indexOf('-') !== -1 ? u : (u.slice(0, 8) + '-' + u.slice(8, 12) + '-' + u.slice(12, 16) + '-' + u.slice(16, 20) + '-' + u.slice(20));
+    const undashed = dashed.replace(/-/g, '');
+    let ints = '';
+    try {
+      const hex = dashed.replace(/-/g, '');
+      const nums = [];
+      for (let i = 0; i < 32; i += 8) {
+        let v = parseInt(hex.slice(i, i + 8), 16);
+        if (v >= 0x80000000) v -= 0x100000000;
+        nums.push(v);
+      }
+      ints = '[I; ' + nums.join(', ') + ']';
+    } catch (e) { ints = ''; }
+    return [
+      ['Dashed', dashed],
+      ['Undashed', undashed],
+      ['Dashed uppercase', dashed.toUpperCase()],
+      ['Undashed uppercase', undashed.toUpperCase()],
+      ['Bukkit OfflinePlayer', 'OfflinePlayer:' + dashed],
+      ['NBT int array', ints]
+    ];
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(() => {});
+    }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      ta.remove();
+    } catch (e) { /* ignore */ }
+    return Promise.resolve();
+  }
+
+  function uuidCardHtml(p) {
+    if (!p.uuid || p.isDemo) return '';
+    const rows = uuidFormats(p.uuid).map((f) =>
+      '<div class="uuid-row"><span class="uuid-label">' + esc(f[0]) + '</span>' +
+      '<code class="uuid-val">' + esc(f[1]) + '</code>' +
+      '<button class="btn ghost sm uuid-copy" data-copy="' + esc(f[1]) + '">Copy</button></div>').join('');
+    return '<div class="card"><h3>UUID Formats</h3>' + rows + '</div>';
+  }
+
+  function downloadJson(p) {
+    const blob = new Blob([JSON.stringify(p, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = (p.name || 'player') + '-pitpanda.json';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1500);
+  }
+
+  /* ---------------- Shared bits ---------------- */
+  function playerCard(p) {
+    const mode = state.displayMode;
+    const av = mode === 'names' ? avatarHtml(p.uuid, 'sm', p.isDemo, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🏷' : '👤') + '</div>';
+    const nm = mode === 'names' ? mcText(p.formattedName || p.name)
+      : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    return '<a class="player-card" href="#/players/' + encodeURIComponent(p.uuid) + '">' +
+      av +
+      '<div class="pc-body">' +
+        '<div class="pc-name">' + nm + '</div>' +
+        '<div class="pc-meta">' + mcText(p.formattedLevel || '') + ' · ' + fmtGold(p.gold) + ' · ' + fmtPlaytime(p.playtime) + '</div>' +
+      '</div>' +
+    '</a>';
+  }
+
+  function miniStat(label, value) {
+    return '<div class="mini-stat"><div class="ms-label">' + esc(label) + '</div><div class="ms-value">' + value + '</div></div>';
+  }
+
+  function progressBar(label, value, max, cls) {
+    const pct = max ? Math.max(0, Math.min(100, (Number(value) / Number(max)) * 100)) : 0;
+    return '<div class="progress">' +
+      '<div class="progress-label"><span>' + esc(label) + '</span><span>' + fmtNum(value) + ' / ' + fmtNum(max) + '</span></div>' +
+      '<div class="progress-track"><div class="progress-fill ' + cls + '" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+    '</div>';
+  }
+
+  function sparkline(values, color) {
+    const vals = (values || []).filter((v) => v !== null && v !== undefined && v !== '').map(Number).filter((v) => isFinite(v));
+    if (vals.length < 2) return '<div class="muted small">Need 2+ snapshots — hit Refresh later.</div>';
+    const w = 260, h = 44, pad = 5;
+    const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+    const range = (max - min) || 1;
+    const pts = vals.map((v, i) => {
+      const x = pad + (i * (w - 2 * pad)) / (vals.length - 1);
+      const y = h - pad - ((v - min) / range) * (h - 2 * pad);
+      return x.toFixed(1) + ',' + y.toFixed(1);
+    }).join(' ');
+    const area = pts + ' ' + (w - pad) + ',' + (h - pad) + ' ' + pad + ',' + (h - pad);
+    return '<svg class="spark" viewBox="0 0 ' + w + ' ' + h + '" preserveAspectRatio="none">' +
+      '<polygon points="' + area + '" fill="' + color + '" opacity="0.12"/>' +
+      '<polyline points="' + pts + '" fill="none" stroke="' + color + '" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>' +
+    '</svg>';
+  }
+
+  function historyCard(p) {
+    const h = state.history || [];
+    const latest = h[h.length - 1];
+    const prev = h.length > 1 ? h[h.length - 2] : null;
+    let deltaHtml = '<div class="muted small" style="margin-bottom:8px">No previous snapshot yet — refresh later to track gains.</div>';
+    if (prev && latest) {
+      const items = [
+        ['Kills', latest.kills - prev.kills, 'int'],
+        ['Lifetime Gold', latest.lifetimeGold - prev.lifetimeGold, 'gold'],
+        ['XP', latest.xp - prev.xp, 'int'],
+        ['Playtime', latest.playtime - prev.playtime, 'min']
+      ];
+      deltaHtml = '<div class="delta-grid">' + items.map((row) => {
+        const label = row[0], d = Number(row[1] || 0), kind = row[2];
+        const cls = d > 0 ? 'up' : d < 0 ? 'down' : 'flat';
+        const sign = d > 0 ? '+' : '';
+        let txt;
+        if (kind === 'gold') txt = sign + fmtGold(d);
+        else if (kind === 'min') txt = sign + fmtInt(d) + 'm';
+        else txt = sign + fmtInt(d);
+        return '<div class="delta"><span class="muted small">' + label + '</span><b class="' + cls + '">' + txt + '</b></div>';
+      }).join('') + '</div>';
+    }
+    const series = (key) => h.map((s) => s[key]);
+    return '<div class="card">' +
+      '<h3>Recent Gains</h3>' + deltaHtml +
+      '<div class="spark-label"><span>Kills</span><span>' + fmtInt(latest ? latest.kills : p.stats.kills) + '</span></div>' + sparkline(series('kills'), '#6fe07d') +
+      '<div class="spark-label"><span>Lifetime Gold</span><span>' + fmtGold(latest ? latest.lifetimeGold : p.stats.lifetimeGold) + '</span></div>' + sparkline(series('lifetimeGold'), '#ffcc66') +
+      '<div class="spark-label"><span>XP</span><span>' + fmtInt(latest ? latest.xp : p.stats.xp) + '</span></div>' + sparkline(series('xp'), '#7cc4ff') +
+      '<div class="muted small" style="margin-top:8px">' + h.length + ' snapshot' + (h.length === 1 ? '' : 's') + ' stored locally.</div>' +
+    '</div>';
+  }
+
+  function positionsCard(p) {
+    const gp = (p && p.globalPositions) || {};
+    const gkeys = Object.keys(gp);
+    if (gkeys.length) {
+      gkeys.sort((a, b) => gp[a] - gp[b]);
+      return '<div class="card"><h3>Global Positions</h3>' +
+        gkeys.slice(0, 8).map((k) =>
+          '<div class="pos-row"><div class="pos-top"><span>' + esc(STAT_LABELS[k] || k) + '</span>' +
+          '<b>#' + fmtInt(gp[k]) + ' <span class="muted small">global</span></b></div></div>').join('') +
+        '<div class="muted small" style="margin-top:8px">Global leaderboard ranks from PitPanda\'s public API.</div></div>';
+    }
+    const pos = state.positions || {};
+    const keys = Object.keys(pos);
+    if (!keys.length) return '';
+    keys.sort((a, b) => (pos[b].percentile - pos[a].percentile) || (pos[a].rank - pos[b].rank));
+    const shown = keys.slice(0, 7);
+    return '<div class="card"><h3>Leaderboard Positions</h3>' +
+      shown.map((k) => {
+        const x = pos[k];
+        return '<div class="pos-row">' +
+          '<div class="pos-top"><span>' + esc(STAT_LABELS[k] || k) + '</span>' +
+            '<b>#' + x.rank + ' <span class="muted small">of ' + x.total + '</span></b></div>' +
+          '<div class="pos-bar"><div class="pos-fill" style="width:' + Math.max(2, x.percentile) + '%"></div></div>' +
+        '</div>';
+      }).join('') +
+      '<div class="muted small" style="margin-top:8px">Ranked against players cached on this server.</div></div>';
+  }
+
+  /* ---------------- Home ---------------- */
+  async function renderHome(app) {
+    app.innerHTML =
+      '<section class="hero">' +
+        '<h1>🐼 PitPanda <span>Local</span></h1>' +
+        '<p>The advanced Hypixel Pit stats grabber — running on your own machine.</p>' +
+        '<form id="heroSearch" class="hero-search" autocomplete="off">' +
+          '<input id="heroInput" type="text" placeholder="Enter a Minecraft username or UUID…" aria-label="Minecraft username or UUID">' +
+          '<button class="btn" type="submit">Search</button>' +
+        '</form>' +
+      '</section>' +
+      '<div id="homeContent"><div class="spinner">Loading…</div></div>';
+
+    const heroForm = $('#heroSearch');
+    if (heroForm) {
+      heroForm.onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#heroInput').value.trim();
+        if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+      };
+    }
+
+    const homeStats = homeLbPrefs();
+    let info, recent, topKills, topGold, tracking;
+    try {
+      const results = await Promise.all([
+        api('/api/info'), api('/api/recent?limit=12'),
+        api('/api/leaderboard?stat=' + encodeURIComponent(homeStats[0]) + '&per_page=10'),
+        api('/api/leaderboard?stat=' + encodeURIComponent(homeStats[1]) + '&per_page=10'),
+        api('/api/tracking?limit=6')
+      ]);
+      info = results[0]; recent = results[1]; topKills = results[2]; topGold = results[3]; tracking = results[4];
+    } catch (err) {
+      $('#homeContent').innerHTML = '<div class="error">Could not reach the local server: ' + esc(err) + '</div>';
+      return;
+    }
+    state.info = info;
+
+    let html = '';
+    if (info.static) {
+      html += '<div class="notice">🌐 <b>GitHub Pages static version.</b> Live PitPanda player data, global leaderboards, similar items, skin history (Crafty.gg), price check, currency table, enchant guide, seed tools and the offline slime finder all work here. ' +
+              'Local-only features (item tracking/passports, local cache, inventory-wide global search, Hypixel API key) need the Python server — run <code>python server.py</code> locally.</div>';
+    } else if (!info.hasKey && !info.demo) {
+      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live players — ' +
+              'or restart the server with <code>--demo</code> to explore with sample data.</div>';
+    } else if (info.demo) {
+      html += '<div class="notice">Demo mode is on — sample players are loaded so you can click around without an API key. ' +
+              'Add a key in <a href="#/settings">Settings</a> to look up real players.</div>';
+    }
+    html += '<div class="section-head"><h2>Recent lookups</h2><button class="btn ghost sm" id="randomBtn">🎲 Random cached player</button></div>';
+    if (recent.players && recent.players.length) {
+      html += '<div class="player-grid">' + recent.players.map(playerCard).join('') + '</div>';
+    } else {
+      html += '<div class="card empty">No players cached yet. Search for a player above to get started.</div>';
+    }
+    const homeRes = [topKills, topGold];
+    for (let i = 0; i < 2; i++) {
+      const stat = homeStats[i];
+      if (GLOBAL_LB_STATS.indexOf(stat) === -1) continue;
+      if (!homeRes[i] || homeRes[i].total < 3) {
+        try {
+          const g = await api('/api/leaderboard?stat=' + encodeURIComponent(stat) + '&scope=global&per_page=10');
+          if (g.success && g.rows.length) { g.global = true; homeRes[i] = g; }
+        } catch (e) { /* ignore */ }
+      }
+    }
+    html += '<div class="home-cols">' +
+      miniLeaderboard(homeStats[0], homeRes[0], 0) +
+      miniLeaderboard(homeStats[1], homeRes[1], 1) +
+    '</div>';
+    if (tracking && tracking.events && tracking.events.length) {
+      html += '<div class="card" style="margin-top:16px">' +
+        '<div class="section-head" style="margin-bottom:8px"><h2 style="font-size:16px">🔎 Recent Item Activity</h2>' +
+        '<a class="btn ghost sm" href="#/tracking">View all tracking →</a></div>' +
+        '<div class="event-list">' + tracking.events.map(trackingRow).join('') + '</div>' +
+      '</div>';
+    }
+    $('#homeContent').innerHTML = html;
+
+    $$('.home-lb-select').forEach((sel) => {
+      sel.onchange = () => {
+        const prefs = homeLbPrefs();
+        prefs[Number(sel.dataset.slot)] = sel.value;
+        prefSet('pt_home_lbs', JSON.stringify(prefs));
+        rerender();
+      };
+    });
+
+    const randomBtn = $('#randomBtn');
+    if (randomBtn) {
+      randomBtn.onclick = async () => {
+        const r = await api('/api/random');
+        if (r.success) location.hash = '#/players/' + encodeURIComponent(r.uuid);
+        else alert(r.error || 'No cached players yet.');
+      };
+    }
+  }
+
+  function homeLbPrefs() {
+    let arr = ['kills', 'lifetimeGold'];
+    try {
+      const saved = JSON.parse(prefGet('pt_home_lbs', 'null'));
+      if (Array.isArray(saved) && saved.length === 2 && saved.every((s) => LB_STATS.indexOf(s) !== -1)) arr = saved;
+    } catch (e) { /* ignore */ }
+    return arr;
+  }
+
+  function miniLeaderboard(stat, res, slot) {
+    const title = STAT_LABELS[stat] || stat;
+    const scope = (res && res.global) ? '&scope=global' : '';
+    const statSelect = '<select class="home-lb-select" data-slot="' + slot + '" data-help="Choose which leaderboard is shown in this home-page card. Your choice is saved in this browser (clear it in Settings → Privacy).">' +
+      LB_GROUPS.map((g) => {
+        const items = g[1].filter((s) => LB_STATS.indexOf(s) !== -1);
+        if (!items.length) return '';
+        return '<optgroup label="' + esc(g[0]) + '">' + items.map((s) =>
+          '<option value="' + s + '"' + (s === stat ? ' selected' : '') + '>' + esc(STAT_LABELS[s] || s) + '</option>').join('') + '</optgroup>';
+      }).join('') + '</select>';
+    const seeAll = '<a class="btn ghost sm" href="#/leaderboard?stat=' + encodeURIComponent(stat) + scope + '" data-help="Open the full ' + esc(title) + ' leaderboard page — all stats, categories, local/global scope and 25/50/100 rows per page.">View full leaderboard →</a>';
+    const header = '<div class="toolbar">' +
+        '<a class="lb-title-link" href="#/leaderboard?stat=' + encodeURIComponent(stat) + scope + '" data-help="Open the full ' + esc(title) + ' leaderboard page."><h3>' + esc(title) + (res && res.global ? ' · Global' : '') + ' →</h3></a>' +
+        seeAll +
+      '</div>' +
+      '<div class="home-lb-pick"><span class="muted small">Show:</span>' + statSelect + '</div>';
+    if (!res || !res.rows || !res.rows.length) {
+      return '<div class="card">' + header + '<div class="muted small">No cached players yet.</div></div>';
+    }
+    return '<div class="card">' + header + '<div class="mini-lb scroll">' +
+      res.rows.map((r, i) =>
+        '<a class="mini-lb-row" href="#/players/' + encodeURIComponent(r.uuid) + '" data-help="Open ' + esc(r.name) + '\'s profile.">' +
+          '<span class="ml-rank">#' + (i + 1) + '</span>' +
+          '<span class="ml-name">' + (state.displayMode === 'names'
+            ? mcText(r.formattedName || r.name)
+            : (state.displayMode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(r.uuid)) + '</span>' : obfBlocks(6))) + '</span>' +
+          '<span class="ml-val">' + esc(fmtStat(stat, r.value)) + '</span>' +
+          '<span class="ml-go">↗</span>' +
+        '</a>').join('') +
+    '</div>' + (res.global ? '<div class="muted small" style="margin-top:8px">Global top players from PitPanda\'s public API.</div>' : '') +
+    '<div class="muted small" style="margin-top:6px">Click a player name to open their profile · scroll the list · “View full leaderboard” shows everything.</div></div>';
+  }
+
+  /* ---------------- Player ---------------- */
+  async function renderPlayer(app, ident) {
+    state.activeTab = 'inventory';
+    state.player = null;
+    state.history = [];
+    state.positions = {};
+    state.itemHistory = {};
+    state.presence = null;
+    app.innerHTML = '<div class="spinner">Loading ' + esc(ident) + '…</div>';
+    let res;
+    try {
+      res = await api('/api/player/' + encodeURIComponent(ident) + (state.refreshNext ? '?refresh=1' : ''));
+    } catch (err) {
+      res = { success: false, error: 'Could not reach the local server: ' + err };
+    }
+    state.refreshNext = false;
+    if (!res.success) {
+      if (!state.info) { try { state.info = await api('/api/info'); } catch (err) { /* ignore */ } }
+      renderPlayerError(app, ident, res.error);
+      return;
+    }
+    state.player = res.data;
+    state.history = res.history || [];
+    state.positions = res.positions || {};
+    state.itemHistory = res.itemHistory || {};
+    state.presence = res.presence || null;
+    renderPlayerView(app, res.data);
+  }
+
+  function renderPlayerError(app, ident, error) {
+    let extra = '';
+    const info = state.info || {};
+    if (error && /api key/i.test(error)) {
+      extra += '<p><a class="btn" href="#/settings">Open Settings</a></p>';
+    }
+    if (info.demo) {
+      extra += '<p class="muted">Demo players: ' +
+        ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) =>
+          '<a href="#/players/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '</p>';
+    }
+    app.innerHTML =
+      '<div class="card narrow">' +
+        '<h2>Couldn\'t load ' + esc(ident) + '</h2>' +
+        '<div class="error">' + esc(error || 'Unknown error') + '</div>' +
+        extra +
+        '<p><a href="#/">← Back home</a></p>' +
+      '</div>';
+  }
+
+  function renderPlayerView(app, p) {
+    const st = p.stats || {};
+    const pr = state.presence || {};
+    const onlineNow = pr.tracked ? !!pr.online : !!p.online;
+    const bountyText = p.bounty ? (p.bounty + 'g' + (p.bounties && p.bounties.length ? ' (' + p.bounties.length + ' bump' + (p.bounties.length === 1 ? '' : 's') + ')' : '')) : null;
+    const gmode = state.displayMode;
+    const nameHtml = gmode === 'names' ? mcText(p.formattedName)
+      : (gmode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    const avatarBlock = gmode === 'names' ? avatarHtml(p.uuid, 'lg', p.isDemo, 96)
+      : '<div class="avatar lg demo">' + (gmode === 'tags' ? '🏷' : '👤') + '</div>';
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card profile-card">' +
+            '<div class="profile-top">' +
+              avatarBlock +
+              '<div>' +
+                '<div class="pname">' + nameHtml + '</div>' +
+                '<div class="pmeta">' + mcText(p.formattedLevel) + '</div>' +
+                '<div class="pmeta gold">💰 ' + fmtGold(p.gold) + '</div>' +
+                '<div class="pmeta">⏱ ' + fmtPlaytime(p.playtime) + '</div>' +
+              '</div>' +
+            '</div>' +
+            '<div class="btn-row">' +
+              '<button class="btn ghost sm" id="refreshBtn">↻ Refresh</button>' +
+              '<button class="btn ghost sm" id="cardBtn">🖼 Card</button>' +
+              '<button class="btn ghost sm" id="compareBtn">⚖ Compare</button>' +
+              '<button class="btn ghost sm" id="exportBtn">⬇ JSON</button>' +
+            '</div>' +
+            '<div class="muted small" style="margin-top:10px">Updated ' + timeAgo(p.updatedAt) + ' ago' + (p.isDemo ? ' · demo data' : '') + '</div>' +
+          '</div>' +
+          ((!p.isDemo && gmode === 'names') ? '<div class="card skin-card">' +
+            '<h3>Skin</h3>' +
+            '<div class="skin-preview"><img class="skin-body" src="/api/body/' + encodeURIComponent(p.uuid) + '.png" alt="Player skin" onerror="this.style.display=\'none\'"></div>' +
+            '<button class="btn ghost sm" id="skinBtn">🔍 View skin</button>' +
+          '</div>' : '') +
+          '<div class="card">' +
+            '<h3>Status</h3>' +
+            '<div class="status-line"><span class="dot ' + (onlineNow ? 'on' : 'off') + '"></span>' +
+              (onlineNow ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
+            '<div class="kv"><span>Last seen in The Pit</span><b>' + (p.lastSave ? timeAgo(p.lastSave) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last on Hypixel</span><b>' + (p.lastLogout ? timeAgo(p.lastLogout) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last online (tracked)</span><b>' + (pr.lastOnline ? timeAgo(pr.lastOnline) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Tracked sessions</span><b>' + (pr.sessionCount || 0) + '</b></div>' +
+            (bountyText ? '<div class="kv"><span>Bounty</span><b class="gold">' + esc(bountyText) + '</b></div>' : '') +
+            (p.discord ? '<div class="kv"><span>Discord</span><b>' + esc(p.discord) + '</b></div>' : '') +
+            '<div class="kv"><span>Source</span><b>' + (p.source === 'pitpanda' ? 'PitPanda public API' : 'Hypixel API' + (p.sources && p.sources.indexOf('pitpanda') !== -1 ? ' + PitPanda' : '')) + '</b></div>' +
+          '</div>' +
+          uuidCardHtml(p) +
+          (p.flag ? '<div class="card flag-card">' +
+            '<h3>⚠ Scammer Flag</h3>' +
+            '<div class="flag-type">' + esc(p.flag.type || 'flagged') + '</div>' +
+            (p.flag.notes ? '<div class="flag-notes">' + esc(p.flag.notes) + '</div>' : '') +
+            '<div class="muted small" style="margin-top:6px">Source: PitPanda / Trade Center records.</div>' +
+          '</div>' : '') +
+          '<div class="card">' +
+            '<h3>Progress</h3>' +
+            progressBar('Prestige XP', p.xpProgress.value, p.xpProgress.max, 'xp') +
+            ((p.goldProgress && p.goldProgress.max && (p.source !== 'pitpanda' || Number(p.goldProgress.value) > 0))
+              ? progressBar('Prestige Gold', p.goldProgress.value, p.goldProgress.max, 'gold') : '') +
+            ((p.renownProgress && p.renownProgress.max)
+              ? progressBar('Renown Shop', p.renownProgress.value, p.renownProgress.max, 'renown')
+              : '<div class="kv"><span>Renown</span><b>' + fmtInt(p.renown) + '</b></div>') +
+          '</div>' +
+          positionsCard(p) +
+          historyCard(p) +
+        '</aside>' +
+        '<main class="main">' +
+          (p.source === 'pitpanda' ? '<div class="notice">Showing PitPanda\'s public cache (no Hypixel API key set). Stats, inventories, loadout, prestige history, global ranks and scammer flags come from PitPanda\'s public API. Add a free Hypixel API key in <a href="#/settings">Settings</a> for live refreshes, online status, and item tracking from your own lookups.</div>' : '') +
+          '<div class="stat-strip">' +
+            miniStat('Kills', fmtInt(st.kills)) +
+            miniStat('K/D', Number(st.kdr || 0).toFixed(2)) +
+            miniStat('K+A/D', Number(st.kadr || 0).toFixed(2)) +
+            miniStat('Best Streak', fmtInt(st.highestStreak)) +
+            miniStat('Lifetime Gold', fmtGold(st.lifetimeGold)) +
+            miniStat('Playtime', fmtPlaytime(st.playtime)) +
+          '</div>' +
+          '<div class="card">' +
+            '<div class="tabs" id="playerTabs">' +
+              tabBtn('inventory', 'Inventory') +
+              tabBtn('enderchest', 'Ender Chest') +
+              tabBtn('stash', 'Stash / Well') +
+              tabBtn('loadout', 'Loadout') +
+              tabBtn('itemhistory', 'Item History') +
+              tabBtn('sessions', 'Sessions') +
+              tabBtn('skins', 'Skin History') +
+              tabBtn('prestige', 'Prestige') +
+              tabBtn('stats', 'All Stats') +
+            '</div>' +
+            '<div id="tabContent"></div>' +
+          '</div>' +
+        '</main>' +
+      '</div>';
+
+    const refreshBtn = $('#refreshBtn');
+    if (refreshBtn) refreshBtn.onclick = () => { state.refreshNext = true; renderPlayer(app, p.uuid); };
+    const cardBtn = $('#cardBtn');
+    if (cardBtn) cardBtn.onclick = () => openCardModal(p);
+    const compareBtn = $('#compareBtn');
+    if (compareBtn) compareBtn.onclick = () => { location.hash = '#/compare?a=' + encodeURIComponent(p.name); };
+    const skinBtn = $('#skinBtn');
+    if (skinBtn) skinBtn.onclick = () => openSkinModal(p);
+    $$('.uuid-copy').forEach((btn) => {
+      btn.onclick = () => {
+        copyText(btn.dataset.copy).then(() => {
+          const old = btn.textContent;
+          btn.textContent = 'Copied!';
+          setTimeout(() => { btn.textContent = old; }, 1200);
+        });
+      };
+    });
+    const exportBtn = $('#exportBtn');
+    if (exportBtn) exportBtn.onclick = () => downloadJson(p);
+
+    $$('#playerTabs .tab').forEach((btn) => {
+      btn.onclick = () => {
+        state.activeTab = btn.dataset.tab;
+        $$('#playerTabs .tab').forEach((b) => b.classList.toggle('active', b === btn));
+        renderPlayerTab(p);
+      };
+    });
+    renderPlayerTab(p);
+  }
+
+  function tabBtn(id, label) {
+    return '<button class="tab' + (state.activeTab === id ? ' active' : '') + '" data-tab="' + id + '">' + label + '</button>';
+  }
+
+  function slotHtml(it) {
+    if (!it) return '<div class="slot empty"></div>';
+    const idx = state.tipItems.push(it) - 1;
+    return '<div class="slot" data-tip="' + idx + '">' + itemImgHtml(it) +
+      (it.mystic ? '<span class="star">✦</span>' : '') +
+    '</div>';
+  }
+
+  function invGrid(items, cols) {
+    const list = items || [];
+    return '<div class="inv-grid" style="grid-template-columns:repeat(' + cols + ',1fr)">' +
+      list.map(slotHtml).join('') + '</div>';
+  }
+
+  function renderPlayerTab(p) {
+    const el = $('#tabContent');
+    if (!el) return;
+    state.tipItems = [];
+    const inv = p.inventories || {};
+
+    if (state.activeTab === 'stats') {
+      el.innerHTML = renderAllStats(p);
+      return;
+    }
+
+    const invTabEmpty = ['inventory', 'enderchest', 'stash'].indexOf(state.activeTab) !== -1 &&
+      !['main', 'armor', 'enderchest', 'stash', 'well'].some((k) => (inv[k] || []).some(Boolean));
+    const loadoutEmpty = state.activeTab === 'loadout' &&
+      !(p.perks && p.perks.length) && !(p.killstreaks && p.killstreaks.length);
+    if (p.source === 'pitpanda' && (invTabEmpty || loadoutEmpty)) {
+      el.innerHTML = '<div class="empty">PitPanda\'s cache didn\'t include this player\'s inventories or loadout. Add a Hypixel API key in <a href="#/settings">Settings</a> and hit Refresh for live data.</div>';
+      return;
+    }
+
+    if (state.activeTab === 'loadout') {
+      el.innerHTML = renderLoadoutTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'prestige') {
+      el.innerHTML = renderPrestigeTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'itemhistory') {
+      el.innerHTML = renderItemHistoryTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'sessions') {
+      el.innerHTML = renderSessionsTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'skins') {
+      if (state.displayMode !== 'names') {
+        el.innerHTML = '<div class="empty">Skin history is hidden in ' + esc(MODE_LABELS[state.displayMode]) + ' mode. Switch the page toggle to Names to view skins.</div>';
+        return;
+      }
+      el.innerHTML = '<div id="skinHistBody" class="spinner">Loading skin history from 7 sources (Crafty.gg, Mineskin, MinecraftAPI.net, MCProfiles, names.amplitudes.me, PitPal, NameMC)… this can take a few seconds the first time.</div>';
+      loadSkinHistory(p);
+      return;
+    }
+
+    if (state.activeTab === 'inventory') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Inventory</div>' +
+          '<div class="inv-row">' +
+            invGrid(inv.main, 9) +
+            '<div class="inv-grid armor">' + (inv.armor || []).map(slotHtml).join('') + '</div>' +
+          '</div>' +
+        '</div>' +
+        '<p class="muted small">Hover for lore, click an item for details. ✦ marks a mystic item.</p>';
+    } else if (state.activeTab === 'enderchest') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Ender Chest</div>' +
+          invGrid(inv.enderchest, 9) +
+        '</div>';
+    } else if (state.activeTab === 'stash') {
+      el.innerHTML =
+        '<div class="inv-section">' +
+          '<div class="inv-title">Item Stash</div>' +
+          invGrid(inv.stash, 9) +
+        '</div>' +
+        '<div class="inv-section">' +
+          '<div class="inv-title">Mystic Well</div>' +
+          ((inv.well || []).length ? invGrid(inv.well, 9) : '<div class="empty">Nothing in the well.</div>') +
+        '</div>';
+    }
+
+    $$('#tabContent .slot[data-tip]').forEach((slot) => {
+      slot.onclick = () => {
+        const it = state.tipItems[Number(slot.dataset.tip)];
+        if (it) openItemModal(it);
+      };
+    });
+  }
+
+  function renderLoadoutTab(p) {
+    const perks = p.perks || [];
+    const ks = p.killstreaks || [];
+    const renown = p.renownUnlocks || [];
+    const itemHtml = (x, extra) =>
+      '<div class="loadout-item">' +
+        '<div class="loadout-name">' + esc(x.name) + (extra || '') + '</div>' +
+        (x.description && x.description.length
+          ? '<div class="loadout-desc">' + x.description.map((l) => '<div>' + mcText(l) + '</div>').join('') + '</div>'
+          : '') +
+      '</div>';
+    return '<div class="inv-section">' +
+        '<div class="inv-title">Equipped Perks</div>' +
+        '<div class="loadout-grid">' + perks.map((x) =>
+          x.key === 'none' ? '<div class="loadout-item empty-loadout">Empty slot</div>' : itemHtml(x)).join('') + '</div>' +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Equipped Killstreaks</div>' +
+        '<div class="loadout-grid">' + ks.map((x) =>
+          x.key === 'none' ? '<div class="loadout-item empty-loadout">Empty slot</div>' :
+          itemHtml(x, x.interval ? ' <span class="chip">every ' + esc(x.interval) + ' kills</span>' : '')).join('') + '</div>' +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Renown Shop Unlocks (' + renown.length + ')</div>' +
+        (renown.length
+          ? '<div class="chips big">' + renown.map((u) =>
+              '<span class="chip">' + esc(u.name) + (typeof u.tier === 'number' ? ' ' + roman(u.tier + 1) : '') + '</span>').join('') + '</div>'
+          : '<div class="empty">No renown unlocks.</div>') +
+      '</div>' +
+      '<div class="inv-section">' +
+        '<div class="inv-title">Upgrades</div>' +
+        ((p.upgrades && p.upgrades.length)
+          ? '<div class="chips big">' + p.upgrades.map((u) =>
+              '<span class="chip">' + esc(u.name) + '</span>').join('') + '</div>'
+          : '<div class="empty">No upgrades recorded.</div>') +
+      '</div>';
+  }
+
+  function renderPrestigeTab(p) {
+    const hist = (p.prestigeHistory || []).slice().reverse();
+    if (!hist.length) return '<div class="empty">No prestige history recorded yet.</div>';
+    return '<div class="timeline">' + hist.map((h) => {
+      const label = h.prestige === 0 ? 'First run' : 'Prestige ' + h.prestige;
+      const date = fmtDate(h.timestamp);
+      return '<div class="timeline-item">' +
+        '<div class="timeline-dot"></div>' +
+        '<div class="timeline-head">' +
+          '<b>' + esc(label) + '</b>' +
+          (date ? '<span class="muted small">' + esc(date) + '</span>' : '') +
+          (h.gold ? '<span class="gold small">' + fmtGold(h.gold) + ' earned</span>' : '') +
+        '</div>' +
+        (h.unlocks && h.unlocks.length
+          ? '<div class="chips">' + h.unlocks.map((u) =>
+              '<span class="chip">' + esc(u.name) + (typeof u.tier === 'number' ? ' ' + roman(u.tier + 1) : '') + '</span>').join('') + '</div>'
+          : '<div class="muted small">No unlocks recorded.</div>') +
+      '</div>';
+    }).join('') + '</div>';
+  }
+
+  function fmtDateTime(ms) {
+    if (!ms) return '—';
+    try {
+      return new Date(Number(ms)).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+    } catch (e) { return '—'; }
+  }
+
+  function fmtDuration(ms) {
+    ms = Math.max(0, Number(ms) || 0);
+    const m = Math.floor(ms / 60000);
+    if (m < 60) return m + 'm';
+    const h = Math.floor(m / 60);
+    if (h < 24) return h + 'h ' + (m % 60) + 'm';
+    const d = Math.floor(h / 24);
+    return d + 'd ' + (h % 24) + 'h';
+  }
+
+  function renderSessionsTab(p) {
+    const pr = state.presence || {};
+    const sessions = pr.sessions || [];
+    const head = '<div class="stat-strip" style="margin-bottom:16px">' +
+      miniStat('Sessions tracked', String(pr.sessionCount || 0)) +
+      miniStat('Total tracked online', fmtDuration(pr.totalTrackedMs || 0)) +
+      miniStat('Last online', pr.lastOnline ? timeAgo(pr.lastOnline) + ' ago' : '—') +
+      miniStat('Currently', pr.online ? 'Online' : 'Offline') +
+    '</div>';
+    const note = '<p class="muted small">Sessions are recorded whenever this server sees the player online — on lookups and via the background poller. ' +
+      'Hypixel does not expose login history, so sessions from before tracking started can\'t be recovered.</p>';
+    if (!sessions.length) {
+      return head + note + '<div class="empty">No sessions recorded yet. The poller checks tracked players every few minutes (see <code>--poll-interval</code>).</div>';
+    }
+    const rows = sessions.map((s) =>
+      '<tr>' +
+        '<td>' + fmtDateTime(s.start) + '</td>' +
+        '<td>' + (s.ongoing ? '<span class="chip">ongoing</span>' : fmtDateTime(s.end)) + '</td>' +
+        '<td>' + fmtDuration(s.duration) + '</td>' +
+        '<td class="muted small">' + esc(s.source || '') + '</td>' +
+      '</tr>').join('');
+    return head + note +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Started</th><th>Ended</th><th>Duration</th><th>Source</th></tr></thead><tbody>' +
+      rows + '</tbody></table></div>';
+  }
+
+  function openTabForPlayer(p, tab) {
+    state.activeTab = tab;
+    $$('#playerTabs .tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+    renderPlayerTab(p);
+  }
+
+  async function loadSkinHistory(p) {
+    const el = $('#skinHistBody');
+    if (!el) return;
+    let res = null;
+    let lastErr = '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const r = await fetch('/api/skinhistory/' + encodeURIComponent(p.uuid), { headers: { 'Accept': 'application/json' } });
+        res = await r.json();
+        break;
+      } catch (err) {
+        lastErr = String(err);
+        if (attempt < 2) await new Promise((resolve) => setTimeout(resolve, 800));
+      }
+    }
+    if (!el.isConnected) return;
+    el.classList.remove('spinner');
+    if (!res || !res.success) {
+      const msg = (res && res.error) ? res.error : ('Could not reach the local server (' + lastErr + '). Make sure python server.py is still running.');
+      el.innerHTML = '<div class="error">' + esc(msg) + ' <button class="btn ghost sm" id="skinHistRetry" data-help="Try loading the skin history again.">Retry</button></div>';
+      const btn = $('#skinHistRetry');
+      if (btn) btn.onclick = () => { el.innerHTML = '<div class="spinner">Loading skin history…</div>'; loadSkinHistory(p); };
+      return;
+    }
+    const skins = res.skins || [];
+    const names = res.names || [];
+    if (!skins.length) { el.innerHTML = '<div class="empty">No skin history could be retrieved.</div>'; return; }
+    const asc = skins.slice().sort((a, b) => (a.firstSeen || a.changedAt || 0) - (b.firstSeen || b.changedAt || 0));
+    const now = Date.now();
+    const durByHash = {};
+    asc.forEach((s, i) => {
+      const start = s.firstSeen || s.changedAt;
+      const next = asc[i + 1];
+      const end = next ? (next.firstSeen || next.changedAt) : (s.active ? now : (s.lastSeen || now));
+      if (start && end && end > start) durByHash[s.hash] = end - start;
+    });
+    const cards = skins.map((s) => {
+      const start = s.firstSeen || s.changedAt;
+      const dur = durByHash[s.hash];
+      return '<div class="skin-hist-card' + (s.active ? ' active' : '') + '">' +
+        '<div class="skin-hist-stage">' +
+          '<img src="' + s.bodyUrl + '" alt="Skin render" onerror="this.style.display=\'none\'">' +
+          '<img class="skin-hist-face" src="' + s.faceUrl + '" alt="Face" onerror="this.style.display=\'none\'">' +
+        '</div>' +
+        '<div class="skin-hist-info">' +
+          '<div class="skin-hist-title">' +
+            (s.active ? '<span class="chip">current</span>' : '') +
+            (s.model ? '<span class="chip">' + esc(s.model) + '</span>' : '') +
+            '<span class="muted small">' + esc(String(s.hash || '').slice(0, 12)) + '…</span>' +
+          '</div>' +
+          '<div class="kv"><span>First seen</span><b>' + (start ? fmtDateTime(start) + ' (' + timeAgo(start) + ' ago)' : '—') + '</b></div>' +
+          (s.changedAt ? '<div class="kv"><span>Applied / changed</span><b>' + fmtDateTime(s.changedAt) + '</b></div>' : '') +
+          '<div class="kv"><span>Last seen</span><b>' + (s.active ? 'currently worn' : (s.lastSeen ? fmtDateTime(s.lastSeen) : '—')) + '</b></div>' +
+          (dur ? '<div class="kv"><span>Estimated time worn</span><b>' + fmtDuration(dur) + '</b></div>' : '') +
+          '<div class="kv"><span>Sources</span><b>' + (s.sources || []).map((x) => '<span class="chip">' + esc(x) + '</span>').join(' ') + '</b></div>' +
+          '<div class="modal-actions"><a class="btn ghost sm" href="' + s.skinUrl + '" download="skin-' + esc(String(s.hash || '').slice(0, 12)) + '.png">⬇ Download skin</a></div>' +
+        '</div>' +
+      '</div>';
+    }).join('');
+    const namesHtml = names.length
+      ? '<div class="inv-section" style="margin-top:18px"><div class="inv-title">Name History</div>' +
+        '<div class="table-wrap"><table class="lb"><thead><tr><th>Name</th><th>Changed</th><th>Sources</th></tr></thead><tbody>' +
+        names.map((n) => '<tr><td><b>' + esc(n.name) + '</b></td><td>' + (n.changedAt ? fmtDateTime(n.changedAt) : '—') + '</td>' +
+          '<td class="muted small">' + esc((n.sources || []).join(', ')) + '</td></tr>').join('') +
+        '</tbody></table></div></div>'
+      : '';
+    const prov = res.providers || {};
+    const activeSkin = skins.find((s) => s.active) || {};
+    const srcSet = new Set();
+    skins.forEach((s) => (s.sources || []).forEach((x) => srcSet.add(x)));
+    names.forEach((n) => (n.sources || []).forEach((x) => srcSet.add(x)));
+    const usedCount = (prov.used && prov.used.length) ? prov.used.length : srcSet.size;
+    const failedCount = (prov.failed || []).length;
+    el.innerHTML =
+      '<div class="stat-strip" style="margin-bottom:16px">' +
+        miniStat('Skins found', String(skins.length)) +
+        miniStat('Current model', esc(activeSkin.model || '—')) +
+        miniStat('Names found', String(names.length)) +
+        miniStat('Sources', String(usedCount) + (failedCount ? ' (+' + failedCount + ' down)' : '')) +
+      '</div>' +
+      '<p class="muted small">Aggregated from Crafty.gg, names.amplitudes.me, Mineskin, MinecraftAPI.net, MCProfiles, PitPal (name history), NameMC (when reachable), Mojang\'s session server and this server\'s own observations. ' +
+      'Mojang publishes no skin history, so dates are when a source first saw a skin and "time worn" is an estimate. Skin creators are not published by these APIs.</p>' +
+      '<div class="skin-hist-grid">' + cards + '</div>' +
+      namesHtml +
+      ((prov.failed || []).length ? '<p class="muted small">Some sources were unavailable: ' + esc(prov.failed.join(', ')) + '</p>' : '');
+  }
+
+  function renderItemHistoryTab(p) {
+    const hist = state.itemHistory || {};
+    const inv = p.inventories || {};
+    const items = [];
+    const seenKeys = new Set();
+    Object.keys(inv).forEach((loc) => (inv[loc] || []).forEach((it) => {
+      if (!it) return;
+      const k = itemKey(it);
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      items.push(it);
+    }));
+    if (!items.length) return '<div class="empty">No items in this player\'s inventories.</div>';
+    items.sort((a, b) => ((b.nonce != null) ? 1 : 0) - ((a.nonce != null) ? 1 : 0));
+    return '<p class="muted small">Every item is tracked: <b>mystic items</b> by their unique nonce (ownership changes + modifications), <b>regular items</b> by item type per player (first/last seen + count/lore changes). Click any item to open its history passport.</p>' +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Item</th><th>Key</th><th>Owners</th><th>Flags</th><th>First seen</th></tr></thead><tbody>' +
+      items.map((m) => {
+        const key = itemKey(m);
+        const h = hist[key] || {};
+        const mode = modeFor(key);
+        const plain = (m.nonce === null || m.nonce === undefined || m.nonce === '');
+        const flags = [];
+        if (h.traded) flags.push('<span class="chip warn">traded</span>');
+        if (h.changed) flags.push('<span class="chip">modified</span>');
+        if (h.previousOwners && h.previousOwners.length) {
+          flags.push('<span class="chip warn">' + (plain ? 'also seen on ' : 'previously: ') + h.previousOwners.map((o) => playerNameHtml(o.uuid, o.name, mode)).join(', ') + '</span>');
+        }
+        const keyCell = mode === 'obf' ? obfBlocks(6)
+          : (plain ? '<span class="owner-tag">' + esc(key) + '</span>' : '<code>' + esc(key) + '</code>');
+        return '<tr>' +
+          '<td><a href="#/item/' + encodeURIComponent(key) + '">' + mcText(m.name) + '</a> <span class="muted small">' + esc(LOC_LABELS[m.location] || '') + (plain ? ' · regular item' : '') + '</span></td>' +
+          '<td>' + keyCell + '</td>' +
+          '<td>' + esc(h.ownersCount || 1) + '</td>' +
+          '<td>' + (flags.join(' ') || '<span class="muted small">clean</span>') + ' ' + modeButtonHtml(key) + '</td>' +
+          '<td>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</td>' +
+        '</tr>';
+      }).join('') + '</tbody></table></div>';
+  }
+
+  function renderAllStats(p) {
+    return STAT_GROUPS.map((group) => {
+      const cells = group.keys.map((key) => {
+        const v = statValue(p, key);
+        return '<div class="stat-cell"><span class="sc-label">' + esc(STAT_LABELS[key] || key) + '</span>' +
+          '<span class="sc-value">' + esc(fmtStat(key, v)) + '</span></div>';
+      }).join('');
+      return '<div class="stat-group"><h4>' + esc(group.title) + '</h4><div class="stat-grid">' + cells + '</div></div>';
+    }).join('');
+  }
+
+  /* ---------------- Compare ---------------- */
+  async function renderCompare(app, query) {
+    const a = query.get('a') || '';
+    const b = query.get('b') || '';
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>⚖ Compare Players</h2>' +
+        '<p class="muted small">Put two Pit players head-to-head. Stats come from cache or are fetched live.</p>' +
+        '<form id="cmpForm" class="inline-form" autocomplete="off">' +
+          '<input id="cmpA" placeholder="Player A" value="' + esc(a) + '">' +
+          '<input id="cmpB" placeholder="Player B" value="' + esc(b) + '">' +
+          '<button class="btn" type="submit">Compare</button>' +
+        '</form>' +
+        '<div id="cmpResults"></div>' +
+      '</div>';
+    $('#cmpForm').onsubmit = (e) => {
+      e.preventDefault();
+      const va = $('#cmpA').value.trim(), vb = $('#cmpB').value.trim();
+      if (va && vb) location.hash = '#/compare?a=' + encodeURIComponent(va) + '&b=' + encodeURIComponent(vb);
+    };
+    if (!a || !b) {
+      $('#cmpResults').innerHTML = '<div class="empty">Enter two players to compare.</div>';
+      return;
+    }
+    $('#cmpResults').innerHTML = '<div class="spinner">Loading both players…</div>';
+    const results = await Promise.all([
+      api('/api/player/' + encodeURIComponent(a)),
+      api('/api/player/' + encodeURIComponent(b))
+    ]);
+    const ra = results[0], rb = results[1];
+    if (!ra.success || !rb.success) {
+      const errs = [];
+      if (!ra.success) errs.push(a + ': ' + ra.error);
+      if (!rb.success) errs.push(b + ': ' + rb.error);
+      $('#cmpResults').innerHTML = '<div class="error">' + errs.map(esc).join('<br>') + '</div>';
+      return;
+    }
+    renderCompareResults($('#cmpResults'), ra.data, rb.data);
+  }
+
+  function renderCompareResults(el, A, B) {
+    const keys = ['prestige', 'level', 'kills', 'deaths', 'kdr', 'kadr', 'assists', 'highestStreak', 'damageDealt', 'damageRatio', 'lifetimeGold', 'gold', 'xp', 'playtime', 'renown', 'tierThrees', 'bountiesClaimed', 'contracts', 'gapples', 'gheads', 'soups', 'leftClicks', 'blocksBroken', 'wheatFarmed', 'bounty'];
+    const mode = state.displayMode;
+    const head = (p) =>
+      '<a class="cmp-head" href="#/players/' + encodeURIComponent(p.uuid) + '">' +
+        (mode === 'names' ? avatarHtml(p.uuid, 'sm', p.isDemo, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🏷' : '👤') + '</div>') +
+        '<div><div class="pc-name">' + (mode === 'names' ? mcText(p.formattedName)
+          : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8))) + '</div>' +
+        '<div class="pc-meta">' + mcText(p.formattedLevel) + ' · ' + fmtGold(p.gold) + '</div></div>' +
+      '</a>';
+    const rows = keys.map((key) => {
+      const va = Number(statValue(A, key) || 0), vb = Number(statValue(B, key) || 0);
+      const aw = va > vb, bw = vb > va;
+      return '<tr>' +
+        '<td class="cmp-val' + (aw ? ' win' : '') + '">' + esc(fmtStat(key, statValue(A, key))) + '</td>' +
+        '<td class="cmp-label">' + esc(STAT_LABELS[key] || key) + '</td>' +
+        '<td class="cmp-val' + (bw ? ' win' : '') + '">' + esc(fmtStat(key, statValue(B, key))) + '</td>' +
+      '</tr>';
+    }).join('');
+    el.innerHTML =
+      '<div class="cmp-heads">' + head(A) + '<span class="cmp-vs">VS</span>' + head(B) + '</div>' +
+      '<div class="table-wrap"><table class="lb cmp-table">' +
+        '<thead><tr><th style="text-align:right">' + (mode === 'names' ? esc(A.name) : (mode === 'tags' ? esc(tagFor(A.uuid)) : '██████')) + '</th><th style="text-align:center">Stat</th><th>' + (mode === 'names' ? esc(B.name) : (mode === 'tags' ? esc(tagFor(B.uuid)) : '██████')) + '</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+      '</table></div>';
+  }
+
+  /* ---------------- Leaderboard ---------------- */
+  async function renderLeaderboard(app, query) {
+    const scope = query.get('scope') === 'global' ? 'global' : 'local';
+    if (scope === 'local' && state.info && state.info.static) {
+      location.hash = '#/leaderboard?scope=global&stat=' + encodeURIComponent(query.get('stat') || 'kills');
+      return;
+    }
+    const statsList = scope === 'global' ? GLOBAL_LB_STATS : LB_STATS;
+    let stat = query.get('stat') || 'kills';
+    if (statsList.indexOf(stat) === -1) stat = 'kills';
+    const page = Math.max(1, parseInt(query.get('page') || '1', 10) || 1);
+    let perPage = parseInt(query.get('per_page') || '25', 10) || 25;
+    if ([25, 50, 100].indexOf(perPage) === -1) perPage = 25;
+    const scopeParam = (scope === 'global' ? 'scope=global&' : '') + (perPage !== 25 ? 'per_page=' + perPage + '&' : '');
+
+    const groupedOptions = (() => {
+      const used = new Set();
+      let html = '';
+      LB_GROUPS.forEach((g) => {
+        const items = g[1].filter((s) => statsList.indexOf(s) !== -1);
+        if (!items.length) return;
+        items.forEach((s) => used.add(s));
+        html += '<optgroup label="' + esc(g[0]) + '">' + items.map((s) =>
+          '<option value="' + s + '"' + (s === stat ? ' selected' : '') + '>' + esc(STAT_LABELS[s] || s) + '</option>').join('') + '</optgroup>';
+      });
+      const rest = statsList.filter((s) => !used.has(s));
+      if (rest.length) {
+        html += '<optgroup label="Other">' + rest.map((s) =>
+          '<option value="' + s + '"' + (s === stat ? ' selected' : '') + '>' + esc(STAT_LABELS[s] || s) + '</option>').join('') + '</optgroup>';
+      }
+      return html;
+    })();
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>Leaderboards</h2>' +
+        '<p class="muted small">' + (scope === 'global'
+          ? 'Top 100 global players from PitPanda\'s public leaderboard API — no key needed.'
+          : 'Computed from players cached on this server. Look up more players to fill them out, or switch to the global leaderboard.') + '</p>' +
+        '<div class="lb-controls">' +
+          '<div class="scope-toggle">' +
+            '<a class="btn ' + (scope === 'local' ? '' : 'ghost') + ' sm" data-help="Show the leaderboard built from players looked up on this server." href="#/leaderboard?' + (perPage !== 25 ? 'per_page=' + perPage + '&' : '') + 'stat=' + encodeURIComponent(stat) + '">Local cache</a>' +
+            '<a class="btn ' + (scope === 'global' ? '' : 'ghost') + ' sm" data-help="Show the global top 100 for this stat from PitPanda\'s public leaderboard API." href="#/leaderboard?scope=global&' + (perPage !== 25 ? 'per_page=' + perPage + '&' : '') + 'stat=' + encodeURIComponent(stat) + '">🌍 Global (PitPanda)</a>' +
+          '</div>' +
+          '<label class="muted small">Category &amp; stat:</label>' +
+          '<select id="lbStat" data-help="Choose a leaderboard category (Combat, Economy, Items & Resources, Activity & Misc) and the stat to rank by.">' + groupedOptions + '</select>' +
+          '<label class="muted small">Per page:</label>' +
+          '<select id="lbPerPage" data-help="How many rows to show per page: 25, 50 or 100.">' +
+            [25, 50, 100].map((n) => '<option value="' + n + '"' + (n === perPage ? ' selected' : '') + '>' + n + ' rows</option>').join('') +
+          '</select>' +
+          '<span id="lbCount" class="muted small"></span>' +
+        '</div>' +
+        '<div id="lbBody" class="spinner">Loading…</div>' +
+      '</div>';
+
+    $('#lbStat').onchange = (e) => {
+      location.hash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(e.target.value);
+    };
+    $('#lbPerPage').onchange = (e) => {
+      const pp = e.target.value;
+      location.hash = '#/leaderboard?' + (scope === 'global' ? 'scope=global&' : '') + (pp !== '25' ? 'per_page=' + pp + '&' : '') + 'stat=' + encodeURIComponent(stat) + '&page=1';
+    };
+
+    let res;
+    try {
+      res = await api('/api/leaderboard?stat=' + encodeURIComponent(stat) + '&page=' + page + '&per_page=' + perPage + (scope === 'global' ? '&scope=global' : ''));
+    } catch (err) {
+      $('#lbBody').innerHTML = '<div class="error">Could not load leaderboard: ' + esc(err) + '</div>';
+      return;
+    }
+    const body = $('#lbBody');
+    body.classList.remove('spinner');
+    if (!res.success) {
+      body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load leaderboard.') + '</div>';
+      return;
+    }
+    $('#lbCount').textContent = scope === 'global'
+      ? res.total + ' global players ranked'
+      : res.total + ' cached player' + (res.total === 1 ? '' : 's') + ' with this stat';
+    if (!res.rows.length) {
+      body.innerHTML = '<div class="empty">' + (scope === 'global' ? 'No global leaderboard for this stat.' : 'No cached players have this stat yet.') + '</div>';
+      return;
+    }
+    const startRank = (page - 1) * perPage + 1;
+    const rows = res.rows.map((r, i) =>
+      '<tr>' +
+        '<td class="rank">#' + (startRank + i) + '</td>' +
+        '<td>' + (state.displayMode === 'names'
+          ? '<a href="#/players/' + encodeURIComponent(r.uuid) + '">' + (scope === 'global' ? mcText(r.formattedName || r.name) : esc(r.name)) + '</a>'
+          : ownerLinkHtml(r.uuid, r.name, state.displayMode, false)) + '</td>' +
+        '<td class="val">' + esc(fmtStat(stat, r.value)) + '</td>' +
+      '</tr>').join('');
+    const totalPages = Math.max(1, Math.ceil(res.total / perPage));
+    const pager =
+      '<div class="pager">' +
+        '<button class="btn ghost sm" id="prevPage"' + (page <= 1 ? ' disabled' : '') + '>← Prev</button>' +
+        '<span class="muted small">Page ' + page + ' of ' + totalPages + '</span>' +
+        '<button class="btn ghost sm" id="nextPage"' + (page >= totalPages ? ' disabled' : '') + '>Next →</button>' +
+      '</div>';
+    body.innerHTML =
+      '<div class="table-wrap"><table class="lb">' +
+        '<thead><tr><th>Rank</th><th>Player</th><th class="val">' + esc(STAT_LABELS[stat] || stat) + '</th></tr></thead>' +
+        '<tbody>' + rows + '</tbody>' +
+      '</table></div>' + pager;
+    const prev = $('#prevPage'), next = $('#nextPage');
+    const baseHash = '#/leaderboard?' + scopeParam + 'stat=' + encodeURIComponent(stat) + '&page=';
+    if (prev) prev.onclick = () => { if (page > 1) location.hash = baseHash + (page - 1); };
+    if (next) next.onclick = () => { if (page < totalPages) location.hash = baseHash + (page + 1); };
+  }
+
+  /* ---------------- Item search ---------------- */
+  function itemCard(it) {
+    const key = 'n' + (it.nonce || it.uuid || '');
+    const mode = modeFor(key);
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const chips = (it.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + esc(roman(e.tier)) : '') + '</span>').join('');
+    const meta = [];
+    const loc = LOC_LABELS[it.location] || it.location || '';
+    if (loc) meta.push(esc(loc));
+    const nt = nonceText(it.nonce, mode);
+    if (nt) meta.push(nt);
+    return '<div class="item-card">' +
+      '<div class="ic-head">' +
+        '<div class="tex-box sm">' + itemImgHtml(it) + '</div>' +
+        '<div class="ic-name">' + mcText(it.name) + '</div>' +
+      '</div>' +
+      (chips ? '<div class="chips">' + chips + '</div>' : '') +
+      '<div class="ic-lore">' + lore + '</div>' +
+      '<div class="ic-foot">' +
+        '<span>' + ownerLinkHtml(it.uuid, it.player, mode, true) + '</span>' +
+        '<span>' + meta.join(' · ') + '</span>' +
+      '</div>' +
+      '<div class="ic-actions">' +
+        '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.key || itemKey(it)) + '" data-help="Open this item\'s history passport: first/last seen, ownership or state changes, and every player seen with it.">📜 Item history</a>' +
+        modeButtonHtml(key) +
+      '</div>' +
+    '</div>';
+  }
+
+  async function renderItems(app, query) {
+    const q = query.get('q') || '';
+    const itemType = query.get('type') || '';
+    const tier = query.get('tier') || '';
+    const typeOpts = [['', 'Any type'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants'], ['other', 'Other']];
+    const tierOpts = [['', 'Any tier'], ['1', 'Tier I+'], ['2', 'Tier II+'], ['3', 'Tier III']];
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>Mystic Item Search</h2>' +
+        '<p class="muted small">Search cached mystic items by enchant, item name, or owner. Only players who have been looked up on this server are indexed.</p>' +
+        '<form id="itemSearchForm" autocomplete="off">' +
+          '<div class="inline-form" style="margin-bottom:4px">' +
+            '<input id="itemSearchInput" placeholder="e.g. gamble, sweaty, perun, mystic sword" value="' + esc(q) + '">' +
+            '<button class="btn" type="submit">Search</button>' +
+          '</div>' +
+          '<div class="item-filters">' +
+            '<select id="itemType">' + typeOpts.map((o) =>
+              '<option value="' + o[0] + '"' + (o[0] === itemType ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+            '<select id="itemTier">' + tierOpts.map((o) =>
+              '<option value="' + o[0] + '"' + (o[0] === tier ? ' selected' : '') + '>' + o[1] + '</option>').join('') + '</select>' +
+          '</div>' +
+        '</form>' +
+        '<div id="itemResults" class="spinner">Loading…</div>' +
+      '</div>';
+
+    const apply = () => {
+      const v = $('#itemSearchInput').value.trim();
+      const t = $('#itemType').value;
+      const tr = $('#itemTier').value;
+      const params = new URLSearchParams();
+      if (v) params.set('q', v);
+      if (t) params.set('type', t);
+      if (tr) params.set('tier', tr);
+      const qs = params.toString();
+      location.hash = '#/items' + (qs ? '?' + qs : '');
+    };
+    $('#itemSearchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
+    $('#itemType').onchange = apply;
+    $('#itemTier').onchange = apply;
+
+    let res;
+    try {
+      res = await api('/api/items?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(itemType) + '&tier=' + encodeURIComponent(tier));
+    } catch (err) {
+      $('#itemResults').innerHTML = '<div class="error">Could not load items: ' + esc(err) + '</div>';
+      return;
+    }
+    const el = $('#itemResults');
+    el.classList.remove('spinner');
+    if (!res.success) { el.innerHTML = '<div class="error">' + esc(res.error || 'Failed to load items') + '</div>'; return; }
+    if (!res.items.length) {
+      el.innerHTML = '<div class="empty">No mystic items matched' + (q ? ' “' + esc(q) + '”' : '') +
+        '. Look up a player first, or try another search.</div>';
+      return;
+    }
+    el.innerHTML =
+      '<div class="muted small">' + res.count + ' item' + (res.count === 1 ? '' : 's') + (q ? ' matching “' + esc(q) + '”' : '') + '</div>' +
+      '<div class="item-grid">' + res.items.map(itemCard).join('') + '</div>';
+  }
+
+  /* ---------------- Item tracking ---------------- */
+  function eventBadge(type) {
+    const map = {
+      first_seen: ['First seen', 'ev-first'],
+      owner_change: ['Owner changed', 'ev-owner'],
+      state_change: ['Item changed', 'ev-state']
+    };
+    const m = map[type] || [type, ''];
+    return '<span class="ev-badge ' + m[1] + '">' + m[0] + '</span>';
+  }
+
+  function diffLore(prevState, state) {
+    const prev = (prevState && prevState.lore) || [];
+    const cur = (state && state.lore) || [];
+    return {
+      added: cur.filter((l) => prev.indexOf(l) === -1),
+      removed: prev.filter((l) => cur.indexOf(l) === -1)
+    };
+  }
+
+  function parseLoreInfo(state) {
+    const lore = (state && state.lore) || [];
+    const info = { name: (state && state.name) || '', lives: null, enchants: [], other: [] };
+    const seen = new Set();
+    lore.forEach((raw) => {
+      const plain = String(raw).replace(/\u00a7./g, '').trim();
+      if (!plain) return;
+      let m = plain.match(/^Lives:\s*(\d+)\s*\/\s*(\d+)/i);
+      if (m) { info.lives = m[1] + '/' + m[2]; return; }
+      m = plain.match(/^(.*?)\s+(III|II|IV|V|I)$/);
+      if (m) {
+        const nm = m[1].replace(/^RARE!\s*/i, '').replace(/!$/, '').trim();
+        const key = nm.toLowerCase();
+        if (key && !seen.has(key)) {
+          seen.add(key);
+          info.enchants.push({ name: nm, rare: /RARE!/.test(m[1]), tier: m[2] });
+        }
+        return;
+      }
+      if (/^(Tier:|Nonce:|As strong as|Kept on death|Requires )/i.test(plain)) info.other.push(plain);
+    });
+    return info;
+  }
+
+  const ROMAN_INDEX = { I: 1, II: 2, III: 3, IV: 4, V: 5 };
+
+  function parseLivesStr(s) {
+    const m = String(s || '').match(/^(\d+)\/(\d+)$/);
+    return m ? { cur: Number(m[1]), max: Number(m[2]) } : null;
+  }
+
+  function stateChangeHtml(prevState, state) {
+    const a = parseLoreInfo(prevState);
+    const b = parseLoreInfo(state);
+    const rows = [];
+    const notes = [];
+    if ((a.name || '') !== (b.name || '')) {
+      rows.push({ label: 'Item name', before: a.name || '—', after: b.name || '—' });
+      let n = '<span class="chg-badge">Name changed</span> ' + mcText(a.name) + ' → ' + mcText(b.name);
+      if (/malding/i.test(a.name) && !/malding/i.test(b.name)) {
+        n += ' — the “Malding” prefix only appears on Rage Pants with a tier III rage enchant, so it disappeared when the enchant changed.';
+      }
+      notes.push(n);
+    }
+    if ((a.lives || '') !== (b.lives || '')) {
+      rows.push({ label: 'Lives', before: a.lives || '—', after: b.lives || '—' });
+      const la = parseLivesStr(a.lives), lb = parseLivesStr(b.lives);
+      let n = '<span class="chg-badge">Lives changed</span> ';
+      if (la && lb) {
+        const dc = lb.cur - la.cur, dm = lb.max - la.max;
+        n += '<b>' + esc(a.lives) + '</b> → <b>' + esc(b.lives) + '</b> (current lives ' + (dc >= 0 ? '+' : '') + dc + ', max lives ' + (dm >= 0 ? '+' : '') + dm + '). ';
+        if (dc > 0) n += 'Lives go up when the item is repaired (e.g. with Chunk of Vile) or re-enchanted. ';
+        if (dc < 0) n += 'Lives go down by 1 each time you die while carrying the item. ';
+        if (dm !== 0) n += 'The maximum lives changed — that happens when the item is re-enchanted at the Mystic Well (Rage Pants can be re-rolled by sacrificing another pair of Rage Pants). ';
+      } else {
+        n += '<b>' + esc(a.lives || '—') + '</b> → <b>' + esc(b.lives || '—') + '</b>. ';
+      }
+      notes.push(n);
+    }
+    const mapA = new Map(a.enchants.map((e) => [e.name.toLowerCase(), e]));
+    const mapB = new Map(b.enchants.map((e) => [e.name.toLowerCase(), e]));
+    const names = Array.from(new Set(Array.from(mapA.keys()).concat(Array.from(mapB.keys()))));
+    names.forEach((k) => {
+      const ea = mapA.get(k), eb = mapB.get(k);
+      if (ea && eb) {
+        if (ea.tier !== eb.tier) {
+          const up = (ROMAN_INDEX[eb.tier] || 0) > (ROMAN_INDEX[ea.tier] || 0);
+          rows.push({ label: 'Enchant', before: (ea.rare ? 'RARE! ' : '') + ea.name + ' ' + ea.tier, after: (eb.rare ? 'RARE! ' : '') + eb.name + ' ' + eb.tier });
+          notes.push('<span class="chg-badge ' + (up ? 'ok' : 'warn') + '">Enchant ' + (up ? 'upgraded ↑' : 'downgraded ↓') + '</span> <b>' + esc(ea.name) + '</b> went ' + (up ? 'up' : 'down') + ' from tier ' + ea.tier + ' → ' + eb.tier + '.');
+        }
+      } else if (eb) {
+        rows.push({ label: 'Enchant added', before: '—', after: (eb.rare ? 'RARE! ' : '') + eb.name + ' ' + eb.tier, added: true });
+        notes.push('<span class="chg-badge ok">Enchant added</span> <b>' + esc((eb.rare ? 'RARE! ' : '') + eb.name + ' ' + eb.tier) + '</b> is now on the item.');
+      } else {
+        rows.push({ label: 'Enchant removed', before: (ea.rare ? 'RARE! ' : '') + ea.name + ' ' + ea.tier, after: '—', removed: true });
+        notes.push('<span class="chg-badge warn">Enchant removed</span> <b>' + esc((ea.rare ? 'RARE! ' : '') + ea.name + ' ' + ea.tier) + '</b> is no longer on the item. Enchants can disappear when an item is re-enchanted at the Mystic Well (Rage Pants can be re-rolled, which replaces their enchants).');
+      }
+    });
+    const setA = new Set(a.other), setB = new Set(b.other);
+    a.other.forEach((l) => { if (!setB.has(l)) { rows.push({ label: 'Removed', before: l, after: '—', removed: true }); notes.push('<span class="chg-badge warn">Removed</span> ' + esc(l)); } });
+    b.other.forEach((l) => { if (!setA.has(l)) { rows.push({ label: 'Added', before: '—', after: l, added: true }); notes.push('<span class="chg-badge ok">Added</span> ' + esc(l)); } });
+    if (!rows.length) return '';
+    const rowsHtml = rows.map((r) =>
+      '<div class="sbs-row">' +
+        '<div class="sbs-label">' + esc(r.label) + '</div>' +
+        '<div class="sbs-before' + (r.removed ? ' old' : '') + '">' + mcText(r.before) + '</div>' +
+        '<div class="sbs-arrow">→</div>' +
+        '<div class="sbs-after' + (r.added ? ' new' : '') + '">' + mcText(r.after) + '</div>' +
+      '</div>').join('');
+    return '<div class="sbs">' +
+      '<div class="sbs-item">' + mcText(b.name || a.name || 'Item') + ' — ' + rows.length + ' change' + (rows.length === 1 ? '' : 's') + '</div>' +
+      '<div class="sbs-sub">What changed (plain English):</div>' +
+      '<ul class="chg-list">' + notes.map((n) => '<li>' + n + '</li>').join('') + '</ul>' +
+      '<details class="sbs-table-wrap" open><summary>Before → After table</summary>' +
+        '<div class="sbs-row sbs-header"><div class="sbs-label"></div><div class="sbs-before">Before</div><div class="sbs-arrow"></div><div class="sbs-after">After</div></div>' +
+        rowsHtml +
+      '</details>' +
+      '<div class="muted small chg-help">ℹ️ <b>How to read this:</b> the tracker compares the item\'s lore from the previous lookup with now. Mystic items can be re-enchanted at the Mystic Well — for Rage Pants, sacrificing another pair of Rage Pants re-rolls the enchants and lives, so enchants can change tier, be removed or added, and max lives can change. Lives drop by 1 when you die with the item and go up when repaired (Chunk of Vile). The tracker only sees the before/after lore, not the exact action that caused it.</div>' +
+    '</div>';
+  }
+
+  function eventDesc(ev, mode) {
+    mode = mode || state.displayMode;
+    if (ev.event === 'first_seen') {
+      return 'First seen on ' + ownerLinkHtml(ev.uuid, ev.playerName, mode, false);
+    }
+    if (ev.event === 'owner_change') {
+      return ownerLinkHtml(ev.prevUuid, ev.prevPlayerName, mode, false) + ' → ' +
+        ownerLinkHtml(ev.uuid, ev.playerName, mode, false);
+    }
+    return ownerLinkHtml(ev.uuid, ev.playerName, mode, false) + ' modified it';
+  }
+
+  function trackingRow(ev) {
+    const key = 'n' + ev.nonce;
+    const mode = modeFor(key);
+    const st = ev.state || {};
+    const chips = (st.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    return '<div class="event-row">' +
+      '<div class="ev-main">' + eventBadge(ev.event) +
+        '<a class="ev-name" href="#/item/' + encodeURIComponent(ev.nonce) + '">' + mcText(st.name || 'Unknown item') + '</a>' +
+        '<span class="muted small">' + nonceText(ev.nonce, mode) + '</span>' +
+        modeButtonHtml(key) +
+      '</div>' +
+      '<div class="ev-desc">' + eventDesc(ev, mode) + (chips ? ' ' + chips : '') + '</div>' +
+      '<div class="ev-time muted small">' + fmtDate(ev.ts) + ' · ' + timeAgo(ev.ts) + ' ago</div>' +
+    '</div>';
+  }
+
+  async function renderTracking(app, query) {
+    const type = query.get('type') || '';
+    const filters = [['', 'All events'], ['owner_change', 'Ownership changes'], ['state_change', 'Item changes'], ['first_seen', 'First seen']];
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🔎 Item Tracking</h2>' +
+        '<p class="muted small">Every mystic item with a nonce is tracked as players are looked up: first sightings, ownership changes, and item modifications. Click an item to open its passport.</p>' +
+        '<div class="lb-controls">' + filters.map((f) =>
+          '<a class="btn ' + (f[0] === type ? '' : 'ghost') + ' sm" href="#/tracking' + (f[0] ? '?type=' + f[0] : '') + '">' + f[1] + '</a>').join('') + '</div>' +
+        '<div id="trackBody" class="spinner">Loading…</div>' +
+      '</div>';
+    let res;
+    try {
+      res = await api('/api/tracking?type=' + encodeURIComponent(type) + '&limit=100');
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#trackBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error) + '</div>'; return; }
+    if (!res.events.length) { body.innerHTML = '<div class="empty">No events recorded yet. Look up some players first.</div>'; return; }
+    body.innerHTML = '<div class="event-list">' + res.events.map(trackingRow).join('') + '</div>';
+  }
+
+  async function renderItemPassport(app, nonce) {
+    app.innerHTML = '<div class="spinner">Loading item history…</div>';
+    let res;
+    try {
+      res = await api('/api/item/' + encodeURIComponent(nonce));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    if (!res.success) {
+      app.innerHTML =
+        '<div class="card narrow"><h2>Item History</h2>' +
+          '<div class="error">' + esc(res.error || 'Not found') + '</div>' +
+          '<p><a href="#/tracking">← Item tracking</a></p>' +
+        '</div>';
+      return;
+    }
+    const cur = res.current;
+    const st = cur.state || {};
+    const isPlain = res.kind === 'plain' || String(res.nonce || '').startsWith('p:');
+    const mode = modeFor('n' + res.nonce);
+    const chips = (st.enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+    const loreHtml = (st.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    const holders = res.holders || [];
+    const multi = holders.length > 1;
+    const events = res.events.slice().reverse();
+    const timeline = events.map((ev) => {
+      const s = ev.state || {};
+      const body = eventDesc(ev, mode);
+      let diff = '';
+      if (ev.event === 'state_change' && ev.prevState) {
+        diff += stateChangeHtml(ev.prevState, s);
+      }
+      if (ev.prevState) {
+        const d = diffLore(ev.prevState, s);
+        if (d.added.length || d.removed.length) {
+          diff += '<details class="ev-details"><summary>Show full lore diff (before → after)</summary><div class="ev-diff">' +
+            d.removed.map((l) => '<div class="diff-del">− ' + mcText(l) + '</div>').join('') +
+            d.added.map((l) => '<div class="diff-add">+ ' + mcText(l) + '</div>').join('') +
+          '</div></details>';
+        }
+      }
+      return '<div class="timeline-item">' +
+        '<div class="timeline-dot' + (ev.event === 'owner_change' ? ' owner' : '') + '"></div>' +
+        '<div class="timeline-head">' + eventBadge(ev.event) + '<span>' + body + '</span>' +
+          '<span class="muted small">' + fmtDate(ev.ts) + ' · last seen ' + timeAgo(ev.lastSeenTs) + ' ago</span>' +
+        '</div>' + diff +
+      '</div>';
+    }).join('');
+
+    app.innerHTML =
+      '<div class="layout">' +
+        '<aside class="side">' +
+          '<div class="card">' +
+            '<h3>Item Passport</h3>' +
+            '<div class="modal-item-name">' + mcText(st.name || 'Unknown item') + '</div>' +
+            (chips ? '<div class="chips">' + chips + '</div>' : '') +
+            '<div class="modal-lore">' + loreHtml + '</div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Item key' : 'Nonce') + '</span><b>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(res.nonce) + '</code>') + '</b></div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Latest seen on' : 'Current holder') + '</span><b>' + (cur.uuid ? ownerLinkHtml(cur.uuid, cur.playerName, mode, true) : '—') + '</b></div>' +
+            '<div style="margin-top:8px">' + modeButtonHtml('n' + res.nonce) + '</div>' +
+            '<div class="kv"><span>First seen</span><b>' + fmtDate(res.firstSeen) + ' (' + timeAgo(res.firstSeen) + ' ago)</b></div>' +
+            '<div class="kv"><span>Last seen</span><b>' + timeAgo(res.lastSeen) + ' ago</b></div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Players seen with it' : 'Owners tracked') + '</span><b>' + res.owners.length + '</b></div>' +
+          '</div>' +
+          '<div class="card">' +
+            '<h3>' + (isPlain ? 'Seen in inventories of' : 'Known Owners') + '</h3>' +
+            '<ol class="owner-chain">' + res.owners.map((o, i) => {
+              const tags = [];
+              if (i === 0) tags.push('first seen');
+              if (o.current) tags.push('latest / current');
+              const when = [];
+              if (o.firstSeen) when.push('first ' + timeAgo(o.firstSeen) + ' ago');
+              if (o.lastSeen) when.push('last ' + timeAgo(o.lastSeen) + ' ago');
+              if (o.events) when.push(o.events + ' event' + (o.events === 1 ? '' : 's'));
+              return '<li class="owner-step' + (o.current ? ' current' : '') + '">' +
+                (mode === 'names' ? '<a href="#/players/' + encodeURIComponent(o.uuid) + '">' + esc(o.name) + '</a>' : playerNameHtml(o.uuid, o.name, mode)) +
+                (tags.length ? ' <span class="chip">' + esc(tags.join(' · ')) + '</span>' : '') +
+                '<div class="muted small">' + esc(when.join(' · ')) + '</div>' +
+              '</li>';
+            }).join('') + '</ol>' +
+            '<div class="muted small" style="margin-top:6px">Order = first seen → latest. Click a name to open their profile.</div>' +
+            (isPlain
+              ? (holders.length > 1
+                ? '<div class="info-box">ℹ️ <b>Regular item — this is normal.</b> ' + esc(st.name || 'This item') + ' has been seen in the inventories of ' + holders.length +
+                  ' cached players (' + holders.map((h) => ownerLinkHtml(h.uuid, h.name, mode, false)).join(', ') + '). Any number of players can own the same regular item, so this is not a duplicate or a scam — they simply all have one.' +
+                  ' <span class="muted">"Cached players" = players whose data has been looked up on this server.</span></div>'
+                : '<div class="info-box">ℹ️ <b>Regular item.</b> It has no unique nonce, so it is tracked by item type + name. <span class="muted">"Cached players" = players whose data has been looked up on this server.</span></div>')
+              : (multi ? '<div class="warn-box">⚠ <b>Same nonce seen on ' + holders.length + ' players.</b> A mystic nonce is a unique item ID, so the same nonce appearing in two cached players\' inventories is unusual: ' +
+                  holders.map((h) => ownerLinkHtml(h.uuid, h.name, mode, false)).join(', ') +
+                  '. One may be holding a copy (duped/stale cache), or the item changed hands between lookups. Check carefully. <span class="muted">"Cached players" = players whose data has been looked up on this server.</span></div>' : '')) +
+            '<div class="muted small" style="margin-top:10px">' + (isPlain
+              ? 'This is a regular (non-mystic) item, so it has no unique nonce. Its history is tracked by item type + name for each cached player: when it was first/last seen, in which inventory slot, and any count or lore changes. The same item type can exist in many players\' inventories at once.'
+              : 'Ownership changes are detected when the item is seen in another player\'s inventory between lookups. The Hypixel API does not expose trade logs, so exact trade contents cannot be recovered automatically — treat this as evidence, not proof.') + '</div>' +
+          '</div>' +
+        '</aside>' +
+        '<main class="main">' +
+          '<div class="card">' +
+            '<h2>📜 History Timeline</h2>' +
+            '<div class="timeline">' + timeline + '</div>' +
+          '</div>' +
+        '</main>' +
+      '</div>';
+  }
+
+  /* ---------------- Similar items (exact enchant match) ---------------- */
+  function enchantChips(enchants) {
+    return (enchants || []).map((e) =>
+      '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
+  }
+
+  function similarCard(it) {
+    const key = 'n' + (it.nonce || it.uuid || '');
+    const mode = modeFor(key);
+    const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
+    let chips = enchantChips(it.enchants);
+    if (it.tokens !== undefined && it.tokens !== null) chips += '<span class="chip" data-help="Tokens = the total enchant tiers on an item (sum of every enchant tier). Max 8 on a normal Tier III item.">' + esc(it.tokens) + ' tokens</span>';
+    if (it.enchCount !== undefined && it.enchCount !== null) chips += '<span class="chip">' + esc(it.enchCount) + ' enchants</span>';
+    if (it.rare) chips += '<span class="chip warn">RARE!</span>';
+    const when = it.source === 'pitpanda'
+      ? (it.lastSeen ? 'Last seen ' + timeAgo(it.lastSeen) + ' ago' : '')
+      : (it.updatedAt ? 'Cached ' + timeAgo(it.updatedAt) + ' ago' : '');
+    const loc = it.location ? esc(LOC_LABELS[it.location] || it.location) : '';
+    const metaBits = [];
+    if (loc) metaBits.push(loc);
+    const nt = nonceText(it.nonce, mode);
+    if (nt) metaBits.push(nt);
+    if (when) metaBits.push(when);
+    return '<div class="item-card">' +
+      '<div class="ic-head"><div class="tex-box sm">' + itemImgHtml(it) + '</div>' +
+      '<div class="ic-name">' + mcText(it.name) + '</div></div>' +
+      (chips ? '<div class="chips">' + chips + '</div>' : '') +
+      '<div class="ic-lore">' + lore + '</div>' +
+      '<div class="ic-foot">' +
+        '<span>' + ownerLinkHtml(it.uuid, it.player, mode, true) + '</span>' +
+        '<span>' + metaBits.join(' · ') + '</span>' +
+      '</div>' +
+      '<div class="ic-actions">' +
+        '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.key || itemKey(it)) + '" data-help="Open this item\'s history passport: first/last seen, ownership or state changes, and every player seen with it.">📜 Item history</a>' +
+        modeButtonHtml(key) +
+      '</div>' +
+    '</div>';
+  }
+
+  async function renderSimilar(app, query) {
+    const e = query.get('e') || '';
+    const nonce = query.get('nonce') || '';
+    const parsed = e.split(',').map((s) => s.trim()).filter(Boolean).map((s) => {
+      const i = s.lastIndexOf(':');
+      return i > 0 ? { key: s.slice(0, i), tier: Number(s.slice(i + 1)) } : null;
+    }).filter(Boolean);
+    if (!parsed.length) {
+      app.innerHTML = '<div class="card narrow"><h2>Similar items</h2><div class="empty">No enchants given.</div></div>';
+      return;
+    }
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🔍 Similar Items</h2>' +
+        '<p class="muted small">Items are considered similar only when they have the <b>exact same enchantments and tiers</b>.</p>' +
+        '<div class="chips big">' + parsed.map((x) => '<span class="chip">' + esc(x.key.replace(/_/g, ' ')) + ' ' + roman(x.tier) + '</span>').join('') + '</div>' +
+        '<div id="simBody" class="spinner">Searching local cache and PitPanda\'s global item database…</div>' +
+      '</div>';
+    let res;
+    try {
+      res = await api('/api/similar?e=' + encodeURIComponent(e) + '&nonce=' + encodeURIComponent(nonce));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#simBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error || 'Search failed') + '</div>'; return; }
+    const section = (title, note, items) => {
+      if (!items || !items.length) return '';
+      return '<div class="sim-section"><h3>' + esc(title) + ' <span class="muted small">(' + items.length + ')</span></h3>' +
+        (note ? '<p class="muted small">' + note + '</p>' : '') +
+        '<div class="item-grid">' + items.map(similarCard).join('') + '</div></div>';
+    };
+    let html = '';
+    html += section('Exact matches in your local cache', 'Items seen in players you have looked up on this server.', res.local);
+    html += section('Exact matches from PitPanda\'s global item database',
+      'Owners from PitPanda\'s public mystic index (query: <code>' + esc(res.query) + '</code>).', res.external);
+    if (res.externalError) html += '<div class="error">PitPanda global search failed: ' + esc(res.externalError) + '</div>';
+    html += section('Close matches in your local cache', 'Same enchant keys, different tiers.', res.close);
+    if (!res.local.length && !res.external.length && !res.close.length) {
+      html += '<div class="empty">No items with these exact enchantments were found in the local cache or PitPanda\'s global database.</div>';
+    }
+    body.innerHTML = html;
+  }
+
+  /* ---------------- Global search page ---------------- */
+  async function renderSearch(app, query) {
+    const q = query.get('q') || '';
+    const player = query.get('player') || '';
+    const tier = query.get('tier') || '';
+    const minEnch = query.get('min_ench') || '';
+    const maxEnch = query.get('max_ench') || '';
+    const type = query.get('type') || '';
+    const rare = query.get('rare') || '';
+    const minTokens = query.get('min_tokens') || '';
+    const maxTokens = query.get('max_tokens') || '';
+
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (player) params.set('player', player);
+    if (tier) params.set('tier', tier);
+    if (minEnch) params.set('min_ench', minEnch);
+    if (maxEnch) params.set('max_ench', maxEnch);
+    if (type) params.set('type', type);
+    if (rare) params.set('rare', '1');
+    if (minTokens) params.set('min_tokens', minTokens);
+    if (maxTokens) params.set('max_tokens', maxTokens);
+    const qs = params.toString();
+
+    const selHtml = (id, opts, val) => '<select id="' + id + '">' + opts.map((o) =>
+      '<option value="' + o[0] + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>';
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🔎 Global Search</h2>' +
+        '<p class="muted small">Search everything at once: players, every item in cached inventories (mystics and regular items like bread), enchantments (try <code>exe</code>, <code>tier 3 exe</code>, <code>sweaty</code>), leaderboards and pages.</p>' +
+        '<form id="gsearchForm" class="inline-form" autocomplete="off">' +
+          '<input id="gsearchInput" placeholder="Search anything — player, item, enchant (e.g. tier 3 exe)…" value="' + esc(q) + '">' +
+          '<button class="btn" type="submit" data-help="Run the global search with the current query and filters.">Search</button>' +
+        '</form>' +
+        '<div class="filter-grid">' +
+          '<label class="filter-field">Player (optional)<input id="gsPlayer" type="text" value="' + esc(player) + '" placeholder="only this player"></label>' +
+          '<label class="filter-field">Enchant tier' + selHtml('gsTier', [['', 'Any tier'], ['1', 'Tier I'], ['2', 'Tier II'], ['3', 'Tier III']], tier) + '</label>' +
+          '<label class="filter-field">Enchants (min)' + selHtml('gsMinEnch', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+'], ['5', '5+']], minEnch) + '</label>' +
+          '<label class="filter-field">Enchants (max)' + selHtml('gsMaxEnch', [['', 'Any'], ['1', '1'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6']], maxEnch) + '</label>' +
+          '<label class="filter-field">Tokens (min) <span class="muted small" data-help="Tokens = total enchant tiers on an item (sum of every enchant tier). Max 8 on a normal Tier III item; gemmed items show a green ♦.">?</span>' + selHtml('gsMinTokens', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+'], ['5', '5+'], ['6', '6+'], ['7', '7+'], ['8', '8+']], minTokens) + '</label>' +
+          '<label class="filter-field">Tokens (max)' + selHtml('gsMaxTokens', [['', 'Any'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6'], ['7', '7'], ['8', '8']], maxTokens) + '</label>' +
+          '<label class="filter-field">Item type' + selHtml('gsType', [['', 'Any type'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants'], ['other', 'Other']], type) + '</label>' +
+          '<label class="filter-field">Rare enchants' + selHtml('gsRare', [['', 'Any'], ['1', 'Rare only']], rare) + '</label>' +
+        '</div>' +
+        '<div class="tool-actions" style="margin-top:10px">' +
+          '<button class="btn" id="gsApply" data-help="Apply the query and all filters.">Apply filters</button>' +
+          '<button class="btn ghost sm" id="gsClear" data-help="Clear the search text and all filters.">Clear</button>' +
+          (q ? '<a class="btn ghost sm" id="gsLookup" href="#/players/' + encodeURIComponent(q) + '" data-help="Open the full player profile for the typed name or UUID.">👤 Look up player “' + esc(q) + '”</a>' : '') +
+        '</div>' +
+        '<div id="gsBody" class="spinner">Searching…</div>' +
+      '</div>';
+
+    const apply = () => {
+      const p = new URLSearchParams();
+      const v = $('#gsearchInput').value.trim();
+      if (v) p.set('q', v);
+      if ($('#gsPlayer').value.trim()) p.set('player', $('#gsPlayer').value.trim());
+      if ($('#gsTier').value) p.set('tier', $('#gsTier').value);
+      if ($('#gsMinEnch').value) p.set('min_ench', $('#gsMinEnch').value);
+      if ($('#gsMaxEnch').value) p.set('max_ench', $('#gsMaxEnch').value);
+      if ($('#gsMinTokens').value) p.set('min_tokens', $('#gsMinTokens').value);
+      if ($('#gsMaxTokens').value) p.set('max_tokens', $('#gsMaxTokens').value);
+      if ($('#gsType').value) p.set('type', $('#gsType').value);
+      if ($('#gsRare').value) p.set('rare', '1');
+      const s = p.toString();
+      location.hash = '#/search' + (s ? '?' + s : '');
+    };
+    $('#gsearchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
+    $('#gsApply').onclick = apply;
+    $('#gsClear').onclick = () => { location.hash = '#/search'; };
+    ['gsPlayer', 'gsTier', 'gsMinEnch', 'gsMaxEnch', 'gsMinTokens', 'gsMaxTokens', 'gsType', 'gsRare'].forEach((id) => {
+      const el = $('#' + id);
+      if (el) el.onchange = apply;
+    });
+
+    let res;
+    try {
+      res = await api('/api/search/global?' + qs);
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#gsBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error || 'Search failed') + '</div>'; return; }
+    let html = '';
+    const parsed = res.parsed || {};
+    const chips = [];
+    if (parsed.tier) chips.push('<span class="chip">Tier ' + roman(parsed.tier) + '</span>');
+    (parsed.enchants || []).forEach((e) => chips.push('<span class="chip">Enchant: ' + esc(e.name) + (e.rare ? ' (RARE!)' : '') + '</span>'));
+    (parsed.text || []).forEach((t) => chips.push('<span class="chip">Text: ' + esc(t) + '</span>'));
+    if (parsed.player) chips.push('<span class="chip">Player: ' + esc(parsed.player) + '</span>');
+    if (parsed.rare) chips.push('<span class="chip">Rare enchants only</span>');
+    if (parsed.minTokens) chips.push('<span class="chip">' + parsed.minTokens + '+ tokens</span>');
+    if (parsed.minEnch) chips.push('<span class="chip">' + parsed.minEnch + '+ enchants</span>');
+    if (chips.length) html += '<div class="chips big" style="margin:10px 0">' + chips.join('') + '</div>';
+
+    if ((res.players || []).length) {
+      html += '<div class="sim-section"><h3>Players matching “' + esc(q) + '”</h3><div class="player-grid">' + res.players.map(playerCard).join('') + '</div></div>';
+    }
+    if ((res.enchantSuggestions || []).length) {
+      html += '<div class="sim-section"><h3>Enchantments matching</h3><div class="chips big">' + res.enchantSuggestions.map((e) =>
+        '<a class="chip" style="text-decoration:none" href="#/search?q=' + encodeURIComponent(e.name) + (parsed.tier ? '&tier=' + parsed.tier : '') + '">' + esc(e.name) + (e.rare ? ' · RARE!' : '') + '</a>').join('') + '</div></div>';
+    }
+    if ((res.stats || []).length) {
+      html += '<div class="sim-section"><h3>Leaderboards matching</h3><div class="chips big">' + res.stats.map((s) =>
+        '<a class="chip" style="text-decoration:none" href="#/leaderboard?stat=' + encodeURIComponent(s.key) + '">' + esc(s.label) + '</a>').join('') + '</div></div>';
+    }
+    html += '<div class="sim-section"><h3>Items matching <span class="muted small">(' + res.itemCount + ' found' + (res.itemCount > res.items.length ? ', showing ' + res.items.length : '') + ')</span></h3>';
+    if ((res.items || []).length) {
+      html += '<div class="item-grid">' + res.items.map(similarCard).join('') + '</div>';
+    } else {
+      html += '<div class="empty">No items matched. Try a different word, remove filters, or look up more players so their inventories are indexed.</div>';
+    }
+    html += '</div>';
+    if ((res.pages || []).length) {
+      html += '<div class="sim-section"><h3>Pages &amp; tools</h3><div class="tool-grid">' + res.pages.map((p) =>
+        '<div class="tool-card"><div class="tool-name">' + esc(p.title) + '</div><div class="tool-desc">' + esc(p.desc) + '</div><div class="tool-actions"><a class="btn ghost sm" href="' + p.href + '" data-help="Open ' + esc(p.title) + '.">Open ↗</a></div></div>').join('') + '</div></div>';
+    }
+    if (!chips.length && !res.players.length && !res.items.length && !res.pages.length) {
+      html = '<div class="empty">Type something above to search players, items, enchants, leaderboards and pages.</div>';
+    }
+    body.innerHTML = html;
+  }
+
+  /* ---------------- Enchant guide ---------------- */
+  const ENCHANT_POOL_TYPES = {
+    sword: ['sword', 'any'], bow: ['bow', 'any'], pants: ['pants', 'any'],
+    dark: ['dark'], sewer: ['sewer'], aqua: ['aqua'],
+    helmet: ['helmet'], chestplate: ['chestplate'], boots: ['boots'], any: ['any']
+  };
+
+  function enchantPoolForItem(it) {
+    it = it || {};
+    const id = Number((it.id !== undefined && it.id !== null) ? it.id : it.itemId) || 0;
+    const nm = stripMcText(it.name || '');
+    if (id === 261) return 'bow';
+    if ([276, 267, 272, 268, 283].indexOf(id) !== -1) return 'sword';
+    if (id === 300) {
+      if (nm.indexOf('dark') !== -1) return 'dark';
+      if (nm.indexOf('sewer') !== -1) return 'sewer';
+      if (nm.indexOf('aqua') !== -1) return 'aqua';
+      return 'pants';
+    }
+    if (id === 310 || id === 306) return 'helmet';
+    if (id === 311 || id === 307) return 'chestplate';
+    if (id === 313 || id === 309) return 'boots';
+    return 'any';
+  }
+
+  function itemTierInfo(it) {
+    const nm = stripMcText(it && it.name || '');
+    const m = nm.match(/tier\s+(iii|ii|i)\b/i);
+    if (m) return { tier: ROMAN_INDEX[m[1].toUpperCase()] || 0, label: m[1].toUpperCase() };
+    const ench = (it && it.enchants) || [];
+    if (!ench.length) return { tier: 0, label: 'Fresh (not enchanted)' };
+    const maxTier = Math.max.apply(null, ench.map((e) => Number(e.tier) || 0));
+    const t = Math.min(3, maxTier || 1);
+    return { tier: t, label: 'Tier ' + roman(t) };
+  }
+
+  function tokensOf(it) {
+    return ((it && it.enchants) || []).reduce((sum, e) => sum + (Number(e.tier) || 0), 0);
+  }
+
+  async function loadEnchantData() {
+    if (state.enchantData) return state.enchantData;
+    try {
+      state.enchantData = await api('/api/enchants');
+    } catch (err) {
+      state.enchantData = { success: false, error: String(err) };
+    }
+    return state.enchantData;
+  }
+
+  async function renderEnchants(app, query) {
+    const q = (query.get('q') || '').trim();
+    const pool = query.get('type') || '';
+    const rare = query.get('rare') || '';
+    const itemName = query.get('item') || '';
+    app.innerHTML = '<div class="spinner">Loading enchant guide…</div>';
+    const data = await loadEnchantData();
+    if (!data || !data.success) {
+      app.innerHTML = '<div class="card narrow"><h2>Enchant Guide</h2><div class="error">' + esc((data && data.error) || 'Could not load enchant data') + '</div></div>';
+      return;
+    }
+    const mech = data.mechanics || {};
+    const allowed = pool ? (ENCHANT_POOL_TYPES[pool] || [pool]) : null;
+    const ql = q.toLowerCase();
+    const list = data.enchants.filter((e) => {
+      if (allowed && allowed.indexOf(e.type) === -1) return false;
+      if (rare === '1' && !e.rare) return false;
+      if (!ql) return true;
+      const hay = (e.name + ' ' + e.type + ' ' + (e.classes || []).join(' ') + ' ' + (e.slang || []).join(' ') + ' ' + e.tiers.map((t) => t.lines.join(' ')).join(' ')).toLowerCase();
+      return ql.split(/\s+/).every((tok) => hay.indexOf(tok) !== -1);
+    });
+
+    const typeOpts = [['', 'All item types'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants (standard / rage)'], ['dark', 'Dark Pants'], ['sewer', 'Sewer Pants'], ['aqua', 'Aqua Pants'], ['any', 'Universal (any item)'], ['helmet', 'Golden Helmet'], ['chestplate', 'Archangel Chestplate'], ['boots', 'Armageddon Boots']];
+    const poolLabel = { sword: 'Sword', bow: 'Bow', pants: 'Pants', dark: 'Dark Pants', sewer: 'Sewer Pants', aqua: 'Aqua Pants', any: 'Universal', helmet: 'Golden Helmet', chestplate: 'Archangel Chestplate', boots: 'Armageddon Boots' };
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>✨ Enchant Guide</h2>' +
+        '<p class="muted small">Every Pit enchant with what each tier does, how enchanting works (tokens, Mystic Well costs, gemming), and the possible enchants for every item type. Click any item in an inventory and choose “✨ Possible enchants” to jump here filtered to that item.</p>' +
+        (itemName ? '<div class="notice">Showing the possible enchants for <b>' + esc(itemName) + '</b>' + (pool ? ' — pool: <b>' + esc(poolLabel[pool] || pool) + '</b>' : '') + '. The pool shows every enchant that can roll on this item type; exact rolls are random.</div>' : '') +
+        '<form id="enchForm" class="inline-form" autocomplete="off">' +
+          '<input id="enchInput" placeholder="Search enchants (e.g. exe, perun, sweaty, rage, gold)…" value="' + esc(q) + '">' +
+          '<select id="enchType" data-help="Filter enchants to one item type / pool.">' + typeOpts.map((o) => '<option value="' + o[0] + '"' + (o[0] === pool ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>' +
+          '<select id="enchRare" data-help="Show only RARE! enchants or all enchants."><option value=""' + (rare !== '1' ? ' selected' : '') + '>All rarities</option><option value="1"' + (rare === '1' ? ' selected' : '') + '>RARE! only</option></select>' +
+          '<button class="btn" type="submit" data-help="Search the enchant guide.">Search</button>' +
+        '</form>' +
+        '<div class="sim-section"><h3>How enchanting works</h3>' +
+          '<div class="price-grid">' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🪙 Tokens</span></div><div class="muted small">' + esc(mech.tokens || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🔥 Mystic Well</span></div><div class="muted small">' + esc(mech.well || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">💎 Gemming</span></div><div class="muted small">' + esc(mech.gem || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">⭐ RARE! &amp; prefixes</span></div><div class="muted small">' + esc(mech.rare || '') + '</div></div>' +
+            '<div class="price-card"><div class="price-head"><span class="price-name">🔁 Re-enchanting</span></div><div class="muted small">' + esc(mech.reroll || '') + '</div></div>' +
+          '</div>' +
+          '<div class="price-grid" style="margin-top:10px">' +
+            Object.keys(mech.pools || {}).map((k) => '<div class="price-card"><div class="price-head"><span class="price-name">' + esc(poolLabel[k] || k) + '</span></div><div class="muted small">' + esc(mech.pools[k]) + '</div></div>').join('') +
+          '</div>' +
+        '</div>' +
+        '<div class="sim-section"><h3>Enchantments <span class="muted small">(' + list.length + ' shown · ' + data.count + ' total)</span></h3>' +
+          (list.length
+            ? '<div class="item-grid">' + list.map((e) =>
+                '<div class="item-card enchant-card">' +
+                  '<div class="ic-name">' + mcText((e.rare ? '§dRARE! ' : '') + '§9' + e.name) + '</div>' +
+                  '<div class="chips"><span class="chip">' + esc(poolLabel[e.type] || e.type) + '</span>' +
+                    (e.classes || []).map((c) => '<span class="chip">' + esc(c) + '</span>').join('') +
+                    (e.slang || []).map((s) => '<span class="chip warn">slang: ' + esc(s) + '</span>').join('') +
+                    '<span class="chip">max tier ' + roman(e.maxTier) + '</span></div>' +
+                  '<div class="ic-lore">' + (e.tiers || []).map((t) =>
+                    '<div class="ench-tier"><span class="ench-tier-badge">' + roman(t.tier) + '</span> ' + t.lines.map((l) => mcText(l)).join('<br>') + '</div>').join('') +
+                  '</div>' +
+                '</div>').join('') + '</div>'
+            : '<div class="empty">No enchants matched those filters.</div>') +
+        '</div>' +
+      '</div>';
+
+    const apply = () => {
+      const p = new URLSearchParams();
+      const v = $('#enchInput').value.trim();
+      if (v) p.set('q', v);
+      if ($('#enchType').value) p.set('type', $('#enchType').value);
+      if ($('#enchRare').value) p.set('rare', '1');
+      const s = p.toString();
+      location.hash = '#/enchants' + (s ? '?' + s : '');
+    };
+    $('#enchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
+    $('#enchType').onchange = apply;
+    $('#enchRare').onchange = apply;
+  }
+
+  /* ---------------- Price check & Pit slang ---------------- */
+  async function renderPrices(app, query) {
+    const q = query.get('q') || '';
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>💰 Price Check &amp; Pit Slang</h2>' +
+        '<p class="muted small">Community price estimates for Pit items, pure currency and mystic enchants — every price shows its <b>source</b>, the <b>date</b> it was published/updated, and a direct link so you can verify it yourself. Search an item, enchant or slang term (e.g. <code>vile</code>, <code>fresh</code>, <code>exe 3</code>, <code>ghelm</code>, <code>water</code>, <code>pure</code>).</p>' +
+        '<div class="notice" style="margin-bottom:12px">⚠️ <b>IRL trading warning:</b> “water” means real money. Buying or selling Pit items for real money is <b>against Hypixel rules and can get you banned</b>, and it is a common source of Pit scams. This tool only aggregates publicly posted community price guides so you can check values before trading in-game. Never send money or items first to someone you don\'t trust.</div>' +
+        '<form id="priceForm" class="inline-form" autocomplete="off">' +
+          '<input id="priceInput" placeholder="Item, enchant or slang (e.g. exe 3, ghelm, pure, water)…" value="' + esc(q) + '">' +
+          '<button class="btn" type="submit" data-help="Search price entries, the slang glossary and recent PitPal listings.">Check prices</button>' +
+        '</form>' +
+        '<div id="priceBody" class="spinner">Loading price data…</div>' +
+      '</div>';
+    $('#priceForm').onsubmit = (e) => {
+      e.preventDefault();
+      const v = $('#priceInput').value.trim();
+      location.hash = '#/prices' + (v ? '?q=' + encodeURIComponent(v) : '');
+    };
+    let res;
+    try {
+      res = await api('/api/prices?q=' + encodeURIComponent(q));
+    } catch (err) {
+      res = { success: false, error: String(err) };
+    }
+    const body = $('#priceBody');
+    body.classList.remove('spinner');
+    if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load prices') + '</div>'; return; }
+    let html = '';
+    html += '<div class="sim-section"><h3>Price entries <span class="muted small">(' + res.itemCount + ' items · ' + res.quoteCount + ' quotes cross-referenced from ' + res.sources.length + ' sources)</span></h3>' +
+      '<p class="muted small">Every quote for an item is grouped in one card — newest first, with who said it, the source, the date and a link. The newest quote is tagged “latest”.</p>';
+    if (res.items.length) {
+      html += '<div class="price-grid">' + res.items.map((e) =>
+        '<div class="price-card price-item">' +
+          '<div class="price-head"><span class="price-name">' + esc(e.name) + '</span><span class="chip">' + esc(e.category) + '</span><span class="chip">' + e.quoteCount + ' quote' + (e.quoteCount === 1 ? '' : 's') + '</span></div>' +
+          ((e.aliases || []).length ? '<div class="price-aliases muted small">Also called: ' + esc(e.aliases.join(', ')) + '</div>' : '') +
+          '<div class="quote-list">' + e.quotes.map((qt) =>
+            '<div class="quote' + (qt.latest ? ' latest' : '') + '">' +
+              '<div class="quote-price">' + esc(qt.price) + (qt.latest ? ' <span class="chip">latest</span>' : '') + '</div>' +
+              '<div class="quote-meta muted small">🗣 ' + esc(qt.speaker || qt.source) + (qt.speaker ? ' · ' + esc(qt.source) : '') + ' · <b>' + esc(qt.date) + '</b></div>' +
+              (qt.note ? '<div class="muted small">' + esc(qt.note) + '</div>' : '') +
+              '<div class="tool-actions"><a class="btn ghost sm" href="' + qt.url + '" target="_blank" rel="noopener" data-help="Open this quote\'s source in a new tab to verify the price and date yourself.">Open source ↗</a></div>' +
+            '</div>').join('') + '</div>' +
+        '</div>').join('') + '</div>';
+    } else {
+      html += '<div class="empty">No price entries matched “' + esc(q) + '”. Try a broader term or browse the glossary below.</div>';
+    }
+    html += '</div>';
+
+    if ((res.currencies || []).length) {
+      html += '<div class="sim-section"><h3>💱 Currency comparison — what everything is worth compared to each other</h3>' +
+        '<p class="muted small">Approximate community values cross-referenced from the sources below. Ranges vary by buyer/seller and over time — treat them as guides, not fixed prices. Derived values (noted in the last column) are calculated from the source quotes (e.g. 1 vile ≈ 5,000 gold).</p>' +
+        '<div class="table-wrap"><table class="lb currency-table"><thead><tr>' +
+          '<th>Item / currency</th><th>Gold</th><th>Vile</th><th>Fresh pants</th><th>PB</th><th>Water (USD)</th><th>Notes &amp; sources</th>' +
+        '</tr></thead><tbody>' +
+        res.currencies.map((c) =>
+          '<tr>' +
+            '<td><b>' + esc(c.name) + '</b> <span class="chip">' + esc(c.kind) + '</span></td>' +
+            '<td>' + esc(c.gold || '—') + '</td>' +
+            '<td>' + esc(c.vile || '—') + '</td>' +
+            '<td>' + esc(c.fresh || '—') + '</td>' +
+            '<td>' + esc(c.pb || '—') + '</td>' +
+            '<td>' + esc(c.water || '—') + '</td>' +
+            '<td class="small">' + esc(c.notes || '') + '<div class="chips" style="margin-top:3px">' +
+              (c.sources || []).map((s) => '<a class="chip" style="text-decoration:none" href="' + s[1] + '" target="_blank" rel="noopener" data-help="Open source: ' + esc(s[0]) + '">' + esc(s[0]) + ' ↗</a>').join('') +
+            '</div></td>' +
+          '</tr>').join('') +
+        '</tbody></table></div></div>';
+    }
+    if (res.fixed) {
+      const fx = res.fixed;
+      const mech = res.mechanics || {};
+      html += '<div class="sim-section"><h3>🏪 Fixed NPC / shop prices (not traded — set by the game)</h3>' +
+        '<p class="muted small">' + esc((mech.note) || '') + '</p>' +
+        '<details class="sbs-table-wrap" open><summary>Mystic Well (enchanting costs &amp; tokens)</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Tier</th><th>Cost</th><th>Tokens</th></tr></thead><tbody>' +
+          (mech.mysticWell || []).map((w) => '<tr><td><b>' + esc(w.tier) + '</b></td><td>' + esc(w.cost) + '</td><td>' + esc(w.tokens) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Perks — gold cost (' + (fx.perks || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Perk</th><th>Gold cost</th><th>What it does</th></tr></thead><tbody>' +
+          (fx.perks || []).map((p) => '<tr><td><b>' + esc(p.name) + '</b></td><td>' + (p.cost != null ? esc(fmtInt(p.cost)) + 'g' : '—') + '</td><td class="small">' + esc((p.description || []).join(' ')) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Killstreaks — gold cost (' + (fx.killstreaks || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Killstreak</th><th>Gold cost</th><th>Interval / category</th></tr></thead><tbody>' +
+          (fx.killstreaks || []).map((k) => '<tr><td><b>' + esc(k.name) + '</b></td><td>' + (k.cost != null ? esc(fmtInt(k.cost)) + 'g' : '—') + '</td><td class="small">' + esc((k.interval ? 'every ' + k.interval + ' kills · ' : '') + (k.category || '')) + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+        '<details class="sbs-table-wrap"><summary>Renown upgrades — renown cost (' + (fx.renown || []).length + ')</summary><div class="table-wrap"><table class="lb"><thead><tr><th>Renown upgrade</th><th>Renown costs (per tier)</th><th>Total</th><th>Category</th></tr></thead><tbody>' +
+          (fx.renown || []).map((r) => '<tr><td><b>' + esc(r.name) + '</b></td><td class="small">' + esc((r.costs || []).join(' / ')) + '</td><td>' + esc(r.total) + '</td><td class="small">' + esc(r.category || '') + '</td></tr>').join('') +
+        '</tbody></table></div></details>' +
+      '</div>';
+    }
+    if ((res.listings || []).length) {
+      html += '<div class="sim-section"><h3>Recent PitPal trade listings <span class="muted small">(' + res.listings.length + ')</span></h3>' +
+        '<p class="muted small">Recent listings from PitPal\'s public feed — these show what players are offering, not fixed prices. Open PitPal to see the full listing and contact the trader.</p>' +
+        '<div class="price-grid">' + res.listings.map((l) =>
+          '<div class="price-card">' +
+            '<div class="price-head"><span class="price-name">' + esc(l.user) + '</span><span class="chip">' + (l.createdAt ? timeAgo(l.createdAt) + ' ago' : '') + '</span></div>' +
+            '<div class="price-aliases">' + (l.has || []).map((it) => mcText(it.name || '') + (it.enchants && it.enchants.length ? ' <span class="muted small">[' + it.enchants.map((e) => esc(String(e.key || '').replace(/_/g, ' ') + ' ' + roman(e.tier))).join(', ') + ']</span>' : '')).join('<br>') + '</div>' +
+            (l.description ? '<div class="muted small">“' + esc(l.description) + '”</div>' : '') +
+            '<div class="tool-actions"><a class="btn ghost sm" href="' + l.url + '" target="_blank" rel="noopener" data-help="Open PitPal trade listings in a new tab.">Open PitPal ↗</a></div>' +
+          '</div>').join('') + '</div></div>';
+    }
+
+    html += '<div class="sim-section"><h3>Pit slang glossary <span class="muted small">(' + res.glossary.length + ')</span></h3>';
+    if (res.glossary.length) {
+      html += '<div class="glossary">' + res.glossary.map((g) =>
+        '<div class="gloss-row"><div class="gloss-term">' + esc(g.term) + '</div><div class="gloss-body"><b>' + esc(g.meaning) + '</b>' +
+        (g.note ? '<div class="muted small">' + esc(g.note) + '</div>' : '') + '</div></div>').join('') + '</div>';
+    } else {
+      html += '<div class="empty">No glossary terms matched.</div>';
+    }
+    html += '</div>';
+
+    html += '<div class="sim-section"><h3>Sources &amp; links <span class="muted small">(' + res.sources.length + ')</span></h3>' +
+      '<div class="glossary">' + res.sources.map((s) =>
+        '<div class="gloss-row"><div class="gloss-term"><a href="' + s.url + '" target="_blank" rel="noopener" data-help="Open this source in a new tab.">' + esc(s.name) + ' ↗</a></div>' +
+        '<div class="gloss-body muted small">' + esc(s.what) + '</div></div>').join('') + '</div></div>';
+    html += '<p class="muted small">' + esc(res.disclaimer) + '</p>';
+    body.innerHTML = html;
+  }
+
+  /* ---------------- Seed tools (Chunkbase launcher, backups, local slime finder) ---------------- */
+  const CB_PLATFORMS = [
+    ['java_1_21_5', 'Java 1.21.5'], ['java_1_21_4', 'Java 1.21.4'], ['java_1_21_3', 'Java 1.21.3'],
+    ['java_1_21_1', 'Java 1.21.1'], ['java_1_21', 'Java 1.21'], ['java_1_20_6', 'Java 1.20.6'],
+    ['java_1_20_4', 'Java 1.20.4'], ['java_1_20_2', 'Java 1.20.2'], ['java_1_20_1', 'Java 1.20.1'],
+    ['java_1_19_4', 'Java 1.19.4'], ['java_1_19_2', 'Java 1.19.2'], ['java_1_18_2', 'Java 1.18.2'],
+    ['java_1_17_1', 'Java 1.17.1'], ['java_1_16_5', 'Java 1.16.5'],
+    ['bedrock_1_21_50', 'Bedrock 1.21.50'], ['bedrock_1_21_2', 'Bedrock 1.21.2'],
+    ['bedrock_1_20_80', 'Bedrock 1.20.80'], ['bedrock_1_20_10', 'Bedrock 1.20.10'], ['bedrock_1_19_80', 'Bedrock 1.19.80']
+  ];
+
+  const CB_APPS = [
+    ['seed-map', 'Seed Map', 'Everything on one map: biomes, structures, slime chunks, spawn — the main Chunkbase app.'],
+    ['seed-finder', 'Seed Finder', 'Find seeds that match structure/biome conditions near spawn, then open them in the Seed Map.'],
+    ['biome-finder', 'Biome Finder', 'Search for any biome and its coordinates.'],
+    ['slime-finder', 'Slime Chunk Finder', 'Find slime chunks near your coordinates.'],
+    ['stronghold-finder', 'Stronghold Finder', 'Locate strongholds and the End portal.'],
+    ['nether-fortress-finder', 'Nether Fortress Finder', 'Find nether fortresses and blaze spawners.'],
+    ['endcity-finder', 'End City Finder', 'Find end cities and end ships.'],
+    ['village-finder', 'Village Finder', 'Find villages and their biomes.'],
+    ['mansion-finder', 'Woodland Mansion Finder', 'Locate woodland mansions.'],
+    ['ocean-monument-finder', 'Ocean Monument Finder', 'Find ocean monuments.'],
+    ['ancient-city-finder', 'Ancient City Finder', 'Find ancient cities.'],
+    ['trial-chamber-finder', 'Trial Chamber Finder', 'Find trial chambers.'],
+    ['bastion-remnant-finder', 'Bastion Remnant Finder', 'Find bastions in the Nether.'],
+    ['ruined-portal-finder', 'Ruined Portal Finder', 'Find ruined portals.'],
+    ['buried-treasure-finder', 'Buried Treasure Finder', 'Find buried treasure chests.'],
+    ['shipwreck-finder', 'Shipwreck Finder', 'Find shipwrecks.'],
+    ['ocean-ruin-finder', 'Ocean Ruin Finder', 'Find ocean ruins.'],
+    ['desert-temple-finder', 'Desert Temple Finder', 'Find desert temples.'],
+    ['jungle-temple-finder', 'Jungle Temple Finder', 'Find jungle temples.'],
+    ['witch-hut-finder', 'Witch Hut Finder', 'Find witch huts.'],
+    ['igloo-finder', 'Igloo Finder', 'Find igloos.'],
+    ['pillager-outpost-finder', 'Pillager Outpost Finder', 'Find pillager outposts.'],
+    ['mineshaft-finder', 'Mineshaft Finder', 'Find mineshafts.'],
+    ['dungeon-finder', 'Dungeon Finder', 'Find dungeons.'],
+    ['cave-finder', 'Cave Finder', 'Find caves.'],
+    ['ravine-finder', 'Ravine Finder', 'Find ravines.'],
+    ['amethyst-geode-finder', 'Amethyst Geode Finder', 'Find amethyst geodes.'],
+    ['fossil-finder', 'Fossil Finder', 'Find fossils.'],
+    ['trail-ruins-finder', 'Trail Ruins Finder', 'Find trail ruins.'],
+    ['abandoned-camp-finder', 'Abandoned Camp Finder', 'Find abandoned camps.'],
+    ['desert-well-finder', 'Desert Well Finder', 'Find desert wells.'],
+    ['lava-pool-finder', 'Lava Pool Finder', 'Find lava pools.'],
+    ['ore-vein-finder', 'Ore Vein Finder', 'Find ore veins.'],
+    ['end-gateway-finder', 'End Gateway Finder', 'Find end gateways.'],
+    ['enchanted-golden-apple-finder', 'Enchanted Golden Apple Finder', 'Find enchanted golden apples.'],
+    ['seed-finder-slimes', 'Slime Seed Finder', 'Find seeds based on where slime chunks should be.'],
+    ['spawn-chunks-reader', 'Spawn Chunks Reader', 'Upload level.dat to get your spawn chunks and coordinates.'],
+    ['superflat-generator', 'Superflat Generator', 'Create custom superflat presets.'],
+    ['block-compendium', 'Block Compendium', 'Reference for block properties (fire, endermen, etc.).']
+  ];
+
+  const SEED_BACKUPS = [
+    ['MCSeedMap.net', 'https://mcseedmap.net/', 'Online seed map viewer + seed finder for Java & Bedrock — good drop-in when Chunkbase is down.'],
+    ['Seedmap.app', 'https://seedmap.app/', 'Online seed map with structure/biome finders and seed-finding tools.'],
+    ['MCSeedMap.com', 'https://mcseedmap.com/', 'Minecraft seed map & biome finder for Java and Bedrock editions.'],
+    ['Cubiomes Viewer (web)', 'https://cubitect.github.io/cubiomes-viewer/', 'Cubiomes Viewer in the browser — fast biome/structure/seed analysis.'],
+    ['Cubiomes Viewer (GitHub)', 'https://github.com/Cubitect/cubiomes-viewer', 'Downloadable desktop viewer — works completely offline.'],
+    ['Amidst (GitHub)', 'https://github.com/toolbox4minecraft/amidst', 'Advanced Minecraft seed map & world tool (desktop, open source).']
+  ];
+
+  function toolSettings() {
+    let s = {};
+    try { s = JSON.parse(prefGet('pt_tools', '{}')) || {}; } catch (e) { s = {}; }
+    return {
+      seed: s.seed !== undefined ? s.seed : '6818724217376179865',
+      platform: s.platform || 'java_1_21_5',
+      dim: s.dim || 'overworld',
+      x: s.x !== undefined ? s.x : '0',
+      z: s.z !== undefined ? s.z : '0',
+      zoom: s.zoom !== undefined ? s.zoom : '0.5'
+    };
+  }
+
+  function saveToolSettings(t) {
+    prefSet('pt_tools', JSON.stringify(t));
+  }
+
+  function cbUrl(slug, t) {
+    const base = 'https://www.chunkbase.com/apps/' + slug;
+    if (slug === 'seed-map') {
+      return base + '#seed=' + encodeURIComponent(t.seed) + '&platform=' + encodeURIComponent(t.platform) +
+        '&dimension=' + encodeURIComponent(t.dim) + '&x=' + encodeURIComponent(t.x) +
+        '&z=' + encodeURIComponent(t.z) + '&zoom=' + encodeURIComponent(t.zoom);
+    }
+    return base + '#seed=' + encodeURIComponent(t.seed) + '&platform=' + encodeURIComponent(t.platform);
+  }
+
+  /* Local slime-chunk finder (Java Edition algorithm, works offline). */
+  function javaStringHash(str) {
+    let h = 0;
+    for (let i = 0; i < str.length; i++) h = (Math.imul(31, h) + str.charCodeAt(i)) | 0;
+    return BigInt(h);
+  }
+
+  function seedToBigInt(seedStr) {
+    const s = String(seedStr || '0').trim();
+    if (/^-?\d+$/.test(s)) return BigInt(s);
+    return javaStringHash(s);
+  }
+
+  function isSlimeChunk(seedStr, cx, cz) {
+    const seed = seedToBigInt(seedStr);
+    const x = BigInt(cx), z = BigInt(cz);
+    const sum = BigInt.asIntN(64, seed + x * x * 4987142n + x * 5947611n + z * z * 4392871n + z * 389711n);
+    const s = sum ^ 987234911n;
+    const MASK = (1n << 48n) - 1n;
+    let state = (s ^ 0x5DEECE66Dn) & MASK;
+    state = (state * 0x5DEECE66Dn + 0xBn) & MASK;
+    const bits = Number(state >> 17n);
+    const val = bits % 10;
+    return val === 0;
+  }
+
+  function runSlimeFinder() {
+    const out = $('#slimeOut');
+    if (!out) return;
+    const seedStr = ($('#slimeSeed').value || '0').trim();
+    const centerX = Number($('#slimeX').value || 0);
+    const centerZ = Number($('#slimeZ').value || 0);
+    const radius = Math.max(32, Math.min(4000, Number($('#slimeRadius').value || 500)));
+    const cx = Math.floor(centerX / 16);
+    const cz = Math.floor(centerZ / 16);
+    const rChunks = Math.ceil(radius / 16);
+    const found = [];
+    for (let dx = -rChunks; dx <= rChunks; dx++) {
+      for (let dz = -rChunks; dz <= rChunks; dz++) {
+        const x = cx + dx, z = cz + dz;
+        if (isSlimeChunk(seedStr, x, z)) found.push({ x: x, z: z, dist: Math.hypot(dx, dz) });
+      }
+    }
+    found.sort((a, b) => a.dist - b.dist);
+    const half = 8;
+    let cells = '';
+    for (let dz = -half; dz <= half; dz++) {
+      for (let dx = -half; dx <= half; dx++) {
+        const x = cx + dx, z = cz + dz;
+        const sl = isSlimeChunk(seedStr, x, z);
+        cells += '<div class="slime-cell' + (sl ? ' on' : '') + (dx === 0 && dz === 0 ? ' center' : '') + '" title="chunk ' + x + ', ' + z + (sl ? ' — SLIME' : '') + '"></div>';
+      }
+    }
+    const list = found.slice(0, 30).map((c) =>
+      '<tr><td><code>' + c.x + ', ' + c.z + '</code></td><td><code>' + (c.x * 16) + ', ' + (c.z * 16) + '</code></td><td>' + c.dist.toFixed(1) + '</td></tr>').join('');
+    out.innerHTML =
+      '<div class="slime-summary">Found <b>' + found.length + '</b> slime chunk' + (found.length === 1 ? '' : 's') + ' within ' + radius + ' blocks of (' + centerX + ', ' + centerZ + ') for seed <code>' + esc(seedStr) + '</code>.</div>' +
+      '<div class="slime-layout">' +
+        '<div class="slime-grid-wrap"><div class="slime-grid">' + cells + '</div>' +
+          '<div class="muted small">17×17 chunks around center (' + cx + ', ' + cz + ') · green = slime chunk · outline = center</div></div>' +
+        '<div class="table-wrap" style="flex:1;min-width:240px"><table class="lb"><thead><tr><th>Chunk (x, z)</th><th>Block (x, z)</th><th>Distance</th></tr></thead><tbody>' +
+          (list || '<tr><td colspan="3" class="muted">No slime chunks in range — try a bigger radius.</td></tr>') +
+        '</tbody></table></div>' +
+      '</div>';
+  }
+
+  function renderTools(app) {
+    const t = toolSettings();
+    const platOpts = CB_PLATFORMS.map((p) => '<option value="' + p[0] + '"' + (p[0] === t.platform ? ' selected' : '') + '>' + esc(p[1]) + '</option>').join('');
+    const dimOpts = [['overworld', 'Overworld'], ['nether', 'Nether'], ['end', 'The End']].map((d) =>
+      '<option value="' + d[0] + '"' + (d[0] === t.dim ? ' selected' : '') + '>' + d[1] + '</option>').join('');
+    const appCards = CB_APPS.map((a) =>
+      '<div class="tool-card">' +
+        '<div class="tool-name">' + esc(a[1]) + '</div>' +
+        '<div class="tool-desc">' + esc(a[2]) + '</div>' +
+        '<div class="tool-actions">' +
+          '<a class="btn ghost sm cb-link" data-slug="' + a[0] + '" data-help="Open ' + esc(a[1]) + ' on Chunkbase in a new tab with your seed and platform pre-filled." href="' + cbUrl(a[0], t) + '" target="_blank" rel="noopener">Open ↗</a>' +
+          '<button class="btn ghost sm cb-copy" data-slug="' + a[0] + '" data-help="Copy the ' + esc(a[1]) + ' link (with your seed) to the clipboard.">Copy link</button>' +
+        '</div>' +
+      '</div>').join('');
+    const backupCards = SEED_BACKUPS.map((b) =>
+      '<div class="tool-card">' +
+        '<div class="tool-name">' + esc(b[0]) + '</div>' +
+        '<div class="tool-desc">' + esc(b[2]) + '</div>' +
+        '<div class="tool-actions"><a class="btn ghost sm" data-help="Open ' + esc(b[0]) + ' in a new tab — backup seed tool." href="' + b[1] + '" target="_blank" rel="noopener">Open ↗</a></div>' +
+      '</div>').join('');
+
+    app.innerHTML =
+      '<div class="card">' +
+        '<h2>🌱 Seed Tools — Chunkbase & backups</h2>' +
+        '<p class="muted small">Set your world seed once and every Chunkbase app opens with it pre-filled. Chunkbase blocks embedding, so apps open in a new tab. Backups are listed below in case Chunkbase is down.</p>' +
+        '<div class="seed-controls">' +
+          '<label>Seed <input id="toolSeed" type="text" value="' + esc(t.seed) + '" placeholder="world seed (number or text)"></label>' +
+          '<label>Platform / version <select id="toolPlatform">' + platOpts + '</select></label>' +
+          '<label>Dimension <select id="toolDim">' + dimOpts + '</select></label>' +
+          '<label>X <input id="toolX" type="text" value="' + esc(t.x) + '" style="width:80px"></label>' +
+          '<label>Z <input id="toolZ" type="text" value="' + esc(t.z) + '" style="width:80px"></label>' +
+          '<label>Zoom <input id="toolZoom" type="text" value="' + esc(t.zoom) + '" style="width:70px"></label>' +
+        '</div>' +
+        '<div class="tool-actions" style="margin-top:12px">' +
+          '<a class="btn" id="seedMapOpen" href="' + cbUrl('seed-map', t) + '" target="_blank" rel="noopener">🗺 Open Seed Map on Chunkbase</a>' +
+          '<button class="btn ghost sm" id="copySeedMap">Copy seed map link</button>' +
+          '<button class="btn ghost sm" id="copySeed">Copy seed</button>' +
+        '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🧭 Chunkbase Apps <span class="muted small">(' + CB_APPS.length + ')</span></h2>' +
+        '<p class="muted small">Every Chunkbase app, launched with your seed + platform. The Seed Map is the main one — it shows biomes, structures, slime chunks and spawn all on one map.</p>' +
+        '<div class="tool-grid">' + appCards + '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🛟 Backup Seed Tools</h2>' +
+        '<p class="muted small">If Chunkbase is down or blocked, use these alternatives.</p>' +
+        '<div class="tool-grid">' + backupCards + '</div>' +
+      '</div>' +
+
+      '<div class="card" style="margin-top:16px">' +
+        '<h2>🟩 Local Slime Chunk Finder <span class="muted small">(offline, Java Edition)</span></h2>' +
+        '<p class="muted small">Computed right here with the Java Random algorithm — no internet needed, so it still works if Chunkbase is down. Coordinates are in blocks.</p>' +
+        '<div class="seed-controls">' +
+          '<label>Seed <input id="slimeSeed" type="text" value="' + esc(t.seed) + '"></label>' +
+          '<label>Center X <input id="slimeX" type="text" value="' + esc(t.x) + '" style="width:90px"></label>' +
+          '<label>Center Z <input id="slimeZ" type="text" value="' + esc(t.z) + '" style="width:90px"></label>' +
+          '<label>Radius (blocks) <input id="slimeRadius" type="text" value="500" style="width:90px"></label>' +
+        '</div>' +
+        '<div class="tool-actions" style="margin-top:12px"><button class="btn" id="slimeRun">Find slime chunks</button></div>' +
+        '<div id="slimeOut" style="margin-top:14px"></div>' +
+      '</div>';
+
+    const readTools = () => {
+      t.seed = $('#toolSeed').value.trim();
+      t.platform = $('#toolPlatform').value;
+      t.dim = $('#toolDim').value;
+      t.x = $('#toolX').value.trim();
+      t.z = $('#toolZ').value.trim();
+      t.zoom = $('#toolZoom').value.trim();
+      saveToolSettings(t);
+      $$('.cb-link').forEach((a) => { a.href = cbUrl(a.dataset.slug, t); });
+      const sm = $('#seedMapOpen');
+      if (sm) sm.href = cbUrl('seed-map', t);
+    };
+    ['toolSeed', 'toolPlatform', 'toolDim', 'toolX', 'toolZ', 'toolZoom'].forEach((id) => {
+      const el = $('#' + id);
+      if (el) { el.addEventListener('input', readTools); el.addEventListener('change', readTools); }
+    });
+    const copyBtn = (btn, text, label) => {
+      copyText(text).then(() => {
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = old; }, 1200);
+      });
+    };
+    $$('.cb-copy').forEach((btn) => {
+      btn.onclick = () => copyBtn(btn, cbUrl(btn.dataset.slug, t));
+    });
+    const csm = $('#copySeedMap');
+    if (csm) csm.onclick = () => copyBtn(csm, cbUrl('seed-map', t));
+    const cs = $('#copySeed');
+    if (cs) cs.onclick = () => copyBtn(cs, t.seed);
+    const run = $('#slimeRun');
+    if (run) run.onclick = runSlimeFinder;
+    runSlimeFinder();
+  }
+
+  /* ---------------- Settings ---------------- */
+  async function renderSettings(app) {
+    let info;
+    try { info = await api('/api/info'); } catch (err) { info = { hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0 }; }
+    state.info = info;
+    app.innerHTML =
+      '<div class="card narrow">' +
+        '<h2>Settings</h2>' +
+        (info.static ? '<div class="notice">🌐 Static GitHub Pages version — saving a Hypixel API key needs the local Python server. Preferences below still work in your browser.</div>' : '') +
+        '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b></p>' +
+        '<form id="keyForm" class="inline-form" autocomplete="off">' +
+          '<input id="keyInput" type="password" placeholder="Paste your Hypixel API key">' +
+          '<button class="btn" type="submit">Save key</button>' +
+        '</form>' +
+        '<p class="muted small">Get a free key at <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> ' +
+        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>.</p>' +
+        '<div id="keyMsg"></div>' +
+        '<hr>' +
+        '<p class="muted small">Demo mode: <b>' + (info.demo ? 'on' : 'off') + '</b> · Cached players: ' + info.cachedPlayers +
+        ' · Indexed mystics: ' + info.itemCount + '</p>' +
+        (info.demo ? '<p class="muted small">Demo players: ' +
+          ['PitPandaFan', 'DemoKnight', 'MysticCollector'].map((n) =>
+            '<a href="#/players/' + encodeURIComponent(n) + '">' + n + '</a>').join(' · ') + '</p>' : '') +
+        '<hr>' +
+        '<h3>Privacy &amp; Browser Storage</h3>' +
+        '<p class="muted small">This site can save a few preferences in <b>your browser\'s localStorage</b> so they persist between visits. Nothing is sent to the server. Stored items:</p>' +
+        '<ul class="source-list">' +
+          '<li><code>pt_display_mode</code> — your Display mode choice (Names / Tags / Obscure). Current: <b>' + esc(state.displayMode) + '</b></li>' +
+          '<li><code>pt_tools</code> — Seed Tools inputs (seed, platform/version, dimension, x, z, zoom).</li>' +
+          '<li><code>pt_prefs_enabled</code> — whether storing preferences is allowed (<b>' + (prefsEnabled() ? 'on' : 'off') + '</b>).</li>' +
+        '</ul>' +
+        '<div class="pref-box">' +
+          '<label class="pref-toggle"><input type="checkbox" id="prefEnabled"' + (prefsEnabled() ? ' checked' : '') + '> <b>Store my preferences in this browser</b> <span class="muted small">(default: on — you can turn it off at any time)</span></label>' +
+          '<p class="muted small">If you turn this off, the site stops reading and writing these preferences and deletes what is already stored. You will need to pick your display mode and seed again on this browser.</p>' +
+          '<div class="tool-actions">' +
+            '<button class="btn ghost sm" id="prefClear" data-help="Delete all preferences saved in this browser (display mode, seed tools settings) and reset to defaults.">Clear saved preferences now</button>' +
+          '</div>' +
+          '<div id="prefMsg"></div>' +
+        '</div>' +
+        '<hr>' +
+        '<h3>Data Sources</h3>' +
+        '<ul class="source-list">' +
+          '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
+          '<li><b>Hypixel API</b> — live data (inventories, loadout, item tracking, online status); needs a free key above.</li>' +
+          '<li><b>Mojang API</b> — username → UUID resolution.</li>' +
+          '<li><b>Crafatar</b> — player avatars.</li>' +
+        '</ul>' +
+        '<p class="muted small">Keyboard: press <code>/</code> to focus the player search · <code>Esc</code> closes popups.</p>' +
+      '</div>';
+
+    const syncModeButtons = () => $$('#modeSwitch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.displayMode));
+    const prefEnabled = $('#prefEnabled');
+    if (prefEnabled) {
+      prefEnabled.onchange = () => {
+        setPrefsEnabled(prefEnabled.checked);
+        if (!prefEnabled.checked) {
+          state.displayMode = 'names';
+          state.cardModes = {};
+          syncModeButtons();
+        }
+        const msg = $('#prefMsg');
+        if (msg) msg.innerHTML = prefEnabled.checked
+          ? '<div class="ok">Preferences will now be saved in this browser.</div>'
+          : '<div class="ok">Preferences disabled — stored preferences were deleted and nothing will be saved in this browser.</div>';
+      };
+    }
+    const prefClear = $('#prefClear');
+    if (prefClear) {
+      prefClear.onclick = () => {
+        prefClearAll();
+        state.displayMode = 'names';
+        state.cardModes = {};
+        syncModeButtons();
+        const msg = $('#prefMsg');
+        if (msg) msg.innerHTML = '<div class="ok">Saved preferences cleared (display mode reset to Names, seed tools reset to defaults).</div>';
+      };
+    }
+
+    $('#keyForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const key = $('#keyInput').value.trim();
+      const msg = $('#keyMsg');
+      if (!key) { msg.innerHTML = '<div class="error">Paste a key first.</div>'; return; }
+      try {
+        const res = await fetch('/api/config', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ api_key: key })
+        }).then((r) => r.json());
+        if (res.success) {
+          msg.innerHTML = '<div class="ok">Saved. You can search players now.</div>';
+          $('#keyInput').value = '';
+          state.info = await api('/api/info');
+        } else {
+          msg.innerHTML = '<div class="error">' + esc(res.error || 'Could not save key') + '</div>';
+        }
+      } catch (err) {
+        msg.innerHTML = '<div class="error">' + esc(err) + '</div>';
+      }
+    };
+  }
+
+  /* ---------------- Router ---------------- */
+  function parseHash() {
+    const raw = (location.hash || '#/').slice(1);
+    const parts = raw.split('?');
+    return { path: parts[0] || '/', query: new URLSearchParams(parts[1] || '') };
+  }
+
+  function updateNav(path) {
+    const navPath = path.startsWith('/players/') ? '/' : path.startsWith('/item/') ? '/tracking' : path;
+    $$('.nav a').forEach((a) => {
+      const target = a.getAttribute('data-nav');
+      a.classList.toggle('active', target === navPath || (target === '/' && navPath === '/'));
+    });
+  }
+
+  async function route() {
+    const app = $('#app');
+    const parsed = parseHash();
+    const path = parsed.path;
+    const tip = document.getElementById('tooltip');
+    if (tip) tip.style.display = 'none';
+    state.tipItems = [];
+    state.avatarChains = {};
+    state.avatarSeq = 0;
+    updateNav(path);
+    updateModeBar();
+    window.scrollTo(0, 0);
+
+    if (path === '/' || path === '') {
+      await renderHome(app);
+    } else if (path.indexOf('/players/') === 0) {
+      await renderPlayer(app, decodeURIComponent(path.slice('/players/'.length)));
+    } else if (path === '/compare') {
+      await renderCompare(app, parsed.query);
+    } else if (path.indexOf('/item/') === 0) {
+      await renderItemPassport(app, decodeURIComponent(path.slice('/item/'.length)));
+    } else if (path === '/tracking') {
+      await renderTracking(app, parsed.query);
+    } else if (path === '/similar') {
+      await renderSimilar(app, parsed.query);
+    } else if (path === '/search') {
+      await renderSearch(app, parsed.query);
+    } else if (path === '/prices') {
+      await renderPrices(app, parsed.query);
+    } else if (path === '/enchants') {
+      await renderEnchants(app, parsed.query);
+    } else if (path === '/tools') {
+      renderTools(app);
+    } else if (path === '/leaderboard') {
+      await renderLeaderboard(app, parsed.query);
+    } else if (path === '/items') {
+      await renderItems(app, parsed.query);
+    } else if (path === '/settings') {
+      await renderSettings(app);
+    } else {
+      app.innerHTML = '<div class="card narrow"><h2>Not found</h2><p><a href="#/">← Go home</a></p></div>';
+    }
+  }
+
+  /* ---------------- Init ---------------- */
+  function initAutocomplete() {
+    const input = $('#searchInput');
+    const list = $('#acList');
+    if (!input || !list) return;
+    let timer = null;
+    let items = [];
+    let active = -1;
+    const hide = () => { list.style.display = 'none'; list.innerHTML = ''; items = []; active = -1; };
+    const show = () => {
+      if (!items.length) { hide(); return; }
+      list.innerHTML = items.map((p, i) =>
+        '<div class="ac-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' + mcText(p.formattedName || p.name) + '</div>').join('');
+      list.style.display = 'block';
+      $$('.ac-item', list).forEach((el) => {
+        el.onmousedown = (e) => {
+          e.preventDefault();
+          const p = items[Number(el.dataset.i)];
+          input.value = '';
+          hide();
+          location.hash = '#/players/' + encodeURIComponent(p.uuid);
+        };
+      });
+    };
+    input.addEventListener('input', () => {
+      clearTimeout(timer);
+      const q = input.value.trim();
+      if (!q) { hide(); return; }
+      timer = setTimeout(async () => {
+        try {
+          const r = await api('/api/search?q=' + encodeURIComponent(q));
+          items = r.players || [];
+          active = -1;
+          show();
+        } catch (err) { hide(); }
+      }, 140);
+    });
+    input.addEventListener('keydown', (e) => {
+      if (list.style.display !== 'block' || !items.length) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); active = (active + 1) % items.length; show(); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); active = (active - 1 + items.length) % items.length; show(); }
+      else if (e.key === 'Enter' && active >= 0) {
+        e.preventDefault();
+        const p = items[active];
+        input.value = '';
+        hide();
+        location.hash = '#/players/' + encodeURIComponent(p.uuid);
+      } else if (e.key === 'Escape') { hide(); }
+    });
+    input.addEventListener('blur', () => setTimeout(hide, 160));
+  }
+
+  async function init() {
+    const form = $('#searchForm');
+    if (form) {
+      form.onsubmit = (e) => {
+        e.preventDefault();
+        const q = $('#searchInput').value.trim();
+        if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+      };
+    }
+    const ms = $('#modeSwitch');
+    if (ms) {
+      const sync = () => $$('#modeSwitch button').forEach((b) => b.classList.toggle('active', b.dataset.mode === state.displayMode));
+      sync();
+      $$('#modeSwitch button').forEach((b) => {
+        b.onclick = () => {
+          state.displayMode = b.dataset.mode;
+          prefSet('pt_display_mode', state.displayMode);
+          state.cardModes = {};
+          sync();
+          rerender();
+        };
+      });
+    }
+    document.addEventListener('click', (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest('.card-mode') : null;
+      if (!btn) return;
+      const key = btn.dataset.modeKey;
+      const cur = modeFor(key);
+      const next = DISPLAY_MODES[(DISPLAY_MODES.indexOf(cur) + 1) % DISPLAY_MODES.length];
+      if (next === state.displayMode) delete state.cardModes[key];
+      else state.cardModes[key] = next;
+      rerender();
+    });
+    initAutocomplete();
+    initTooltip();
+    annotateHelp();
+    let helpTimer = null;
+    const mo = new MutationObserver(() => {
+      clearTimeout(helpTimer);
+      helpTimer = setTimeout(annotateHelp, 30);
+    });
+    mo.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') closeModal();
+      if (e.key === '/' && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement && document.activeElement.tagName)) {
+        e.preventDefault();
+        const input = $('#searchInput');
+        if (input) input.focus();
+      }
+    });
+    window.addEventListener('hashchange', route);
+    await loadItemCssIndex();
+    route();
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();
