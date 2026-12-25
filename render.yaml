@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: pittool
+    name: pittool-bountyhuntercrypto
     runtime: docker
     plan: free
     region: oregon

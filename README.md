@@ -25,8 +25,8 @@ GitHub Pages can only serve static files, so the local-only features (item track
 1. **Render — free web service (recommended, no credit card, same code, no rewrite)**
    - Sign up at render.com (GitHub login, no card needed).
    - **Blueprint (3 clicks):** New → **Blueprint** → pick `BountyHunterCrypto/PitTool` → **Apply**. The repo root already contains `render.yaml` (Docker, `plan: free`, health check `/`, auto-deploy on push), and `Dockerfile` honours `$PORT`.
-   - **Or manually:** New → **Web Service** → connect the repo → Name `pittool`, Language **Docker**, Root Directory `.`, Dockerfile `./Dockerfile`, Instance Type **Free**.
-   - Your full app is then at `https://pittool.onrender.com` (or `https://<name>.onrender.com`) — every feature works, no shell needed.
+   - **Or manually:** New → **Web Service** → connect the repo → Name `pittool-bountyhuntercrypto` (or any unique name), Language **Docker**, Root Directory `.`, Dockerfile `./Dockerfile`, Instance Type **Free**.
+   - Your full app is then at `https://pittool-bountyhuntercrypto.onrender.com` (or `https://<name>.onrender.com`) — every feature works, no shell needed.
    - Free tier: 750 instance hours/month (enough for one service 24/7), **sleeps after 15 min idle** and wakes in ~1 min on the next request, **ephemeral disk** (SQLite item-tracking DB + `data/config.json` reset on restart/spin-down), 512 MB RAM. Optional: set `HYPIXEL_API_KEY` in Render's Environment tab (env vars survive restarts).
 2. **Railway — Free plan (no credit card)** — $5 of usage credits each month, up to 1 vCPU / 0.5 GB RAM, **0.5 GB volume storage** (so SQLite survives restarts, unlike Render free), sleeps after 5–10 min idle. Deploy from the same GitHub repo with the same `Dockerfile`; add a volume mounted at `/app/data`.
 3. **Cloudflare Workers/Pages + D1** — best free always-on limits (100k requests/day, D1 SQLite, no card, never sleeps) and can call external APIs server-side, but requires porting `server.py` to JS/TS Workers (not done yet — big rewrite).
