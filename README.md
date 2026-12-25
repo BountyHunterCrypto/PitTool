@@ -62,6 +62,16 @@ Your full app is then at **`https://pittool.<your-subdomain>.workers.dev`** (the
 
 **Local Worker development:** `npm install` → `npx wrangler d1 execute pittool-db --local --file=worker/schema.sql` → `npm run worker:dev` (http://127.0.0.1:8788). Build the static assets/data first with `python build_worker_site.py`.
 
+## Auto-deploying Render on every push
+
+Render should auto-deploy from `render.yaml` (`autoDeploy: true`), but if pushes don't trigger a deploy:
+
+1. **Check Render's built-in auto-deploy:** Render dashboard → `pittool-bountyhuntercrypto` → **Settings → Build & Deploy → Auto-Deploy = Yes** (and Account Settings → GitHub → make sure the Render GitHub app has access to `BountyHunterCrypto/PitTool`).
+2. **Guaranteed fallback — Deploy Hook + GitHub Action** (`.github/workflows/deploy-render.yml`, already in the repo):
+   - Render → service → **Settings → Deploy Hook → Create Deploy Hook** → copy the URL (`https://api.render.com/deploy/srv-...?key=...`).
+   - GitHub repo → **Settings → Secrets and variables → Actions → New repository secret**: name `RENDER_DEPLOY_HOOK`, value = that URL.
+   - Done. Every push to `main` now calls the hook and Render redeploys the latest commit automatically (the workflow skips with a notice until the secret exists).
+
 ## Run it
 
 ```powershell

@@ -1,0 +1,43 @@
+name: Deploy Render (PitTool)
+
+# Automatically redeploys the Render web service on every push to main by calling a Render
+# Deploy Hook. This works even if Render's own GitHub auto-deploy webhook isn't firing.
+#
+# One-time setup (free, 2 minutes):
+#   1. Render dashboard → service "pittool-bountyhuntercrypto" → Settings → Deploy Hook
+#      → Create Deploy Hook → copy the URL (https://api.render.com/deploy/srv-...?key=...).
+#   2. GitHub repo → Settings → Secrets and variables → Actions → New repository secret:
+#        Name:  RENDER_DEPLOY_HOOK
+#        Value: the Deploy Hook URL
+#   3. Push to main (or run Actions → Deploy Render (PitTool) → Run workflow).
+#
+# Until the secret exists this workflow just skips with a notice (it won't fail).
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Render deploy hook
+        id: hook
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          if [ -n "$HOOK" ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::RENDER_DEPLOY_HOOK secret is not set — skipping. Render → pittool-bountyhuntercrypto → Settings → Deploy Hook → Create Deploy Hook, then add it as repository secret RENDER_DEPLOY_HOOK."
+          fi
+
+      - name: Trigger Render deploy
+        if: steps.hook.outputs.ok == 'true'
+        env:
+          HOOK: ${{ secrets.RENDER_DEPLOY_HOOK }}
+        run: |
+          echo "Triggering Render deploy of the latest commit..."
+          curl -fsS -X POST "$HOOK" -o /dev/null -w "Render deploy hook responded: HTTP %{http_code}\n"
