@@ -28,7 +28,9 @@
     game: 'pit',
     quake: null,
     quakeHistory: [],
-    quakeStat: 'kills'
+    quakeStat: 'kills',
+    quakeBoard: 'quake.kills',
+    quakeBoardPage: 1
   };
   function prefsEnabled() {
     try { return localStorage.getItem('pt_prefs_enabled') !== '0'; } catch (e) { return true; }
@@ -963,13 +965,27 @@
     barrel: 'Barrel', case: 'Case', killsound: 'Kill Sound', muzzle: 'Muzzle', sight: 'Sight', trigger: 'Trigger', beam: 'Beam',
     hat: 'Hat', armor: 'Armor', boots: 'Boots', leggings: 'Leggings', selectedKillPrefix: 'Selected Kill Prefix', packages: 'Owned Packages',
     instantRespawn: 'Instant Respawn', showKillPrefix: 'Show Kill Prefix', compass_selected: 'Compass Selected', enable_sound: 'Sound Enabled',
-    showDashCooldown: 'Show Dash Cooldown', alternativeGunCooldownIndicator: 'Alternative Gun Cooldown Indicator'
+    showDashCooldown: 'Show Dash Cooldown', alternativeGunCooldownIndicator: 'Alternative Gun Cooldown Indicator',
+    godlikes: 'Godlikes', trigger_seconds: 'Trigger (seconds)', kill_prefix: 'Kill Prefix',
+    kills_per_shot: 'Solo Kills per Shot', headshots_per_kill: 'Solo Headshots per Kill', kd: 'Solo K/D',
+    kills_per_shot_teams: 'Teams Kills per Shot', headshots_per_kill_teams: 'Teams Headshots per Kill', kd_teams: 'Teams K/D',
+    prefix: 'Kill Prefix Progress'
   };
-  const QUAKE_TEAM_KEYS = ['wins_teams', 'kills_teams', 'deaths_teams', 'killstreaks_teams', 'kills_dm_teams', 'distance_travelled_teams', 'shots_fired_teams', 'headshots_teams'];
+  const QUAKE_BOARDS = [
+    { id: 'quake.kills', label: 'Kills' },
+    { id: 'quake.wins', label: 'Wins' },
+    { id: 'quake.headshots', label: 'Headshots' },
+    { id: 'quake.killstreaks', label: 'Killstreaks' },
+    { id: 'quake.highest_killstreak', label: 'Highest Killstreak' },
+    { id: 'quake.godlikes', label: 'Godlikes' },
+    { id: 'quake.coins', label: 'Coins' },
+    { id: 'quake.deaths', label: 'Deaths' }
+  ];
+  const QUAKE_TEAM_KEYS = ['wins_teams', 'kills_teams', 'deaths_teams', 'killstreaks_teams', 'kills_dm_teams', 'distance_travelled_teams', 'shots_fired_teams', 'headshots_teams', 'kills_per_shot_teams', 'headshots_per_kill_teams', 'kd_teams'];
   const QUAKE_TOURNEY_KEYS = ['wins_solo_tourney', 'kills_solo_tourney', 'deaths_solo_tourney', 'killstreaks_solo_tourney', 'distance_travelled_solo_tourney', 'shots_fired_solo_tourney', 'headshots_solo_tourney'];
-  const QUAKE_SOLO_KEYS = ['wins', 'kills', 'deaths', 'killstreaks', 'kills_dm', 'distance_travelled', 'shots_fired', 'headshots'];
-  const QUAKE_COSMETIC_KEYS = ['barrel', 'case', 'killsound', 'muzzle', 'sight', 'trigger', 'beam', 'hat', 'armor', 'boots', 'leggings', 'selectedKillPrefix', 'packages', 'instantRespawn', 'showKillPrefix', 'compass_selected', 'enable_sound', 'showDashCooldown', 'alternativeGunCooldownIndicator', 'dash_power', 'dash_cooldown'];
-  const QUAKE_PRIORITY_KEYS = ['wins', 'kills', 'deaths', 'headshots', 'shots_fired', 'killstreaks', 'highest_killstreak', 'coins', 'wins_teams', 'kills_teams', 'deaths_teams', 'headshots_teams', 'shots_fired_teams', 'wins_solo_tourney', 'kills_solo_tourney', 'deaths_solo_tourney', 'kills_timeattack', 'distance_travelled', 'distance_travelled_teams'];
+  const QUAKE_SOLO_KEYS = ['wins', 'kills', 'deaths', 'killstreaks', 'kills_dm', 'distance_travelled', 'shots_fired', 'headshots', 'kills_per_shot', 'headshots_per_kill', 'kd'];
+  const QUAKE_COSMETIC_KEYS = ['barrel', 'case', 'killsound', 'muzzle', 'sight', 'trigger', 'beam', 'hat', 'armor', 'boots', 'leggings', 'selectedKillPrefix', 'packages', 'instantRespawn', 'showKillPrefix', 'compass_selected', 'enable_sound', 'showDashCooldown', 'alternativeGunCooldownIndicator', 'dash_power', 'dash_cooldown', 'trigger_seconds', 'kill_prefix', 'prefix'];
+  const QUAKE_PRIORITY_KEYS = ['wins', 'kills', 'deaths', 'headshots', 'shots_fired', 'killstreaks', 'highest_killstreak', 'godlikes', 'coins', 'wins_teams', 'kills_teams', 'deaths_teams', 'headshots_teams', 'shots_fired_teams', 'wins_solo_tourney', 'kills_solo_tourney', 'deaths_solo_tourney', 'kills_timeattack', 'distance_travelled', 'distance_travelled_teams', 'kills_per_shot', 'kills_per_shot_teams'];
 
   function quakeLabel(k) {
     if (QUAKE_LABELS[k]) return QUAKE_LABELS[k];
@@ -984,6 +1000,8 @@
   function qdiv(a, b) { return b ? a / b : 0; }
   function qpct(a, b) { return b ? (a / b) * 100 : 0; }
 
+  function qhas(raw, k) { return Object.prototype.hasOwnProperty.call(raw || {}, k) && raw[k] !== null && raw[k] !== undefined; }
+
   function quakeDerived(raw) {
     const s = raw || {};
     const n = (k) => qnum(s, k);
@@ -995,13 +1013,24 @@
       killstreaks: solo.killstreaks + teams.killstreaks, headshots: solo.headshots + teams.headshots,
       shots: solo.shots + teams.shots, distance: solo.distance + teams.distance
     };
+    const soloKps = n('kills_per_shot'), teamsKps = n('kills_per_shot_teams');
+    const estShots = total.shots || ((soloKps ? solo.kills / soloKps : 0) + (teamsKps ? teams.kills / teamsKps : 0));
+    const accuracy = total.shots ? qpct(total.kills, total.shots) : (estShots ? qpct(total.kills, estShots) : null);
+    const accuracySolo = qhas(s, 'shots_fired') ? qpct(solo.kills, solo.shots) : (soloKps ? soloKps * 100 : null);
+    const accuracyTeams = qhas(s, 'shots_fired_teams') ? qpct(teams.kills, teams.shots) : (teamsKps ? teamsKps * 100 : null);
+    const accuracyTourney = qhas(s, 'shots_fired_solo_tourney') ? qpct(tourney.kills, tourney.shots) : null;
+    const hasTourney = qhas(s, 'wins_solo_tourney') || qhas(s, 'kills_solo_tourney') || qhas(s, 'deaths_solo_tourney');
+    const hasDistance = qhas(s, 'distance_travelled') || qhas(s, 'distance_travelled_teams');
+    const hasWeekly = qhas(s, 'weekly_kills_a') || qhas(s, 'weekly_kills_b');
+    const hasMonthly = qhas(s, 'monthly_kills_a') || qhas(s, 'monthly_kills_b');
     return {
-      solo, teams, tourney, total,
+      solo, teams, tourney, total, hasTourney, hasDistance, hasWeekly, hasMonthly,
+      hasShots: !!total.shots || !!soloKps || !!teamsKps,
       kd: qdiv(total.kills, total.deaths), kdSolo: qdiv(solo.kills, solo.deaths), kdTeams: qdiv(teams.kills, teams.deaths), kdTourney: qdiv(tourney.kills, tourney.deaths),
-      accuracy: qpct(total.kills, total.shots), accuracySolo: qpct(solo.kills, solo.shots), accuracyTeams: qpct(teams.kills, teams.shots), accuracyTourney: qpct(tourney.kills, tourney.shots),
+      accuracy, accuracySolo, accuracyTeams, accuracyTourney,
       headshotPct: qpct(total.headshots, total.kills), headshotPctSolo: qpct(solo.headshots, solo.kills), headshotPctTeams: qpct(teams.headshots, teams.kills),
-      headshotShotPct: qpct(total.headshots, total.shots),
-      coins: n('coins'), highestKillstreak: n('highest_killstreak'), killsTimeattack: n('kills_timeattack'),
+      headshotShotPct: total.shots ? qpct(total.headshots, total.shots) : null,
+      coins: n('coins'), highestKillstreak: n('highest_killstreak'), godlikes: n('godlikes'), killsTimeattack: n('kills_timeattack'),
       weeklyKills: n('weekly_kills_a') + n('weekly_kills_b'), monthlyKills: n('monthly_kills_a') + n('monthly_kills_b')
     };
   }
@@ -1010,6 +1039,10 @@
     if (v === null || v === undefined) return '-';
     if (typeof v === 'boolean') return v ? 'Yes' : 'No';
     if (Array.isArray(v)) return v.length ? v.join(', ') : '(none)';
+    if (key === 'prefix' && v && typeof v === 'object' && Array.isArray(v.runs)) {
+      const txt = v.runs.map((r) => (r && r.text) || '').join('');
+      return (txt || '(none)') + (v.score != null ? ' (score ' + fmtInt(v.score) + ')' : '');
+    }
     if (typeof v === 'object') return JSON.stringify(v);
     if (typeof v === 'number') {
       if (/distance/.test(key)) return fmtInt(v) + ' blocks';
@@ -1021,7 +1054,9 @@
 
   function quakeModeCard(title, raw, suffix, extra) {
     const f = (k) => qnum(raw, k + suffix);
-    const kills = f('kills'), deaths = f('deaths'), shots = f('shots_fired'), hs = f('headshots');
+    const has = (k) => qhas(raw, k + suffix);
+    const kills = f('kills'), deaths = f('deaths'), shots = f('shots_fired'), hs = f('headshots'), kps = qnum(raw, 'kills_per_shot' + suffix);
+    const acc = has('shots_fired') ? qpct(kills, shots).toFixed(1) + '%' : (has('kills_per_shot') ? (kps * 100).toFixed(1) + '%' : '—');
     const cells = [
       ['Wins', fmtInt(f('wins'))],
       ['Kills', fmtInt(kills)],
@@ -1030,17 +1065,17 @@
       ['Killstreaks', fmtInt(f('killstreaks'))],
       ['Headshots', fmtInt(hs)],
       ['Headshot % of kills', qpct(hs, kills).toFixed(1) + '%'],
-      ['Shots Fired', fmtInt(shots)],
-      ['Accuracy', qpct(kills, shots).toFixed(1) + '%'],
-      ['Distance Travelled', fmtInt(f('distance_travelled')) + ' blocks']
+      ['Shots Fired', has('shots_fired') ? fmtInt(shots) : '—'],
+      [has('shots_fired') ? 'Accuracy' : (has('kills_per_shot') ? 'Accuracy (from Crafty kills/shot)' : 'Accuracy'), acc],
+      ['Distance Travelled', has('distance_travelled') ? fmtInt(f('distance_travelled')) + ' blocks' : '—']
     ];
-    (extra || []).forEach((pair) => cells.push([pair[0], fmtInt(qnum(raw, pair[1]))]));
+    (extra || []).forEach((pair) => cells.push([pair[0], has(pair[1]) ? fmtInt(qnum(raw, pair[1])) : '—']));
     return '<div class="card"><h3>' + esc(title) + '</h3><div class="stat-grid">' +
       cells.map((pair) => '<div class="stat-cell"><span class="sc-label">' + esc(pair[0]) + '</span><span class="sc-value">' + esc(pair[1]) + '</span></div>').join('') +
       '</div></div>';
   }
 
-  function quakeAllStatsHtml(raw) {
+  function quakeAllStatsHtml(raw, partial) {
     const stats = raw || {};
     const used = {};
     const take = (keys) => keys.filter((k) => Object.prototype.hasOwnProperty.call(stats, k) && !used[k]).map((k) => { used[k] = true; return k; });
@@ -1049,7 +1084,7 @@
       { title: 'Solo stats', keys: take(QUAKE_SOLO_KEYS) },
       { title: 'Teams stats', keys: take(QUAKE_TEAM_KEYS) },
       { title: 'Solo Tournament stats', keys: take(QUAKE_TOURNEY_KEYS) },
-      { title: 'Coins, streaks, time attack & weekly/monthly kills', keys: take(['coins', 'highest_killstreak', 'kills_timeattack', 'kills_since_update_feb_2017', 'kills_since_update_feb_2017_teams', 'weekly_kills_a', 'weekly_kills_b', 'monthly_kills_a', 'monthly_kills_b']) },
+      { title: 'Coins, godlikes, streaks, time attack & weekly/monthly kills', keys: take(['coins', 'godlikes', 'highest_killstreak', 'kills_timeattack', 'kills_since_update_feb_2017', 'kills_since_update_feb_2017_teams', 'weekly_kills_a', 'weekly_kills_b', 'monthly_kills_a', 'monthly_kills_b']) },
       { title: 'Map votes', keys: take(allKeys.filter((k) => k.indexOf('votes_') === 0)) },
       { title: 'Cosmetics, upgrades & settings', keys: take(QUAKE_COSMETIC_KEYS) },
       { title: 'Messages', keys: take(allKeys.filter((k) => k.indexOf('message') === 0)) },
@@ -1061,11 +1096,16 @@
         '<span class="sc-value">' + esc(quakeFmtRaw(k, stats[k])) + '</span></div>').join('') +
       '</div></div>').join('');
     if (!html) return '<div class="empty">This player has no stats.Quake fields yet - they have not played Quakecraft.</div>';
-    return html + '<div class="muted small" style="margin-top:10px">Every raw field from Hypixel\'s <code>stats.Quake</code> object is shown above (plus derived stats in the next card).</div>';
+    return html + '<div class="muted small" style="margin-top:10px">' +
+      (partial
+        ? 'These are the Quakecraft fields Crafty.gg exposes without an API key (mapped onto Hypixel <code>stats.Quake</code> names). Add a Hypixel API key in <a href="#/settings">Settings</a> for the complete raw object (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills).'
+        : 'Every raw field from Hypixel\'s <code>stats.Quake</code> object is shown above (plus derived stats in the previous card).') +
+      '</div>';
   }
 
   function quakeDerivedHtml(raw) {
     const d = quakeDerived(raw);
+    const pct = (v) => v === null ? '—' : v.toFixed(1) + '%';
     const cells = [
       ['Overall Wins (Solo + Teams)', fmtInt(d.total.wins)],
       ['Overall Kills (Solo + Teams)', fmtInt(d.total.kills)],
@@ -1073,21 +1113,22 @@
       ['Overall K/D', d.kd.toFixed(2)],
       ['Solo K/D', d.kdSolo.toFixed(2)],
       ['Teams K/D', d.kdTeams.toFixed(2)],
-      ['Tournament K/D', d.kdTourney.toFixed(2)],
+      ['Tournament K/D', d.hasTourney ? d.kdTourney.toFixed(2) : '—'],
       ['Overall Headshots', fmtInt(d.total.headshots)],
       ['Headshot % of kills', d.headshotPct.toFixed(1) + '%'],
-      ['Headshot % of shots', d.headshotShotPct.toFixed(1) + '%'],
-      ['Overall Accuracy (kills / shots)', d.accuracy.toFixed(1) + '%'],
-      ['Solo Accuracy', d.accuracySolo.toFixed(1) + '%'],
-      ['Teams Accuracy', d.accuracyTeams.toFixed(1) + '%'],
-      ['Tournament Accuracy', d.accuracyTourney.toFixed(1) + '%'],
+      ['Headshot % of shots', pct(d.headshotShotPct)],
+      ['Overall Accuracy' + (d.hasShots && !qhas(raw, 'shots_fired') ? ' (from kills/shot)' : ''), pct(d.accuracy)],
+      ['Solo Accuracy', pct(d.accuracySolo)],
+      ['Teams Accuracy', pct(d.accuracyTeams)],
+      ['Tournament Accuracy', pct(d.accuracyTourney)],
       ['Overall Killstreaks', fmtInt(d.total.killstreaks)],
       ['Highest Killstreak', fmtInt(d.highestKillstreak)],
-      ['Overall Distance Travelled', fmtInt(d.total.distance) + ' blocks'],
+      ['Godlikes', qhas(raw, 'godlikes') ? fmtInt(d.godlikes) : '—'],
+      ['Overall Distance Travelled', d.hasDistance ? fmtInt(d.total.distance) + ' blocks' : '—'],
       ['Coins', fmtInt(d.coins)],
-      ['Weekly Kills (A + B)', fmtInt(d.weeklyKills)],
-      ['Monthly Kills (A + B)', fmtInt(d.monthlyKills)],
-      ['Time Attack Kills', fmtInt(d.killsTimeattack)]
+      ['Weekly Kills (A + B)', d.hasWeekly ? fmtInt(d.weeklyKills) : '—'],
+      ['Monthly Kills (A + B)', d.hasMonthly ? fmtInt(d.monthlyKills) : '—'],
+      ['Time Attack Kills', qhas(raw, 'kills_timeattack') ? fmtInt(d.killsTimeattack) : '—']
     ];
     return '<div class="stat-grid">' + cells.map((pair) =>
       '<div class="stat-cell"><span class="sc-label">' + esc(pair[0]) + '</span><span class="sc-value">' + esc(pair[1]) + '</span></div>').join('') + '</div>';
@@ -1120,7 +1161,8 @@
     const prev = vals.length > 1 ? vals[vals.length - 2] : null;
     const delta = latest - first;
     const lastDelta = prev === null ? null : latest - prev;
-    const sign = (n) => (n > 0 ? '+' : '') + fmtInt(n);
+    const fmtV = (n) => Number.isInteger(Number(n)) ? fmtInt(n) : fmtNum(n);
+    const sign = (n) => (n > 0 ? '+' : '') + fmtV(n);
     const cls = (n) => (n > 0 ? 'up' : n < 0 ? 'down' : 'flat');
     const options = keys.map((k) => '<option value="' + esc(k) + '"' + (k === stat ? ' selected' : '') + '>' + esc(quakeLabel(k)) + '</option>').join('');
     const snapRows = hist.length ? hist.map((h, i) => {
@@ -1145,7 +1187,7 @@
       const p = vs.length > 1 ? vs[vs.length - 2] : null;
       const d = l - f;
       const ld = p === null ? null : l - p;
-      return '<tr><td>' + esc(quakeLabel(k)) + '</td><td>' + fmtInt(f) + '</td><td>' + fmtInt(l) + '</td>' +
+      return '<tr><td>' + esc(quakeLabel(k)) + '</td><td>' + fmtV(f) + '</td><td>' + fmtV(l) + '</td>' +
         '<td class="' + cls(d) + '">' + sign(d) + '</td><td class="' + (ld === null ? 'muted' : cls(ld)) + '">' + (ld === null ? '-' : sign(ld)) + '</td></tr>';
     }).join('');
     const prefsNote = (typeof window !== 'undefined' && window.PITTOOL_STATIC && !prefsEnabled())
@@ -1156,9 +1198,9 @@
         '<div class="quake-track-pick"><span class="muted small">Track stat:</span> ' +
           '<select id="quakeStatSelect" data-help="Choose ANY Quakecraft stat to chart over time (every numeric stats.Quake field is tracked).">' + options + '</select>' +
         '</div>' +
-        '<div class="quake-track-now"><span class="muted small">' + esc(quakeLabel(stat)) + '</span> <b>' + fmtInt(latest) + '</b>' +
+        '<div class="quake-track-now"><span class="muted small">' + esc(quakeLabel(stat)) + '</span> <b>' + fmtV(latest) + '</b>' +
           (prev === null ? '' : ' <span class="' + cls(lastDelta) + '">(' + sign(lastDelta) + ' last)</span>') +
-          ' <span class="muted small">first ' + fmtInt(first) + ' &rarr; change <span class="' + cls(delta) + '">' + sign(delta) + '</span></span>' +
+          ' <span class="muted small">first ' + fmtV(first) + ' &rarr; change <span class="' + cls(delta) + '">' + sign(delta) + '</span></span>' +
         '</div>' +
       '</div>' +
       sparkline(vals, '#7cc4ff') +
@@ -1183,21 +1225,21 @@
     const staticMode = !!info.static || !!window.PITTOOL_STATIC;
     if (staticMode) {
       return '<div class="card" style="margin-bottom:14px">' +
-        '<h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
-        '<p class="muted small">Quakecraft stats come from the Hypixel API. Paste a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> - it is stored <b>only in this browser</b> (<code>pt_hypixel_key</code>) and sent only to <code>api.hypixel.net</code>. You can clear it any time in <a href="#/settings">Settings</a>.</p>' +
+        '<h3>🔑 Optional: Hypixel API key for the FULL raw stats.Quake fields</h3>' +
+        '<p class="muted small">Quakecraft already works <b>without a key</b> via <a href="https://crafty.gg/hypixel/quakecraft" target="_blank" rel="noopener">Crafty.gg</a> (solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak + leaderboards). Add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> to also see every raw Hypixel field (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills). It is stored <b>only in this browser</b> (<code>pt_hypixel_key</code>) and sent only to <code>api.hypixel.net</code>; clear it any time in <a href="#/settings">Settings</a>.</p>' +
         '<form id="quakeKeyForm" class="inline-form" autocomplete="off">' +
-          '<input id="quakeKeyInput" type="password" placeholder="Paste your Hypixel API key" value="' + esc(browserHypixelKey()) + '" data-help="Paste your free Hypixel API key. On the static GitHub Pages version it stays in this browser and is sent only to api.hypixel.net.">' +
-          '<button class="btn" type="submit" data-help="Save the key in this browser and load this player\'s Quakecraft stats.">Save key &amp; load stats</button>' +
+          '<input id="quakeKeyInput" type="password" placeholder="Paste your Hypixel API key (optional)" value="' + esc(browserHypixelKey()) + '" data-help="Optional free Hypixel API key. On the static GitHub Pages version it stays in this browser and is sent only to api.hypixel.net. Without it, Quakecraft uses keyless Crafty.gg data.">' +
+          '<button class="btn" type="submit" data-help="Save the optional key in this browser and reload this player with the full raw stats.Quake fields.">Save key &amp; load full stats</button>' +
         '</form><div id="quakeKeyMsg"></div>' +
       '</div>';
     }
     if (info.serverless) {
-      return '<div class="card" style="margin-bottom:14px"><h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
-        '<p class="muted small">This Cloudflare Worker has no <code>HYPIXEL_API_KEY</code> secret yet. Set it with <code>wrangler secret put HYPIXEL_API_KEY</code> (or add it in the Cloudflare dashboard) and try again. Pit data still works keylessly from PitPanda.</p></div>';
+      return '<div class="card" style="margin-bottom:14px"><h3>🔑 Optional: Hypixel API key for the FULL raw stats.Quake fields</h3>' +
+        '<p class="muted small">Quakecraft works keylessly through Crafty.gg. For the complete raw Hypixel <code>stats.Quake</code> object (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills), set the <code>HYPIXEL_API_KEY</code> Worker secret with <code>wrangler secret put HYPIXEL_API_KEY</code>.</p></div>';
     }
-    return '<div class="card" style="margin-bottom:14px"><h3>🔑 Hypixel API key needed for Quakecraft</h3>' +
-      '<p class="muted small">Quakecraft stats come from the Hypixel API. Add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> in Settings, then try again. (Pit data works keylessly from PitPanda.)</p>' +
-      '<p><a class="btn" href="#/settings" data-help="Open Settings to save a Hypixel API key for Quakecraft lookups.">Open Settings</a></p></div>';
+    return '<div class="card" style="margin-bottom:14px"><h3>🔑 Optional: Hypixel API key for the FULL raw stats.Quake fields</h3>' +
+      '<p class="muted small">Quakecraft works keylessly through Crafty.gg. For the complete raw Hypixel <code>stats.Quake</code> object, add a free key from <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> in Settings. (Pit data also works keylessly from PitPanda.)</p>' +
+      '<p><a class="btn" href="#/settings" data-help="Open Settings to save an optional Hypixel API key for the full Quakecraft stats.">Open Settings</a></p></div>';
   }
 
   function wireQuakeKeyForm(app, ident) {
@@ -1225,17 +1267,67 @@
     setTimeout(() => URL.revokeObjectURL(url), 1500);
   }
 
-  async function renderQuake(app, ident) {
+  async function loadQuakeLeaderboard(el) {
+    if (!el) return;
+    const board = QUAKE_BOARDS.some((b) => b.id === state.quakeBoard) ? state.quakeBoard : 'quake.kills';
+    const page = Math.max(1, Number(state.quakeBoardPage) || 1);
+    el.innerHTML = '<div class="spinner">Loading Quakecraft leaderboard…</div>';
+    let res;
+    try { res = await api('/api/quake/leaderboard?board=' + encodeURIComponent(board) + '&page=' + page); }
+    catch (e) { res = { success: false, error: String(e) }; }
+    if (!res.success) {
+      el.innerHTML = '<div class="error">' + esc(res.error || 'Could not load the Quakecraft leaderboard.') + '</div>';
+      return;
+    }
+    const players = res.players || [];
+    const total = Number(res.total || 0);
+    const maxPage = total ? Math.ceil(total / 50) : page;
+    const options = QUAKE_BOARDS.map((b) => '<option value="' + esc(b.id) + '"' + (b.id === board ? ' selected' : '') + '>' + esc(b.label) + '</option>').join('');
+    const rows = players.map((p) => {
+      const nm = state.displayMode === 'names' ? esc(p.name)
+        : (state.displayMode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(6));
+      return '<tr>' +
+        '<td><b>#' + fmtInt(p.position) + '</b></td>' +
+        '<td><a href="#/quake/' + encodeURIComponent(p.uuid || p.name) + '" data-help="Open ' + esc(p.name) + '\'s Quakecraft stats and tracking.">' + nm + '</a>' + (p.rank ? ' <span class="muted small">' + esc(p.rank) + '</span>' : '') + '</td>' +
+        '<td><b>' + fmtInt(p.value) + '</b></td>' +
+        '<td>' + esc(p.guild || '') + '</td>' +
+        '<td>' + (p.networkLevel != null ? fmtNum(p.networkLevel) : '') + '</td>' +
+      '</tr>';
+    }).join('');
+    el.innerHTML =
+      '<div class="quake-lb-controls">' +
+        '<label class="muted small">Board: <select id="quakeBoardSelect" data-help="Choose which Quakecraft leaderboard to view (8 boards from Crafty.gg: Kills, Wins, Headshots, Killstreaks, Highest Killstreak, Godlikes, Coins, Deaths).">' + options + '</select></label>' +
+        '<span class="muted small">Page ' + fmtInt(page) + (total ? ' of ' + fmtInt(maxPage) : '') + ' · ' + fmtInt(total) + ' ranked players</span>' +
+        '<span class="quake-lb-btns">' +
+          '<button class="btn ghost sm" id="quakeBoardPrev"' + (page <= 1 ? ' disabled' : '') + ' data-help="Load the previous page of this Quakecraft leaderboard.">← Prev</button>' +
+          '<button class="btn ghost sm" id="quakeBoardNext"' + (page >= maxPage ? ' disabled' : '') + ' data-help="Load the next page of this Quakecraft leaderboard.">Next →</button>' +
+        '</span>' +
+      '</div>' +
+      (rows ? '<div class="table-wrap"><table class="lb quake-lb-table"><thead><tr><th>#</th><th>Player</th><th>' + esc(res.boardLabel || 'Value') + '</th><th>Guild</th><th>Network level</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
+            : '<div class="empty">No players returned for this board page.</div>') +
+      '<div class="muted small" style="margin-top:8px">Source: <a href="https://crafty.gg/hypixel/quakecraft" target="_blank" rel="noopener">Crafty.gg</a> Quakecraft leaderboards (keyless) · 50 players per page · click a player to open their stats + tracking.</div>';
+    const sel = $('#quakeBoardSelect');
+    if (sel) sel.onchange = () => { state.quakeBoard = sel.value; state.quakeBoardPage = 1; loadQuakeLeaderboard(el); };
+    const prev = $('#quakeBoardPrev');
+    if (prev) prev.onclick = () => { state.quakeBoardPage = Math.max(1, page - 1); loadQuakeLeaderboard(el); };
+    const next = $('#quakeBoardNext');
+    if (next) next.onclick = () => { state.quakeBoardPage = Math.min(maxPage, page + 1); loadQuakeLeaderboard(el); };
+  }
+
+  async function renderQuake(app, ident, query) {
     ident = String(ident || '').trim();
     if (!state.info) { try { state.info = await api('/api/info'); } catch (e) { /* ignore */ } }
     if (!ident) {
+      const qb = query && query.get('board');
+      if (qb && QUAKE_BOARDS.some((b) => b.id === qb)) state.quakeBoard = qb;
+      if (!QUAKE_BOARDS.some((b) => b.id === state.quakeBoard)) state.quakeBoard = 'quake.kills';
       app.innerHTML =
         '<section class="hero quake-hero">' +
           '<h1>🔫 <span>Quakecraft</span> tracker</h1>' +
-          '<p>Quakecraft is a Hypixel minigame. Look up any player to see <b>ALL</b> of their Quakecraft stats - solo, teams, solo tournament, headshots, accuracy, killstreaks, distance, coins, map votes, cosmetics and settings - and track every stat over time with snapshots.</p>' +
+          '<p>Quakecraft is a Hypixel minigame. Look up any player to see their Quakecraft stats — <b>keyless via Crafty.gg</b> (solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak) plus 8 Quakecraft leaderboards and global rankings. Add an optional Hypixel API key for the <b>full raw <code>stats.Quake</code></b> object (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills). Every lookup is tracked over time with snapshots.</p>' +
           '<form id="quakeForm" class="hero-search" autocomplete="off">' +
             '<input id="quakeInput" type="text" placeholder="Enter a Minecraft username or UUID." aria-label="Minecraft username or UUID" data-help="Type the player whose Quakecraft stats you want to see and track.">' +
-            '<button class="btn" type="submit" data-help="Look up this player\'s Quakecraft stats (all stats.Quake fields) and save a tracking snapshot.">Search Quakecraft</button>' +
+            '<button class="btn" type="submit" data-help="Look up this player\'s Quakecraft stats (Crafty.gg keyless, or full Hypixel stats.Quake when a key is set) and save a tracking snapshot.">Search Quakecraft</button>' +
           '</form>' +
         '</section>' +
         '<div id="quakeLanding"><div class="spinner">Loading tracked players.</div></div>';
@@ -1258,6 +1350,8 @@
       if (!state.info || (!state.info.hasKey && !state.info.demo && !(state.info.quake && state.info.quake.hasKey))) {
         html += quakeKeyBoxHtml();
       }
+      html += '<div class="section-head"><h2>🏆 Quakecraft leaderboards</h2><span class="muted small">8 boards from Crafty.gg (keyless) — click a player to open their stats + tracking.</span></div>' +
+        '<div class="card" style="margin-bottom:16px"><div id="quakeLeaderboard"><div class="spinner">Loading Quakecraft leaderboard…</div></div></div>';
       if (watch.length) {
         html += '<div class="section-head"><h2>⭐ Tracked Quakecraft players</h2><span class="muted small">Saved in this browser (pt_quake_watch) - click to open, or remove below.</span></div>' +
           '<div class="player-grid">' + watch.map((p) => quakePlayerCard(p) + '').join('') + '</div>' +
@@ -1271,15 +1365,16 @@
       html += '<div class="card" style="margin-top:16px">' +
         '<h3>📖 How Quakecraft tracking works</h3>' +
         '<ul class="source-list">' +
-          '<li><b>ALL stats:</b> every raw field from Hypixel\'s <code>stats.Quake</code> object is shown, grouped into Solo, Teams, Solo Tournament, map votes, cosmetics &amp; settings, plus derived K/D, accuracy, headshot rate and totals.</li>' +
+          '<li><b>Keyless (Crafty.gg):</b> player search and Quakecraft stats come from <a href="https://crafty.gg/hypixel/quakecraft" target="_blank" rel="noopener">Crafty.gg</a>\'s public API — the same data their Quakecraft site shows (solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak), plus their 8 leaderboards and your global positions on each board.</li>' +
+          '<li><b>Optional Hypixel key:</b> adds the complete raw <code>stats.Quake</code> object — shots fired, distance travelled, solo tournament, map votes, cosmetics &amp; settings, messages, weekly/monthly kills. Set it in Settings (local/Render), as the <code>HYPIXEL_API_KEY</code> Worker secret, or paste a browser-only key on the static GitHub Pages version.</li>' +
           '<li><b>Tracking:</b> every lookup (and every press of Refresh) stores a snapshot of all numeric Quakecraft stats. The tracking card shows first vs latest, change since first, last change, a chart for any chosen stat, and a table of every stat over time.</li>' +
-          '<li><b>Where snapshots live:</b> local server / Render = SQLite (<code>quake_snapshots</code>); Cloudflare Worker = D1 (<code>quake_snapshots</code>); static GitHub Pages = this browser\'s localStorage (<code>pt_quake_snaps</code>, with your own Hypixel key kept only in this browser).</li>' +
-          '<li><b>Source:</b> Hypixel API <code>GET /v2/player?uuid=...</code> -> <code>stats.Quake</code> (needs a free Hypixel API key). Pit data remains keyless via PitPanda.</li>' +
+          '<li><b>Where snapshots live:</b> local server / Render = SQLite (<code>quake_snapshots</code>); Cloudflare Worker = D1 (<code>quake_snapshots</code>); static GitHub Pages = this browser\'s localStorage (<code>pt_quake_snaps</code>).</li>' +
         '</ul>' +
       '</div>';
       const el = $('#quakeLanding');
       if (el) el.innerHTML = html;
       wireQuakeKeyForm(app, '');
+      loadQuakeLeaderboard($('#quakeLeaderboard'));
       $$('.quake-unwatch').forEach((btn) => {
         btn.onclick = () => {
           const list = quakeWatchList().filter((x) => x.uuid !== btn.dataset.uuid);
@@ -1334,6 +1429,15 @@
     const firstTs = history && history.length ? history[0].ts : null;
     const lastTs = history && history.length ? history[history.length - 1].ts : null;
     const modeCard = (title, suffix, extra) => quakeModeCard(title, raw, suffix, extra);
+    const rankings = p.rankings || [];
+    const boardLabel = (id, stat) => (QUAKE_BOARDS.find((b) => b.id === id) || {}).label || quakeLabel(stat);
+    const rankCard = rankings.length ? '<div class="card"><h3>🌍 Global Quakecraft rankings</h3>' +
+      rankings.map((r) => '<div class="kv"><span>' + esc(boardLabel(r.id, r.stat)) + '</span><b>#' + fmtInt(r.position) + ' <span class="muted small">of ' + fmtInt(r.out_of) + '</span></b></div>' +
+        '<div class="muted small" style="margin:-4px 0 6px">' + fmtInt(r.value) + (r.ahead != null ? ' · ' + fmtInt(Math.max(0, Number(r.ahead) - Number(r.value))) + ' behind the player ahead' : '') + '</div>').join('') +
+      '<div class="muted small">Global positions on Crafty.gg\'s Quakecraft boards.</div></div>' : '';
+    const sourceNotice = p.source === 'crafty'
+      ? '<div class="notice">🔓 <b>Keyless data from <a href="https://crafty.gg/hypixel/quakecraft" target="_blank" rel="noopener">Crafty.gg</a></b> — solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak, plus global board positions. Add an optional Hypixel API key in <a href="#/settings">Settings</a> for the full raw <code>stats.Quake</code> fields (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills).' + (p.warning ? ' <span class="bad">' + esc(p.warning) + '</span>' : '') + '</div>'
+      : (p.warning ? '<div class="notice">' + esc(p.warning) + '</div>' : '');
     app.innerHTML =
       '<div class="layout">' +
         '<aside class="side">' +
@@ -1360,20 +1464,23 @@
             '<div class="status-line"><span class="dot ' + (p.online ? 'on' : 'off') + '"></span>' + (p.online ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
             '<div class="kv"><span>Last on Hypixel</span><b>' + ((p.lastLogout || p.lastLogin) ? timeAgo(p.lastLogout || p.lastLogin) + ' ago' : '-') + '</b></div>' +
             '<div class="kv"><span>Most recent game</span><b>' + esc(p.mostRecentGameType || '-') + '</b></div>' +
-            '<div class="kv"><span>Network level XP</span><b>' + fmtInt(p.networkExp || 0) + '</b></div>' +
+            '<div class="kv"><span>Network level</span><b>' + (p.networkLevel != null ? fmtNum(p.networkLevel) : fmtInt(p.networkExp || 0)) + '</b></div>' +
             '<div class="kv"><span>Achievement points</span><b>' + fmtInt(p.achievementPoints || 0) + '</b></div>' +
             '<div class="kv"><span>Karma</span><b>' + fmtInt(p.karma || 0) + '</b></div>' +
-            '<div class="kv"><span>Source</span><b>' + (p.source === 'hypixel-browser' ? 'Hypixel API (browser key)' : p.source === 'demo' ? 'Demo data' : 'Hypixel API') + '</b></div>' +
+            '<div class="kv"><span>Source</span><b>' + (p.source === 'hypixel-browser' ? 'Hypixel API (browser key)' : p.source === 'demo' ? 'Demo data' : p.source === 'crafty' ? 'Crafty.gg (keyless)' : 'Hypixel API') + '</b></div>' +
+            (p.craftyUrl ? '<div class="kv"><span>Crafty.gg page</span><b><a href="' + esc(p.craftyUrl) + '" target="_blank" rel="noopener" data-help="Open this player\'s Quakecraft page on Crafty.gg in a new tab (source of the keyless data).">Open ↗</a></b></div>' : '') +
             '<div class="kv"><span>Snapshots stored</span><b>' + hist.length + '</b></div>' +
             (firstTs ? '<div class="kv"><span>Tracking since</span><b>' + esc(new Date(Number(firstTs)).toLocaleDateString()) + '</b></div>' : '') +
             (lastTs ? '<div class="kv"><span>Latest snapshot</span><b>' + timeAgo(lastTs) + ' ago</b></div>' : '') +
           '</div>' +
+          rankCard +
           '<div class="card">' +
             '<h3>Snapshot source</h3>' +
             '<div class="muted small">' + (p.isDemo ? 'Demo mode seeds 4 snapshots per demo player so the tracking tables are populated.' : 'Every lookup and Refresh stores one snapshot of all numeric Quakecraft stats (latest 120 kept). Re-open this page after playing to see the gains.') + '</div>' +
           '</div>' +
         '</aside>' +
         '<main class="main">' +
+          sourceNotice +
           (p.hasPlayed === false ? '<div class="notice">This player has no <code>stats.Quake</code> data - they have not played Quakecraft yet. All values below are zeros.</div>' : '') +
           '<div class="stat-strip">' +
             miniStat('Overall Wins', fmtInt(d.total.wins)) +
@@ -1381,14 +1488,14 @@
             miniStat('Overall K/D', d.kd.toFixed(2)) +
             miniStat('Headshots', fmtInt(d.total.headshots)) +
             miniStat('Headshot %', d.headshotPct.toFixed(1) + '%') +
-            miniStat('Accuracy', d.accuracy.toFixed(1) + '%') +
+            miniStat('Accuracy', d.accuracy === null ? '—' : d.accuracy.toFixed(1) + '%') +
             miniStat('Highest Killstreak', fmtInt(d.highestKillstreak)) +
             miniStat('Coins', fmtInt(d.coins)) +
           '</div>' +
           '<div class="quake-modes">' +
             modeCard('Solo', '', [['Solo Deathmatch Kills', 'kills_dm']]) +
             modeCard('Teams', '_teams', [['Teams Deathmatch Kills', 'kills_dm_teams']]) +
-            modeCard('Solo Tournament', '_solo_tourney', []) +
+            (d.hasTourney ? modeCard('Solo Tournament', '_solo_tourney', []) : '') +
           '</div>' +
           '<div class="card">' +
             '<h3>🧮 Derived stats</h3>' +
@@ -1399,8 +1506,8 @@
             quakeTrackingHtml(history, raw) +
           '</div>' +
           '<div class="card">' +
-            '<h3>📊 ALL Quakecraft stats <span class="muted small">(raw stats.Quake)</span></h3>' +
-            quakeAllStatsHtml(raw) +
+            '<h3>📊 ALL Quakecraft stats <span class="muted small">(' + (p.partial || p.source === 'crafty' ? 'Crafty.gg keyless fields mapped to stats.Quake names' : 'raw stats.Quake') + ')</span></h3>' +
+            quakeAllStatsHtml(raw, !!(p.partial || p.source === 'crafty')) +
           '</div>' +
         '</main>' +
       '</div>';
@@ -1475,13 +1582,13 @@
     let html = '';
     if (info.static) {
       html += '<div class="notice">🌐 <b>GitHub Pages static version.</b> Live PitPanda player data, global leaderboards, similar items, skin history (Crafty.gg), price check, currency table, enchant guide, seed tools and the offline slime finder all work here. ' +
-              'Quakecraft works here too when you paste your own Hypixel API key on the Quakecraft page (kept only in this browser). ' +
+              'Quakecraft works here too <b>keyless via Crafty.gg</b> (stats, 8 leaderboards, global rankings) — paste an optional Hypixel API key on the Quakecraft page / Settings for the full raw stats. ' +
               'Local-only features (item tracking/passports, local cache, inventory-wide global search) need the Python server — run <code>python server.py</code> locally.</div>';
     } else if (info.serverless) {
-      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed. Quakecraft needs the <code>HYPIXEL_API_KEY</code> Worker secret.</div>';
+      html += '<div class="notice">☁️ <b>Cloudflare Worker + D1 version.</b> Live player data comes from PitPanda\'s public API. Item tracking, passports, enchant history, local-cache leaderboards, global item search and online sessions are stored in Cloudflare D1 — everything works here, always on, no server needed. Quakecraft stats, leaderboards and rankings work keylessly via Crafty.gg (optional <code>HYPIXEL_API_KEY</code> secret for full raw stats).</div>';
     } else if (!info.hasKey && !info.demo) {
-      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live Pit players and Quakecraft stats — ' +
-              'or restart the server with <code>--demo</code> to explore with sample data.</div>';
+      html += '<div class="notice">No Hypixel API key set yet. <a href="#/settings">Add one in Settings</a> to look up live Pit players and the full raw Quakecraft stats — ' +
+              'Quakecraft already works keylessly via Crafty.gg, or restart the server with <code>--demo</code> to explore with sample data.</div>';
     } else if (info.demo) {
       html += '<div class="notice">Demo mode is on — sample players are loaded so you can click around without an API key. ' +
               'Add a key in <a href="#/settings">Settings</a> to look up real players. Quakecraft demo players: ' +
@@ -4414,26 +4521,26 @@
     const noKeyHosting = info.static || info.serverless;
     const keySection = noKeyHosting
       ? (info.static
-          ? '<div class="notice">🌐 Static GitHub Pages version — Pit data comes from PitPanda\'s public API (no key needed). Quakecraft stats use a Hypixel API key kept only in this browser (below). Saving a server-wide key needs the local Python server.</div>' +
-            '<h3>Hypixel API key (browser only — Quakecraft on static Pages)</h3>' +
-            '<p class="muted small">Stored in <code>localStorage</code> as <code>pt_hypixel_key</code> (only if browser preferences are on) and sent only to <code>api.hypixel.net</code> when you look up Quakecraft stats.</p>' +
+          ? '<div class="notice">🌐 Static GitHub Pages version — Pit data comes from PitPanda\'s public API (no key needed). Quakecraft stats, leaderboards and global rankings come <b>keyless from Crafty.gg</b> (no key needed). Optionally paste a Hypixel API key kept only in this browser (below) for the full raw <code>stats.Quake</code> fields. Saving a server-wide key needs the local Python server.</div>' +
+            '<h3>Hypixel API key (browser only — optional full Quakecraft stats on static Pages)</h3>' +
+            '<p class="muted small">Stored in <code>localStorage</code> as <code>pt_hypixel_key</code> (only if browser preferences are on) and sent only to <code>api.hypixel.net</code> when you look up Quakecraft stats. Without it, Quakecraft uses keyless Crafty.gg data.</p>' +
             '<form id="quakeKeySettingsForm" class="inline-form" autocomplete="off">' +
-              '<input id="quakeKeySettingsInput" type="password" placeholder="Paste your Hypixel API key" value="' + esc(browserHypixelKey()) + '" data-help="Hypixel API key stored only in this browser for Quakecraft lookups on the static GitHub Pages version.">' +
-              '<button class="btn" type="submit" data-help="Save this browser-only Hypixel API key for Quakecraft lookups.">Save browser key</button>' +
+              '<input id="quakeKeySettingsInput" type="password" placeholder="Paste your Hypixel API key (optional)" value="' + esc(browserHypixelKey()) + '" data-help="Optional Hypixel API key stored only in this browser for the full Quakecraft stats on the static GitHub Pages version.">' +
+              '<button class="btn" type="submit" data-help="Save this optional browser-only Hypixel API key for full Quakecraft stats.">Save browser key</button>' +
               '<button class="btn ghost" type="button" id="quakeKeyClear" data-help="Remove the browser-only Hypixel API key from this browser.">Clear browser key</button>' +
             '</form>' +
             '<div id="quakeKeySettingsMsg"></div>'
-          : '<div class="notice">☁️ Cloudflare Worker + D1 version — Pit data comes from PitPanda\'s public API, so a Hypixel API key isn\'t needed for Pit. ' +
+          : '<div class="notice">☁️ Cloudflare Worker + D1 version — Pit data comes from PitPanda\'s public API, so a Hypixel API key isn\'t needed for Pit. Quakecraft stats, leaderboards and global rankings come <b>keyless from Crafty.gg</b>. ' +
             (info.hasKey
-              ? 'A <code>HYPIXEL_API_KEY</code> Worker secret is configured, so Quakecraft stats work.'
-              : 'Quakecraft stats need the <code>HYPIXEL_API_KEY</code> Worker secret (<code>wrangler secret put HYPIXEL_API_KEY</code>).') + '</div>')
-      : '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b></p>' +
+              ? 'A <code>HYPIXEL_API_KEY</code> Worker secret is configured, so the full raw <code>stats.Quake</code> fields are shown too.'
+              : 'Optionally set the <code>HYPIXEL_API_KEY</code> Worker secret (<code>wrangler secret put HYPIXEL_API_KEY</code>) for the full raw <code>stats.Quake</code> fields.') + '</div>')
+      : '<p>Hypixel API key: <b class="' + (info.hasKey ? 'ok' : 'bad') + '">' + (info.hasKey ? 'Configured' : 'Not set') + '</b> <span class="muted small">(optional for Quakecraft — Crafty.gg keyless data works without it)</span></p>' +
         '<form id="keyForm" class="inline-form" autocomplete="off">' +
           '<input id="keyInput" type="password" placeholder="Paste your Hypixel API key">' +
           '<button class="btn" type="submit">Save key</button>' +
         '</form>' +
         '<p class="muted small">Get a free key at <a href="https://developer.hypixel.net/" target="_blank" rel="noopener">developer.hypixel.net</a> ' +
-        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>. It powers live Pit lookups and <b>Quakecraft stats</b>.</p>' +
+        '(create an app → API key). The key is stored locally in <code>data/config.json</code> and only sent to <code>api.hypixel.net</code>. It powers live Pit lookups and the <b>full raw Quakecraft stats</b> (without it, Quakecraft uses keyless Crafty.gg data).</p>' +
         '<div id="keyMsg"></div>';
     app.innerHTML =
       '<div class="card narrow">' +
@@ -4472,8 +4579,9 @@
         '<h3>Data Sources</h3>' +
         '<ul class="source-list">' +
           '<li><b class="ok">PitPanda public API</b> — keyless fallback, active right now: cached Pit player stats, global leaderboards, global ranks, scammer flags, random players.</li>' +
+          '<li><b class="ok">Crafty.gg public API</b> — keyless Quakecraft stats (solo/teams wins, kills, deaths, headshots, killstreaks, K/D, kills/shot, coins, godlikes, dash cooldown, trigger seconds, highest killstreak), Quakecraft leaderboards (8 boards) and global Quakecraft rankings. No key needed.</li>' +
           (info.serverless ? '<li><b class="ok">Cloudflare D1</b> — item tracking, item events, snapshots, Quakecraft snapshots, leaderboard cache and presence sessions.</li>' : '') +
-          '<li><b>Hypixel API</b> — live data (inventories, loadout, item tracking, online status) and <b>ALL Quakecraft stats</b> (<code>stats.Quake</code>); needs a free key above (or a browser key on static Pages).</li>' +
+          '<li><b>Hypixel API</b> — live Pit data (inventories, loadout, item tracking, online status); optional for the complete raw Quakecraft <code>stats.Quake</code> fields (shots fired, distance, tournament, map votes, cosmetics, settings, weekly/monthly kills).</li>' +
           '<li><b>Mojang API</b> — username → UUID resolution.</li>' +
           '<li><b>Crafatar</b> — player avatars.</li>' +
         '</ul>' +
@@ -5067,7 +5175,7 @@
     } else if (path === '/players') {
       await renderPlayersHub(app, parsed.query);
     } else if (path === '/quake') {
-      await renderQuake(app, (parsed.query.get('q') || '').trim());
+      await renderQuake(app, (parsed.query.get('q') || '').trim(), parsed.query);
     } else if (path.indexOf('/quake/') === 0) {
       await renderQuake(app, decodeURIComponent(path.slice('/quake/'.length)));
     } else if (path === '/wrapped') {

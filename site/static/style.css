@@ -1400,3 +1400,9 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 .up { color: var(--accent); }
 .down { color: var(--red); }
 .flat { color: var(--muted); }
+
+/* Quakecraft leaderboards (Crafty.gg keyless boards) */
+.quake-lb-controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.quake-lb-controls select { background: var(--card2); color: var(--text); border: 1px solid var(--border2); border-radius: 8px; padding: 6px 8px; }
+.quake-lb-btns { display: flex; gap: 6px; }
+.quake-lb-table td, .quake-lb-table th { padding: 6px 9px; font-size: 13px; }

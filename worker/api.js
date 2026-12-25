@@ -75,8 +75,8 @@ async function apiInfo(env) {
     static: false,
     serverless: true,
     runtime: 'cloudflare-worker',
-    quake: { hasKey: !!hypixelKey, demo: false },
-    sources: { hypixel: !!hypixelKey, pitpanda: true, mojang: true, skins: true },
+    quake: { hasKey: !!hypixelKey, demo: false, keyless: true, source: 'crafty.gg' },
+    sources: { hypixel: !!hypixelKey, pitpanda: true, crafty: true, mojang: true, skins: true },
     avatarProviders: [],
     skinProviders: ['pitpal.rocks', 'mc-heads.net', 'minotar.net', 'crafatar.com', 'crafty.gg', 'mineskin.eu', 'minecraftapi.net', 'mcprofiles.me', 'names.amplitudes.me', 'mojang'],
   };
@@ -148,65 +148,186 @@ async function apiPlayer(env, ident) {
 
 /* ---------------- /api/quake and /api/quake/<ident> ---------------- */
 
+const CRAFTY_BASE = 'https://api.crafty.gg/api/v2';
+const CRAFTY_QUAKE_BOARDS = [
+  { id: 'quake.kills', label: 'Kills' },
+  { id: 'quake.wins', label: 'Wins' },
+  { id: 'quake.headshots', label: 'Headshots' },
+  { id: 'quake.killstreaks', label: 'Killstreaks' },
+  { id: 'quake.highest_killstreak', label: 'Highest Killstreak' },
+  { id: 'quake.godlikes', label: 'Godlikes' },
+  { id: 'quake.coins', label: 'Coins' },
+  { id: 'quake.deaths', label: 'Deaths' },
+];
+
+function craftyGet(path) {
+  return fetchJson(CRAFTY_BASE + path, {}, 18000);
+}
+
+/* Crafty.gg /hypixel/games/quake -> Hypixel-like stats.Quake field names (keyless subset). */
+function mapCraftyQuakeStats(cs) {
+  const out = {};
+  if (!cs || typeof cs !== 'object') return out;
+  if (cs.coins !== undefined && cs.coins !== null) out.coins = cs.coins;
+  for (const mode of cs.modes || []) {
+    if (!mode || typeof mode !== 'object') continue;
+    const mid = String(mode.id || '');
+    const suffix = mid === 'solo' ? '' : (mid === 'teams' ? '_teams' : '_' + mid);
+    for (const key of ['wins', 'kills', 'deaths', 'headshots', 'killstreaks', 'kills_per_shot', 'headshots_per_kill', 'kd']) {
+      if (mode[key] !== undefined && mode[key] !== null) out[key + suffix] = mode[key];
+    }
+  }
+  for (const key of ['godlikes', 'dash_cooldown', 'trigger_seconds', 'highest_killstreak']) {
+    if (cs[key] !== undefined && cs[key] !== null) out[key] = cs[key];
+  }
+  const prefix = cs.prefix;
+  if (prefix && typeof prefix === 'object') {
+    out.prefix = prefix;
+    const text = (prefix.runs || []).map((r) => (r && r.text) || '').join('');
+    if (text) out.kill_prefix = text;
+  }
+  return out;
+}
+
+async function craftyQuakeRankings(uuid) {
+  try {
+    const resp = await craftyGet('/players/' + encodeURIComponent(uuid) + '/hypixel/leaderboards');
+    const boards = (resp && resp.data && resp.data.boards) || [];
+    const out = [];
+    for (const row of boards) {
+      const board = (row && row.board) || {};
+      if (board.scope !== 'quake' || row.value === null || row.value === undefined) continue;
+      out.push({ id: board.id, stat: board.stat, value: row.value, position: row.position, out_of: row.out_of, ahead: row.ahead });
+    }
+    return out;
+  } catch (e) { return []; }
+}
+
+async function fetchQuakeCrafty(ident) {
+  let prof;
+  try {
+    prof = await craftyGet('/players/' + encodeURIComponent(ident));
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/HTTP (400|404)/.test(msg)) throw new Error('Player ' + ident + ' was not found on Crafty.gg.');
+    throw new Error('Could not reach Crafty.gg (' + msg + ').');
+  }
+  const pd = (prof && prof.data) || {};
+  if (!pd.uuid) throw new Error('Player ' + ident + ' was not found on Crafty.gg.');
+  const uuid = dashUuid(pd.uuid);
+  const name = pd.username || ident;
+  let game;
+  try { game = await craftyGet('/players/' + encodeURIComponent(uuid) + '/hypixel/games/quake'); }
+  catch (e) { throw new Error('Crafty.gg Quakecraft lookup failed: ' + String((e && e.message) || e)); }
+  const gd = (game && game.data) || {};
+  const cs = (gd.stats && typeof gd.stats === 'object') ? gd.stats : {};
+  const stats = mapCraftyQuakeStats(cs);
+  let hd = {};
+  try { const hyp = await craftyGet('/players/' + encodeURIComponent(uuid) + '/hypixel'); hd = (hyp && hyp.data) || {}; } catch (e) { hd = {}; }
+  const rank = (hd.rank && typeof hd.rank === 'object') ? hd.rank : {};
+  const rankings = await craftyQuakeRankings(uuid);
+  const now = Date.now();
+  return {
+    uuid, name, displayname: name, formattedName: name,
+    rank: rank.label || rank.id || '',
+    online: false, gameType: '', lastLogin: null, lastLogout: null,
+    mostRecentGameType: gd.played ? 'QUAKECRAFT' : null,
+    networkExp: null, achievementPoints: hd.achievement_points, karma: hd.karma,
+    networkLevel: hd.network_level, firstLogin: hd.first_login, guild: hd.guild,
+    stats, hasPlayed: !!(gd.played || Object.keys(stats).length),
+    source: 'crafty', sources: ['crafty'], partial: true, rankings,
+    craftyUrl: 'https://crafty.gg/@' + encodeURIComponent(name) + '/hypixel?game=quake',
+    crafty: { quake: cs, fetchedAt: gd.fetched_at, cached: gd.cached },
+    updatedAt: now,
+  };
+}
+
+async function apiQuakeLeaderboard(qs) {
+  let board = (qs.get('board') || 'quake.kills').trim();
+  if (!CRAFTY_QUAKE_BOARDS.some((b) => b.id === board)) board = 'quake.kills';
+  const page = Math.max(1, Math.min(500, intParam(qs, 'page', 1) || 1));
+  try {
+    const j = await craftyGet('/hypixel/boards/' + encodeURIComponent(board) + '?page=' + page);
+    const d = (j && j.data) || {};
+    const players = (d.players || []).map((p) => ({
+      uuid: dashUuid(p.uuid || ''), name: p.username || '?', position: p.position, value: p.value,
+      rank: (p.rank && p.rank.label) || '', guild: (p.guild && p.guild.name) || '', networkLevel: p.network_level,
+    }));
+    return {
+      success: true, board, boardLabel: (CRAFTY_QUAKE_BOARDS.find((b) => b.id === board) || {}).label || board,
+      boards: CRAFTY_QUAKE_BOARDS, page: d.page || page, total: d.total, players, source: 'crafty.gg',
+    };
+  } catch (e) {
+    return { success: false, error: 'Crafty.gg leaderboard error: ' + String((e && e.message) || e) };
+  }
+}
+
 async function apiQuake(env, ident) {
   const db = env.DB;
   ident = String(ident || '').trim();
   if (!ident) {
     let recent = [];
     try { recent = await DB.recentQuakePlayers(db, 12); } catch (e) { /* table may not exist yet */ }
-    return { success: true, recent, demo: false, demoPlayers: [] };
+    return { success: true, recent, demo: false, demoPlayers: [], boards: CRAFTY_QUAKE_BOARDS, source: 'crafty.gg' };
   }
   const key = String(env.HYPIXEL_API_KEY || '').trim();
-  if (!key) {
-    return {
-      success: false, needsKey: true,
-      error: "Quakecraft stats come from the Hypixel API. Set the HYPIXEL_API_KEY secret on this Worker (wrangler secret put HYPIXEL_API_KEY) - or open the local server / Render and add a key in Settings.",
-    };
+  let data = null;
+  const errors = [];
+  if (key) {
+    try {
+      const uuid = await resolveUuid(ident);
+      const resp = await fetchJson('https://api.hypixel.net/v2/player?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 20000);
+      if (!resp || !resp.success) throw new Error((resp && resp.cause) || 'Hypixel API request failed.');
+      const player = resp.player;
+      if (!player) throw new Error('Player not found on Hypixel.');
+      let status = null;
+      try { status = await fetchJson('https://api.hypixel.net/v2/status?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 10000); } catch (e) { status = null; }
+      const rawStats = player.stats && player.stats.Quake;
+      const stats = rawStats && typeof rawStats === 'object' ? rawStats : {};
+      const session = (status && status.session) || {};
+      const now = Date.now();
+      data = {
+        uuid: player.uuid ? dashUuid(player.uuid) : uuid,
+        name: player.displayname || ident,
+        displayname: player.displayname || ident,
+        formattedName: player.displayname || ident,
+        rank: player.newPackageRank || player.packageRank || player.rank || '',
+        online: !!session.online,
+        gameType: session.gameType || '',
+        lastLogin: player.lastLogin,
+        lastLogout: player.lastLogout,
+        mostRecentGameType: player.mostRecentGameType,
+        networkExp: player.networkExp,
+        achievementPoints: player.achievementPoints,
+        karma: player.karma,
+        stats,
+        hasPlayed: Object.keys(stats).length > 0,
+        source: 'hypixel',
+        sources: ['hypixel', 'mojang'],
+        updatedAt: now,
+      };
+      data.rankings = await craftyQuakeRankings(data.uuid);
+      data.craftyUrl = 'https://crafty.gg/@' + encodeURIComponent(data.name) + '/hypixel?game=quake';
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      let he = msg;
+      if (msg.indexOf('HTTP 403') !== -1) he = 'Hypixel API rejected the key (403).';
+      else if (msg.indexOf('HTTP 429') !== -1) he = 'Hypixel API rate limit reached (429).';
+      else if (/Could not resolve player/i.test(msg)) he = 'Could not find a Minecraft account named ' + ident + '.';
+      errors.push('Hypixel: ' + he);
+      data = null;
+    }
   }
-  try {
-    const uuid = await resolveUuid(ident);
-    const resp = await fetchJson('https://api.hypixel.net/v2/player?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 20000);
-    if (!resp || !resp.success) throw new Error((resp && resp.cause) || 'Hypixel API request failed.');
-    const player = resp.player;
-    if (!player) throw new Error('Player not found on Hypixel.');
-    let status = null;
-    try { status = await fetchJson('https://api.hypixel.net/v2/status?uuid=' + encodeURIComponent(uuid), { headers: { 'API-Key': key } }, 10000); } catch (e) { status = null; }
-    const rawStats = player.stats && player.stats.Quake;
-    const stats = rawStats && typeof rawStats === 'object' ? rawStats : {};
-    const session = (status && status.session) || {};
-    const now = Date.now();
-    const data = {
-      uuid: player.uuid ? dashUuid(player.uuid) : uuid,
-      name: player.displayname || ident,
-      displayname: player.displayname || ident,
-      formattedName: player.displayname || ident,
-      rank: player.newPackageRank || player.packageRank || player.rank || '',
-      online: !!session.online,
-      gameType: session.gameType || '',
-      lastLogin: player.lastLogin,
-      lastLogout: player.lastLogout,
-      mostRecentGameType: player.mostRecentGameType,
-      networkExp: player.networkExp,
-      achievementPoints: player.achievementPoints,
-      karma: player.karma,
-      stats,
-      hasPlayed: Object.keys(stats).length > 0,
-      source: 'hypixel',
-      sources: ['hypixel', 'mojang'],
-      updatedAt: now,
-    };
-    try { await DB.saveQuakeSnapshot(db, data.uuid, data.name, stats, now); } catch (e) { /* keep lookup working */ }
-    let history = [];
-    try { history = await DB.getQuakeHistory(db, data.uuid); } catch (e) { history = []; }
-    return { success: true, data, history };
-  } catch (e) {
-    const msg = String((e && e.message) || e);
-    let error = msg;
-    if (msg.indexOf('HTTP 403') !== -1) error = 'Hypixel API rejected the key (403). Check the HYPIXEL_API_KEY secret on this Worker.';
-    else if (msg.indexOf('HTTP 429') !== -1) error = 'Hypixel API rate limit reached (429). Wait a moment and try again.';
-    else if (/Could not resolve player/i.test(msg)) error = 'Could not find a Minecraft account named ' + ident + '.';
-    return { success: false, error };
+  if (!data) {
+    try { data = await fetchQuakeCrafty(ident); }
+    catch (e) { errors.push('Crafty.gg: ' + String((e && e.message) || e)); }
   }
+  if (!data) return { success: false, error: errors.join('; ') || 'Could not load Quakecraft stats.' };
+  const now = Date.now();
+  try { await DB.saveQuakeSnapshot(db, data.uuid, data.name, data.stats, now); } catch (e) { /* keep lookup working */ }
+  let history = [];
+  try { history = await DB.getQuakeHistory(db, data.uuid); } catch (e) { history = []; }
+  return { success: true, data, history, keyless: data.source === 'crafty' };
 }
 
 /* ---------------- leaderboards ---------------- */
@@ -1222,6 +1343,7 @@ export async function handleApi(request, env, url) {
   if (path === '/api/info') return json(await apiInfo(env));
 
   if (path === '/api/quake') return json(await apiQuake(env, ''));
+  if (path === '/api/quake/leaderboard') return json(await apiQuakeLeaderboard(qs));
   if (path.startsWith('/api/quake/')) {
     const ident = decodeURIComponent(path.slice('/api/quake/'.length)).trim();
     return json(await apiQuake(env, ident));

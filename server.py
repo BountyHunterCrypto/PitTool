@@ -1236,8 +1236,155 @@ def fetch_quake_player(ident: str, api_key: str) -> dict:
     }
 
 
+CRAFTY_BASE = "https://api.crafty.gg/api/v2"
+CRAFTY_QUAKE_BOARDS = [
+    {"id": "quake.kills", "label": "Kills"},
+    {"id": "quake.wins", "label": "Wins"},
+    {"id": "quake.headshots", "label": "Headshots"},
+    {"id": "quake.killstreaks", "label": "Killstreaks"},
+    {"id": "quake.highest_killstreak", "label": "Highest Killstreak"},
+    {"id": "quake.godlikes", "label": "Godlikes"},
+    {"id": "quake.coins", "label": "Coins"},
+    {"id": "quake.deaths", "label": "Deaths"},
+]
+
+
+def crafty_get(path: str):
+    return _http_json(CRAFTY_BASE + path, timeout=20)
+
+
+def map_crafty_quake_stats(cs: dict) -> dict:
+    """Crafty.gg /hypixel/games/quake -> Hypixel-like stats.Quake field names (keyless subset)."""
+    out = {}
+    if not isinstance(cs, dict):
+        return out
+    if cs.get("coins") is not None:
+        out["coins"] = cs["coins"]
+    for mode in cs.get("modes") or []:
+        if not isinstance(mode, dict):
+            continue
+        mid = str(mode.get("id") or "")
+        suffix = "" if mid == "solo" else ("_teams" if mid == "teams" else "_" + mid)
+        for key in ("wins", "kills", "deaths", "headshots", "killstreaks", "kills_per_shot", "headshots_per_kill", "kd"):
+            if mode.get(key) is not None:
+                out[key + suffix] = mode[key]
+    for key in ("godlikes", "dash_cooldown", "trigger_seconds", "highest_killstreak"):
+        if cs.get(key) is not None:
+            out[key] = cs[key]
+    prefix = cs.get("prefix")
+    if isinstance(prefix, dict):
+        out["prefix"] = prefix
+        text = "".join(str(r.get("text") or "") for r in (prefix.get("runs") or []) if isinstance(r, dict))
+        if text:
+            out["kill_prefix"] = text
+    return out
+
+
+def crafty_quake_rankings(uuid: str) -> list[dict]:
+    """Player's global positions on Crafty's Quakecraft boards (best effort)."""
+    try:
+        resp = crafty_get("/players/" + urllib.parse.quote(uuid) + "/hypixel/leaderboards")
+    except Exception:
+        return []
+    out = []
+    for row in ((resp.get("data") or {}).get("boards") or []):
+        if not isinstance(row, dict):
+            continue
+        board = row.get("board") or {}
+        if board.get("scope") != "quake" or row.get("value") is None:
+            continue
+        out.append({
+            "id": board.get("id"), "stat": board.get("stat"), "value": row.get("value"),
+            "position": row.get("position"), "out_of": row.get("out_of"), "ahead": row.get("ahead"),
+        })
+    return out
+
+
+def fetch_quake_crafty(ident: str) -> dict:
+    """Keyless Quakecraft lookup through Crafty.gg's public API (same stats their site shows)."""
+    ident = (ident or "").strip()
+    if not ident:
+        raise RuntimeError("Enter a player name or UUID.")
+    try:
+        prof = crafty_get("/players/" + urllib.parse.quote(ident))
+    except urllib.error.HTTPError as exc:
+        if exc.code in (400, 404):
+            raise RuntimeError(f"Player {ident!r} was not found on Crafty.gg.")
+        raise RuntimeError(f"Crafty.gg lookup failed (HTTP {exc.code}).")
+    except Exception as exc:
+        raise RuntimeError(f"Could not reach Crafty.gg: {exc}")
+    pd = prof.get("data") if isinstance(prof, dict) else None
+    if not isinstance(pd, dict) or not pd.get("uuid"):
+        raise RuntimeError(f"Player {ident!r} was not found on Crafty.gg.")
+    uuid = dash_uuid(str(pd["uuid"]))
+    name = str(pd.get("username") or ident)
+    try:
+        game = crafty_get("/players/" + urllib.parse.quote(uuid) + "/hypixel/games/quake")
+        gd = game.get("data") if isinstance(game, dict) and isinstance(game.get("data"), dict) else {}
+    except Exception as exc:
+        raise RuntimeError(f"Crafty.gg Quakecraft lookup failed: {exc}")
+    cs = gd.get("stats") if isinstance(gd.get("stats"), dict) else {}
+    stats = map_crafty_quake_stats(cs)
+    try:
+        hyp = crafty_get("/players/" + urllib.parse.quote(uuid) + "/hypixel")
+        hd = hyp.get("data") if isinstance(hyp, dict) and isinstance(hyp.get("data"), dict) else {}
+    except Exception:
+        hd = {}
+    rank = hd.get("rank") if isinstance(hd.get("rank"), dict) else {}
+    rankings = crafty_quake_rankings(uuid)
+    now = int(time.time() * 1000)
+    return {
+        "uuid": uuid, "name": name, "displayname": name, "formattedName": name,
+        "rank": rank.get("label") or rank.get("id") or "",
+        "online": False, "gameType": "", "lastLogin": None, "lastLogout": None,
+        "mostRecentGameType": "QUAKECRAFT" if gd.get("played") else None,
+        "networkExp": None, "achievementPoints": hd.get("achievement_points"), "karma": hd.get("karma"),
+        "networkLevel": hd.get("network_level"), "firstLogin": hd.get("first_login"), "guild": hd.get("guild"),
+        "stats": stats, "hasPlayed": bool(gd.get("played") or stats),
+        "source": "crafty", "sources": ["crafty"],
+        "partial": True, "rankings": rankings,
+        "craftyUrl": "https://crafty.gg/@" + urllib.parse.quote(name) + "/hypixel?game=quake",
+        "crafty": {"quake": cs, "fetchedAt": gd.get("fetched_at"), "cached": gd.get("cached")},
+        "updatedAt": now,
+    }
+
+
+def api_quake_leaderboard(board: str = "quake.kills", page: int = 1) -> dict:
+    """Quakecraft leaderboard from Crafty.gg (keyless): 8 boards, 50 players per page."""
+    valid = {b["id"]: b["label"] for b in CRAFTY_QUAKE_BOARDS}
+    board = board if board in valid else "quake.kills"
+    try:
+        page = max(1, min(500, int(page or 1)))
+    except Exception:
+        page = 1
+    try:
+        j = crafty_get("/hypixel/boards/" + urllib.parse.quote(board) + "?page=" + str(page))
+    except Exception as exc:
+        return {"success": False, "error": f"Crafty.gg leaderboard error: {exc}"}
+    d = j.get("data") if isinstance(j, dict) and isinstance(j.get("data"), dict) else {}
+    players = []
+    for p in d.get("players") or []:
+        if not isinstance(p, dict):
+            continue
+        guild = p.get("guild") if isinstance(p.get("guild"), dict) else {}
+        rank = p.get("rank") if isinstance(p.get("rank"), dict) else {}
+        players.append({
+            "uuid": dash_uuid(str(p.get("uuid") or "")), "name": p.get("username") or "?",
+            "position": p.get("position"), "value": p.get("value"),
+            "rank": rank.get("label") or "", "guild": guild.get("name") or "",
+            "networkLevel": p.get("network_level"),
+        })
+    return {
+        "success": True, "board": board, "boardLabel": valid[board],
+        "boards": CRAFTY_QUAKE_BOARDS, "page": d.get("page") or page,
+        "total": d.get("total"), "players": players, "source": "crafty.gg",
+    }
+
+
 def api_quake(ident: str = "", refresh: bool = False) -> dict:
-    """All Quakecraft stats for a player (Hypixel API key) + tracked snapshot history."""
+    """Quakecraft stats + tracked snapshot history.
+    With a Hypixel API key: full raw stats.Quake. Without a key: keyless subset from Crafty.gg.
+    Always attaches Crafty's global Quakecraft rankings when available."""
     ident = (ident or "").strip()
     now = int(time.time() * 1000)
     if not ident:
@@ -1246,6 +1393,7 @@ def api_quake(ident: str = "", refresh: bool = False) -> dict:
         return {
             "success": True, "recent": recent, "demo": DEMO_MODE,
             "demoPlayers": [p["name"] for p in demo_quake_players()] if DEMO_MODE else [],
+            "boards": CRAFTY_QUAKE_BOARDS, "source": "crafty.gg",
         }
     if DEMO_MODE:
         demo = demo_quake_player(ident)
@@ -1258,20 +1406,28 @@ def api_quake(ident: str = "", refresh: bool = False) -> dict:
             return {"success": True, "data": demo, "history": history}
         return {"success": False, "error": "Demo mode: Quakecraft demo players are " + ", ".join(p["name"] for p in demo_quake_players()) + "."}
     api_key = get_api_key()
-    if not api_key:
-        return {
-            "success": False, "needsKey": True,
-            "error": "Quakecraft stats come from the Hypixel API and need a free API key. Add one in Settings (or set HYPIXEL_API_KEY on the server).",
-        }
-    try:
-        data = fetch_quake_player(ident, api_key)
-    except (RuntimeError, LookupError) as exc:
-        return {"success": False, "error": str(exc)}
+    data = None
+    errors = []
+    if api_key:
+        try:
+            data = fetch_quake_player(ident, api_key)
+            data["rankings"] = crafty_quake_rankings(data["uuid"])
+            data["craftyUrl"] = "https://crafty.gg/@" + urllib.parse.quote(data["name"]) + "/hypixel?game=quake"
+        except (RuntimeError, LookupError) as exc:
+            errors.append(f"Hypixel: {exc}")
+            data = None
+    if data is None:
+        try:
+            data = fetch_quake_crafty(ident)
+        except Exception as exc:
+            errors.append(f"Crafty.gg: {exc}")
+    if data is None:
+        return {"success": False, "error": "; ".join(errors) or "Could not load Quakecraft stats."}
     with db_connect() as conn:
         save_quake_snapshot(conn, data["uuid"], data["name"], data["stats"], now)
         conn.commit()
         history = get_quake_history(conn, data["uuid"])
-    return {"success": True, "data": data, "history": history}
+    return {"success": True, "data": data, "history": history, "keyless": data.get("source") == "crafty"}
 
 
 POSITION_STATS = [
@@ -4866,10 +5022,11 @@ def api_info() -> dict:
         "demoPlayers": demo,
         "cachedPlayers": players,
         "itemCount": items,
-        "quake": {"hasKey": bool(get_api_key()), "demo": DEMO_MODE},
+        "quake": {"hasKey": bool(get_api_key()), "demo": DEMO_MODE, "keyless": True, "source": "crafty.gg"},
         "sources": {
             "hypixel": bool(get_api_key()),
             "pitpanda": True,
+            "crafty": True,
             "mojang": True,
             "skins": True,
         },
@@ -5514,6 +5671,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_info())
             elif path == "/api/quake":
                 self._json(200, api_quake(""))
+            elif path == "/api/quake/leaderboard":
+                try:
+                    page = int(qs.get("page", ["1"])[0] or 1)
+                except Exception:
+                    page = 1
+                self._json(200, api_quake_leaderboard(qs.get("board", ["quake.kills"])[0], page))
             elif path.startswith("/api/quake/"):
                 ident = urllib.parse.unquote(path[len("/api/quake/"):]).strip()
                 refresh = (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
@@ -6077,6 +6240,32 @@ def run_tests() -> int:
     assert demo_quake_player(dq["uuid"]) is not None
     assert demo_quake_player("nobody-here") is None
     qconn.close()
+
+    # Crafty.gg keyless Quakecraft mapping -> Hypixel-like stats.Quake field names
+    cq = map_crafty_quake_stats({
+        "coins": 66629366,
+        "modes": [
+            {"id": "solo", "kd": 2.8, "wins": 73095, "kills": 2075275, "deaths": 739994, "headshots": 98888, "killstreaks": 155039, "kills_per_shot": 0.54, "headshots_per_kill": 0.07},
+            {"id": "teams", "kd": 3.43, "wins": 9365, "kills": 508000, "deaths": 148031, "headshots": 49724, "killstreaks": 53324, "kills_per_shot": 0.46, "headshots_per_kill": 0.1},
+        ],
+        "prefix": {"runs": [{"text": "[2M]"}]}, "godlikes": 1002, "dash_cooldown": 5, "trigger_seconds": 0.85, "highest_killstreak": 78,
+    })
+    eq(cq["coins"], 66629366)
+    eq(cq["wins"], 73095)
+    eq(cq["kills"], 2075275)
+    eq(cq["wins_teams"], 9365)
+    eq(cq["kills_teams"], 508000)
+    eq(cq["kills_per_shot"], 0.54)
+    eq(cq["kills_per_shot_teams"], 0.46)
+    eq(cq["godlikes"], 1002)
+    eq(cq["dash_cooldown"], 5)
+    eq(cq["trigger_seconds"], 0.85)
+    eq(cq["highest_killstreak"], 78)
+    eq(cq["kill_prefix"], "[2M]")
+    eq(len(CRAFTY_QUAKE_BOARDS), 8)
+    eq(CRAFTY_QUAKE_BOARDS[0]["id"], "quake.kills")
+    eq(map_crafty_quake_stats({}), {})
+    eq(map_crafty_quake_stats(None), {})
 
     print(f"{passed} tests passed")
     return 0
