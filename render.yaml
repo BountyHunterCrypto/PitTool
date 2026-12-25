@@ -11,6 +11,11 @@ services:
     envVars:
       - key: PYTHONUNBUFFERED
         value: "1"
+      # Render generates a strong admin token itself (no key/paste needed). It locks
+      # POST /api/config so random visitors cannot overwrite your saved Hypixel key.
+      # Read the generated value in Render → your service → Environment.
+      - key: PITTOOL_ADMIN_TOKEN
+        generateValue: true
       # Optional: paste a Hypixel API key here in Render (or leave blank and use
       # PitPanda's public cache). Env vars survive restarts, unlike data/config.json.
       - key: HYPIXEL_API_KEY

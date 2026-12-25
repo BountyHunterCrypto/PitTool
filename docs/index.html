@@ -31,8 +31,16 @@
         <button type="button" data-mode="obf" data-help="Cover player names, skins, faces and nonce codes with blocks.">Obscure</button>
       </div>
       <form id="searchForm" class="topsearch" autocomplete="off">
-        <input id="searchInput" type="text" placeholder="Search anything: players, items, enchants…  ( / )" aria-label="Global search: players, items, enchants, leaderboards" data-help="Global search: type anything — a player name/UUID, an item name (e.g. bread), an enchant (e.g. exe, tier 3 exe) or a feature. Press / to focus this box.">
-        <button type="submit" data-help="Search everything: players, items in inventories, enchants, leaderboards and pages.">🔍</button>
+        <select id="searchMode" class="topsearch-mode" aria-label="What to search for" data-help="Choose WHAT to search: Everything (default), Players (opens the player profile / finds any Pit player), Items, Enchants, Prices &amp; currency, or Pages &amp; tools.">
+          <option value="all" selected>🔎 All</option>
+          <option value="players">👤 Players</option>
+          <option value="items">📦 Items</option>
+          <option value="enchants">✨ Enchants</option>
+          <option value="prices">💰 Prices</option>
+          <option value="pages">📄 Pages</option>
+        </select>
+        <input id="searchInput" type="text" placeholder="Search anything…  ( / )" aria-label="Search: players, items, enchants, prices" data-help="Type your search. Use the dropdown on the left to pick what to search: Everything, Players, Items, Enchants, Prices or Pages. Press / to focus this box.">
+        <button type="submit" data-help="Search with the selected type (All, Players, Items, Enchants, Prices, Pages).">🔍</button>
         <div id="acList" class="ac-list"></div>
       </form>
     </div>

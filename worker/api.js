@@ -403,6 +403,67 @@ async function apiLeaderboardPlayer(env, qs) {
   };
 }
 
+/* ---------------- Pit achievements catalogue (Hypixel public resources, keyless) ---------------- */
+
+function transformPitAchievements(resp) {
+  const games = (resp && resp.achievements) || {};
+  const pit = games.pit || {};
+  const one = [];
+  for (const key of Object.keys(pit.one_time || {})) {
+    const a = pit.one_time[key] || {};
+    one.push({
+      key, name: a.name || key.replace(/_/g, ' '), description: a.description || '',
+      points: Number(a.points) || 0, gamePercentUnlocked: a.gamePercentUnlocked, globalPercentUnlocked: a.globalPercentUnlocked,
+    });
+  }
+  const tiered = [];
+  for (const key of Object.keys(pit.tiered || {})) {
+    const a = pit.tiered[key] || {};
+    const tiers = (a.tiers || []).filter((t) => t && typeof t === 'object')
+      .map((t) => ({ tier: Number(t.tier) || 0, points: Number(t.points) || 0, amount: t.amount }))
+      .sort((x, y) => x.tier - y.tier);
+    tiered.push({
+      key, name: a.name || key.replace(/_/g, ' '), description: a.description || '', tiers,
+      maxPoints: tiers.reduce((s, t) => s + t.points, 0),
+    });
+  }
+  one.sort((a, b) => (b.points - a.points) || String(a.name).localeCompare(String(b.name)));
+  tiered.sort((a, b) => String(a.name).localeCompare(String(b.name)));
+  return {
+    success: true, source: 'api.hypixel.net /v2/resources/achievements',
+    lastUpdated: resp ? resp.lastUpdated : null, oneTime: one, tiered,
+    totalPoints: one.reduce((s, a) => s + a.points, 0) + tiered.reduce((s, t) => s + t.maxPoints, 0),
+  };
+}
+
+async function apiAchievements() {
+  const url = 'https://api.hypixel.net/v2/resources/achievements';
+  try {
+    let data = null;
+    let cache = null;
+    let cacheKey = null;
+    try {
+      cache = caches.default;
+      cacheKey = new Request(url, { method: 'GET' });
+      const hit = await cache.match(cacheKey);
+      if (hit) data = await hit.json();
+    } catch (e) { cache = null; }
+    if (!data) {
+      data = await fetchJson(url, {}, 20000);
+      if (cache && cacheKey) {
+        try {
+          await cache.put(cacheKey, new Response(JSON.stringify(data), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=43200' },
+          }));
+        } catch (e) { /* ignore */ }
+      }
+    }
+    return transformPitAchievements(data);
+  } catch (e) {
+    return { success: false, error: String((e && e.message) || e) };
+  }
+}
+
 /* ---------------- items / search / tracking ---------------- */
 
 async function apiItems(env, qs) {
@@ -864,6 +925,24 @@ async function apiGlobalSearch(env, qs) {
         playersOut.push({ uuid: r.uuid, name: r.name, formattedName: d.formattedName, level: d.level, prestige: d.prestige, isDemo: false });
       }
     } catch (e) { playersOut = []; }
+    // Also ask PitPal's autocomplete so ANY Pit player name is found, even ones never looked up here.
+    if (playersOut.length < 10) {
+      try {
+        const ac = await fetchJson('https://pitpal.rocks/api/ign/autocomplete?q=' + encodeURIComponent(q) + '&limit=8&searchBy=player', {}, 8000);
+        const seen = new Set(playersOut.map((p) => p.uuid));
+        for (const p of ac.data || []) {
+          if (!p || typeof p !== 'object') continue;
+          const u = dashUuid(String(p.uuid || ''));
+          if (!u || seen.has(u)) continue;
+          seen.add(u);
+          playersOut.push({
+            uuid: u, name: p.ign || stripMc(p.name || ''), formattedName: p.name || p.ign,
+            level: null, prestige: null, isDemo: false, source: 'pitpal.rocks', levelText: p.level || '',
+          });
+          if (playersOut.length >= 10) break;
+        }
+      } catch (e) { /* ignore */ }
+    }
   }
 
   const enchantSuggestions = [];
@@ -1118,6 +1197,7 @@ export async function handleApi(request, env, url) {
   if (path === '/api/similar') return json(await apiSimilar(env, qs));
   if (path === '/api/prices') return json(await apiPrices(env, qs));
   if (path === '/api/enchants') return json(ENCHANTS);
+  if (path === '/api/achievements') return json(await apiAchievements());
 
   return json({ success: false, error: 'Not found' }, 404);
 }

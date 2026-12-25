@@ -1,0 +1,13 @@
+# Keyless keep-alive ping for a Render free web service (no cron-job.org account, no API key).
+# Cloudflare Cron Trigger fires every 10 minutes and fetches your Render URL so it never sleeps.
+# Deploy with:  cd keepalive && npx wrangler deploy   (uses your `wrangler login` OAuth session)
+name = "pittool-keepalive"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+
+[triggers]
+crons = ["*/10 * * * *"]
+
+[vars]
+# Change this to your own Render service URL (or set it in the Cloudflare dashboard → Worker → Settings → Variables).
+TARGET = "https://pittool-bountyhuntercrypto.onrender.com/"

@@ -1327,3 +1327,25 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 
 /* Setup page select styling */
 .setup-page select { width: 100%; box-sizing: border-box; height: 40px; padding: 8px 10px; border-radius: 9px; border: 1px solid rgba(255, 255, 255, 0.18); background: rgba(0, 0, 0, 0.35); color: #e4efe6; font-size: 13.5px; }
+
+/* ---------- Top search: type dropdown (All / Players / Items / Enchants / Prices / Pages) ---------- */
+.topsearch { max-width: 560px; }
+.topsearch select.topsearch-mode {
+  height: 36px; padding: 0 8px; border-radius: 9px; background: #0b130d; color: var(--text);
+  border: 1px solid var(--border); font-size: 12.5px; font-weight: 700; cursor: pointer; flex: 0 0 auto;
+}
+.topsearch select.topsearch-mode:focus { border-color: var(--accent2); outline: none; }
+.search-mode-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 2px; align-items: center; }
+.search-mode-chips a.chip { text-decoration: none; }
+.search-mode-chips a.chip.active { background: rgba(111, 224, 125, 0.18); border-color: rgba(111, 224, 125, 0.55); color: #e4efe6; }
+.search-player-hit { margin: 8px 0; }
+.search-player-hit .player-card { max-width: 520px; }
+.search-big-link { display: inline-flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 10px; background: rgba(111, 224, 125, 0.1); border: 1px solid rgba(111, 224, 125, 0.45); color: var(--text); font-weight: 800; text-decoration: none; }
+.search-big-link:hover { background: rgba(111, 224, 125, 0.18); text-decoration: none; }
+
+/* ---------- Achievements tab ---------- */
+.ach-row { padding: 8px 10px; border-radius: 9px; background: rgba(255, 255, 255, 0.025); border: 1px solid rgba(255, 255, 255, 0.08); margin-bottom: 6px; }
+.ach-row.unlocked { border-color: rgba(111, 224, 125, 0.35); background: rgba(111, 224, 125, 0.05); }
+.ach-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 3px; font-size: 13.5px; }
+.ach-bar { height: 7px; border-radius: 999px; background: rgba(255, 255, 255, 0.08); margin: 5px 0 2px; overflow: hidden; max-width: 420px; }
+.ach-bar-fill { height: 100%; background: linear-gradient(90deg, #6fe07d, #ffcc66); border-radius: 999px; }

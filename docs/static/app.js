@@ -1122,7 +1122,8 @@
             '<div class="status-line"><span class="dot ' + (onlineNow ? 'on' : 'off') + '"></span>' +
               (onlineNow ? 'Online' + (p.gameType ? ' · ' + esc(p.gameType) : '') : 'Offline') + '</div>' +
             '<div class="kv"><span>Last seen in The Pit</span><b>' + (p.lastSave ? timeAgo(p.lastSave) + ' ago' : '—') + '</b></div>' +
-            '<div class="kv"><span>Last on Hypixel</span><b>' + (p.lastLogout ? timeAgo(p.lastLogout) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last in Pit (PitPanda)</span><b>' + (p.lastInPit ? timeAgo(p.lastInPit) + ' ago' : '—') + '</b></div>' +
+            '<div class="kv"><span>Last on Hypixel</span><b>' + ((p.lastLogout || p.lastLogin) ? timeAgo(p.lastLogout || p.lastLogin) + ' ago' : '—') + '</b></div>' +
             '<div class="kv"><span>Last online (tracked)</span><b>' + (pr.lastOnline ? timeAgo(pr.lastOnline) + ' ago' : '—') + '</b></div>' +
             '<div class="kv"><span>Tracked sessions</span><b>' + (pr.sessionCount || 0) + '</b></div>' +
             (bountyText ? '<div class="kv"><span>Bounty</span><b class="gold">' + esc(bountyText) + '</b></div>' : '') +
@@ -1166,6 +1167,7 @@
               tabBtn('loadout', 'Loadout') +
               tabBtn('itemhistory', 'Item History') +
               tabBtn('sessions', 'Sessions') +
+              tabBtn('achievements', '🏆 Achievements') +
               tabBtn('skins', 'Skin History') +
               tabBtn('prestige', 'Prestige') +
               tabBtn('stats', 'All Stats') +
@@ -1265,6 +1267,12 @@
 
     if (state.activeTab === 'sessions') {
       el.innerHTML = renderSessionsTab(p);
+      return;
+    }
+
+    if (state.activeTab === 'achievements') {
+      el.innerHTML = renderAchievementsTab(p);
+      loadAchievementsTab(p);
       return;
     }
 
@@ -1390,6 +1398,114 @@
     return d + 'd ' + (h % 24) + 'h';
   }
 
+  /* ---------------- Achievements + activity signals ---------------- */
+  let ACH_CATALOGUE = null;
+  async function loadAchievementCatalogue() {
+    if (ACH_CATALOGUE) return ACH_CATALOGUE;
+    try { ACH_CATALOGUE = await api('/api/achievements'); } catch (e) { ACH_CATALOGUE = { success: false, error: String(e) }; }
+    return ACH_CATALOGUE;
+  }
+
+  function activitySignalsHtml(p) {
+    const pr = state.presence || {};
+    const hist = state.history || [];
+    const pitpalSnaps = hist.filter((h) => h && h.source === 'pitpal.rocks');
+    const rows = [];
+    const line = (label, val, note) => {
+      if (!val) return;
+      rows.push('<div class="kv"><span>' + esc(label) + '</span><b>' + val + (note ? ' <span class="muted small">' + esc(note) + '</span>' : '') + '</b></div>');
+    };
+    if (p.lastInPit) line('Last seen in The Pit (PitPanda)', timeAgo(p.lastInPit) + ' ago', fmtDateTime(p.lastInPit));
+    if (p.lastSave) line('Last saved to PitPanda', timeAgo(p.lastSave) + ' ago', fmtDateTime(p.lastSave));
+    if (p.firstLogin) line('First Hypixel login', fmtDateTime(p.firstLogin), '');
+    if (p.lastLogin) line('Last Hypixel login', timeAgo(p.lastLogin) + ' ago', fmtDateTime(p.lastLogin));
+    if (p.lastLogout) line('Last Hypixel logout', timeAgo(p.lastLogout) + ' ago', fmtDateTime(p.lastLogout));
+    if (pr.lastOnline) line('Last online (tracked here)', timeAgo(pr.lastOnline) + ' ago', fmtDateTime(pr.lastOnline));
+    line('Tracked sessions here', String(pr.sessionCount || 0), pr.totalTrackedMs ? '· ' + fmtDuration(pr.totalTrackedMs) + ' online' : '');
+    if (pitpalSnaps.length) {
+      const sorted = pitpalSnaps.slice().sort((a, b) => (b.ts || 0) - (a.ts || 0));
+      line('PitPal history snapshots', String(pitpalSnaps.length), 'latest ' + timeAgo(sorted[0].ts) + ' ago');
+    }
+    const pt = (p.prestigeTimes || []).filter(Boolean).slice().sort((a, b) => a - b);
+    if (pt.length) line('Prestige dates (PitPanda)', String(pt.length), 'first ' + fmtDateTime(pt[0]) + ' · last ' + fmtDateTime(pt[pt.length - 1]));
+    return '<div class="card" style="margin-bottom:12px"><h3>🕒 Activity signals <span class="muted small">(when this player was last around — from public data + this site’s tracking)</span></h3>' +
+      (rows.length ? rows.join('') : '<div class="muted small">No activity data available yet.</div>') + '</div>';
+  }
+
+  function renderAchievementsTab(p) {
+    const ach = p.achievements;
+    const hasLive = !!(ach && (ach.points != null || (ach.oneTime && ach.oneTime.length) || (ach.tiered && Object.keys(ach.tiered).length)));
+    let html = activitySignalsHtml(p);
+    if (hasLive) {
+      html += '<div class="card"><h3>🏆 Achievements <span class="muted small">(live from the Hypixel API)</span></h3>' +
+        '<div class="stat-strip" style="margin-bottom:8px">' +
+          miniStat('Achievement points', fmtInt(ach.points || 0)) +
+          miniStat('One-time achievements unlocked', fmtInt((ach.oneTime || []).length)) +
+          miniStat('Tiered achievements tracked', fmtInt(Object.keys(ach.tiered || {}).length)) +
+        '</div>' +
+        '<div id="achCatalogue" class="spinner">Loading Pit achievements…</div></div>';
+    } else {
+      html += '<div class="card"><h3>🏆 Achievements</h3>' +
+        '<div class="notice">🔑 <b>Per-player achievements need a free Hypixel API key.</b> PitPanda’s public cache doesn’t include them. Add a key in <a href="#/settings">Settings</a> (or run the local Python server with a key) and refresh this player to see which achievements they’ve unlocked and their progress. Below is the full <b>Pit achievement catalogue</b> from Hypixel’s public (keyless) achievements resource — it works on every hosting option.</div>' +
+        '<div id="achCatalogue" class="spinner">Loading Pit achievements…</div></div>';
+    }
+    return html;
+  }
+
+  async function loadAchievementsTab(p) {
+    const data = await loadAchievementCatalogue();
+    const el = $('#achCatalogue');
+    if (!el || !el.isConnected) return;
+    el.classList.remove('spinner');
+    if (!data || !data.success) { el.innerHTML = '<div class="error">' + esc((data && data.error) || 'Could not load the achievement catalogue.') + '</div>'; return; }
+    const ach = p.achievements;
+    const hasLive = !!(ach && (ach.points != null || (ach.oneTime && ach.oneTime.length) || (ach.tiered && Object.keys(ach.tiered).length)));
+    const oneUnlocked = new Set(((ach && ach.oneTime) || []).map((s) => String(s).toLowerCase()));
+    const tieredLive = (ach && ach.tiered) || {};
+
+    let html = '<div class="sim-section"><h3>Tiered Pit achievements <span class="muted small">(' + data.tiered.length + ')</span></h3>';
+    html += data.tiered.map((a) => {
+      const liveVal = Number(tieredLive['pit_' + a.key.toLowerCase()] != null ? tieredLive['pit_' + a.key.toLowerCase()] : (tieredLive['PIT_' + a.key] != null ? tieredLive['PIT_' + a.key] : 0)) || 0;
+      let curTier = 0;
+      let earned = 0;
+      let next = null;
+      let prevAmount = 0;
+      (a.tiers || []).forEach((t) => {
+        if (liveVal >= Number(t.amount || 0)) { curTier = Math.max(curTier, t.tier); earned += t.points; prevAmount = Math.max(prevAmount, Number(t.amount || 0)); }
+        else if (!next) next = t;
+      });
+      const nextAmount = next ? Number(next.amount) : (prevAmount || 1);
+      const pct = next ? Math.max(0, Math.min(100, Math.round(100 * (liveVal - prevAmount) / Math.max(nextAmount - prevAmount, 1)))) : 100;
+      const desc = String(a.description || '').replace(/%%value%%/g, next ? fmtInt(next.amount) : '—');
+      return '<div class="ach-row' + (hasLive && curTier > 0 ? ' unlocked' : '') + '">' +
+        '<div class="ach-head"><b>' + esc(a.name) + '</b> <span class="chip">Tier ' + curTier + ' / ' + (a.tiers || []).length + '</span> <span class="chip">' + fmtInt(earned) + ' / ' + fmtInt(a.maxPoints) + ' pts</span>' +
+        (hasLive ? ' <span class="muted small">progress: <b>' + fmtInt(liveVal) + '</b>' + (next ? ' / ' + fmtInt(next.amount) : ' (maxed)') + '</span>' : '') + '</div>' +
+        '<div class="muted small">' + esc(desc) + '</div>' +
+        (hasLive && next ? '<div class="ach-bar"><div class="ach-bar-fill" style="width:' + pct + '%"></div></div>' : '') +
+        '<div class="chips" style="margin-top:4px">' + (a.tiers || []).map((t) => '<span class="chip' + (liveVal >= Number(t.amount || 0) ? ' warn' : '') + '">' + esc(fmtInt(t.amount || 0)) + ' → ' + t.points + ' pts</span>').join('') + '</div>' +
+      '</div>';
+    }).join('') + '</div>';
+
+    const unlockedList = [];
+    const lockedList = [];
+    data.oneTime.forEach((a) => {
+      const lk = a.key.toLowerCase();
+      const keys = ['pit_' + lk, 'pit_' + lk.replace(/_/g, ''), lk];
+      const got = hasLive && keys.some((k) => oneUnlocked.has(k));
+      (got ? unlockedList : lockedList).push({ a, got });
+    });
+    const oneRow = (x) => '<div class="ach-row' + (x.got ? ' unlocked' : '') + '">' +
+      '<div class="ach-head">' + (x.got ? '✅' : '⬜') + ' <b>' + esc(x.a.name) + '</b> <span class="chip">' + fmtInt(x.a.points) + ' pts</span>' +
+      (x.a.gamePercentUnlocked != null ? '<span class="muted small">' + (Math.round(Number(x.a.gamePercentUnlocked) * 10) / 10) + '% of Pit players have it</span>' : '') + '</div>' +
+      '<div class="muted small">' + esc(x.a.description || '') + '</div></div>';
+    html += '<div class="sim-section"><h3>One-time Pit achievements <span class="muted small">(' + data.oneTime.length + (hasLive ? ' · ' + unlockedList.length + ' unlocked by this player' : '') + ')</span></h3>';
+    if (hasLive && unlockedList.length) html += '<h4 style="margin:6px 0 4px">✅ Unlocked (' + unlockedList.length + ')</h4>' + unlockedList.map(oneRow).join('');
+    html += '<details' + (hasLive && unlockedList.length ? '' : ' open') + '><summary>' + (hasLive ? 'Not unlocked yet' : 'All one-time Pit achievements') + ' (' + lockedList.length + ') — click to expand</summary>' + lockedList.map(oneRow).join('') + '</details></div>';
+    html += '<div class="muted small">Source: Hypixel public achievements resource (keyless) · ' + esc(data.source || '') + ' · catalogue max: ' + fmtInt(data.totalPoints || 0) + ' points. ' +
+      (hasLive ? 'Player values from the Hypixel API.' : 'Add a Hypixel API key in Settings to check this player’s unlocks.') + '</div>';
+    el.innerHTML = html;
+  }
+
   function renderSessionsTab(p) {
     const pr = state.presence || {};
     const sessions = pr.sessions || [];
@@ -1411,7 +1527,7 @@
         '<td>' + fmtDuration(s.duration) + '</td>' +
         '<td class="muted small">' + esc(s.source || '') + '</td>' +
       '</tr>').join('');
-    return head + note +
+    return activitySignalsHtml(p) + head + note +
       '<div class="table-wrap"><table class="lb"><thead><tr><th>Started</th><th>Ended</th><th>Duration</th><th>Source</th></tr></thead><tbody>' +
       rows + '</tbody></table></div>';
   }
@@ -2321,8 +2437,22 @@
   }
 
   /* ---------------- Global search page ---------------- */
+  function searchPlayerCard(p) {
+    const mode = state.displayMode;
+    const av = mode === 'names' ? avatarHtml(p.uuid, 'sm', false, 64) : '<div class="avatar sm demo">' + (mode === 'tags' ? '🏷' : '👤') + '</div>';
+    const nm = mode === 'names' ? mcText(p.formattedName || p.name) : (mode === 'tags' ? '<span class="owner-tag">' + esc(tagFor(p.uuid)) + '</span>' : obfBlocks(8));
+    const lvl = p.formattedLevel || p.levelText || '';
+    return '<a class="player-card" href="#/players/' + encodeURIComponent(p.uuid || p.name || '') + '">' + av +
+      '<div class="pc-body"><div class="pc-name">' + nm + '</div>' +
+      '<div class="pc-meta">' + (lvl ? mcText(lvl) + ' · ' : '') + '<span class="ok">open profile →</span></div></div></a>';
+  }
+
   async function renderSearch(app, query) {
     const q = query.get('q') || '';
+    const mode = (query.get('mode') || 'all').toLowerCase();
+    const VALID_MODES = ['all', 'players', 'items', 'enchants', 'prices', 'pages'];
+    const curMode = VALID_MODES.indexOf(mode) === -1 ? 'all' : mode;
+    const modeOn = (m) => curMode === 'all' || curMode === m;
     const player = query.get('player') || '';
     const tier = query.get('tier') || '';
     const minEnch = query.get('min_ench') || '';
@@ -2347,15 +2477,29 @@
     const selHtml = (id, opts, val) => '<select id="' + id + '">' + opts.map((o) =>
       '<option value="' + o[0] + '"' + (String(o[0]) === String(val) ? ' selected' : '') + '>' + esc(o[1]) + '</option>').join('') + '</select>';
 
+    const MODE_LABELS = { all: '🔎 Global Search', players: '👤 Player Search', items: '📦 Item Search', enchants: '✨ Enchant Search', prices: '💰 Price Search', pages: '📄 Page Search' };
+    const MODE_INTRO = {
+      all: 'Search everything at once: players, every item in cached inventories (mystics and regular items like bread), enchantments (try <code>exe</code>, <code>tier 3 exe</code>, <code>sweaty</code>), prices, leaderboards and pages.',
+      players: 'Search for a player: type any Pit player name or UUID (e.g. <code>axe2grind</code>) and press Search — you get their live profile card plus matching-player suggestions. The top-bar dropdown also has a <b>👤 Players</b> option and the search box autocompletes any Pit player.',
+      items: 'Search every item in cached inventories by name, lore, nonce or owner (e.g. <code>bread</code>, <code>diamond chestplate</code>, <code>gamble</code>, <code>regularity</code>).',
+      enchants: 'Search enchantments by name or slang (e.g. <code>exe</code>, <code>tier 3 exe</code>, <code>sweaty</code>, <code>cf</code>) — shows matching enchants and the items that have them.',
+      prices: 'Search the price guide, glossary and currency table (e.g. <code>vile</code>, <code>fresh sword</code>, <code>exe 3</code>, <code>water</code>, <code>pb</code>).',
+      pages: 'Search pages &amp; tools on this site.',
+    };
+    const showFilters = curMode === 'all' || curMode === 'items' || curMode === 'enchants';
+    const modeChips = [['all', '🔎 All'], ['players', '👤 Players'], ['items', '📦 Items'], ['enchants', '✨ Enchants'], ['prices', '💰 Prices'], ['pages', '📄 Pages']].map((m) =>
+      '<a class="chip' + (curMode === m[0] ? ' active' : '') + '" href="#/search?' + (q ? 'q=' + encodeURIComponent(q) + '&' : '') + 'mode=' + m[0] + '" data-help="Switch the search type to ' + esc(m[1]) + '.">' + m[1] + '</a>').join('');
+
     app.innerHTML =
       '<div class="card">' +
-        '<h2>🔎 Global Search</h2>' +
-        '<p class="muted small">Search everything at once: players, every item in cached inventories (mystics and regular items like bread), enchantments (try <code>exe</code>, <code>tier 3 exe</code>, <code>sweaty</code>), leaderboards and pages.</p>' +
+        '<h2>' + (MODE_LABELS[curMode] || MODE_LABELS.all) + '</h2>' +
+        '<p class="muted small">' + (MODE_INTRO[curMode] || MODE_INTRO.all) + '</p>' +
+        '<div class="search-mode-chips"><span class="muted small">Search type:</span>' + modeChips + '</div>' +
         '<form id="gsearchForm" class="inline-form" autocomplete="off">' +
-          '<input id="gsearchInput" placeholder="Search anything — player, item, enchant (e.g. tier 3 exe)…" value="' + esc(q) + '">' +
-          '<button class="btn" type="submit" data-help="Run the global search with the current query and filters.">Search</button>' +
+          '<input id="gsearchInput" placeholder="' + (curMode === 'players' ? 'Player name or UUID (e.g. axe2grind)…' : 'Search — player, item, enchant, price…') + '" value="' + esc(q) + '">' +
+          '<button class="btn" type="submit" data-help="Run the search with the current query and filters.">Search</button>' +
         '</form>' +
-        '<div class="filter-grid">' +
+        (showFilters ? ('<div class="filter-grid">' +
           '<label class="filter-field">Player (optional)<input id="gsPlayer" type="text" value="' + esc(player) + '" placeholder="only this player"></label>' +
           '<label class="filter-field">Enchant tier' + selHtml('gsTier', [['', 'Any tier'], ['1', 'Tier I'], ['2', 'Tier II'], ['3', 'Tier III']], tier) + '</label>' +
           '<label class="filter-field">Enchants (min)' + selHtml('gsMinEnch', [['', 'Any'], ['1', '1+'], ['2', '2+'], ['3', '3+'], ['4', '4+'], ['5', '5+']], minEnch) + '</label>' +
@@ -2364,11 +2508,11 @@
           '<label class="filter-field">Tokens (max)' + selHtml('gsMaxTokens', [['', 'Any'], ['2', '2'], ['3', '3'], ['4', '4'], ['5', '5'], ['6', '6'], ['7', '7'], ['8', '8']], maxTokens) + '</label>' +
           '<label class="filter-field">Item type' + selHtml('gsType', [['', 'Any type'], ['sword', 'Sword'], ['bow', 'Bow'], ['pants', 'Pants'], ['other', 'Other']], type) + '</label>' +
           '<label class="filter-field">Rare enchants' + selHtml('gsRare', [['', 'Any'], ['1', 'Rare only']], rare) + '</label>' +
-        '</div>' +
+        '</div>') : '') +
         '<div class="tool-actions" style="margin-top:10px">' +
-          '<button class="btn" id="gsApply" data-help="Apply the query and all filters.">Apply filters</button>' +
-          '<button class="btn ghost sm" id="gsClear" data-help="Clear the search text and all filters.">Clear</button>' +
-          (q ? '<a class="btn ghost sm" id="gsLookup" href="#/players/' + encodeURIComponent(q) + '" data-help="Open the full player profile for the typed name or UUID.">👤 Look up player “' + esc(q) + '”</a>' : '') +
+          (showFilters ? '<button class="btn" id="gsApply" data-help="Apply the query and all filters.">Apply filters</button>' : '') +
+          '<button class="btn ghost sm" id="gsClear" data-help="Clear the search text and filters.">Clear</button>' +
+          (q ? '<a class="btn ghost sm" id="gsLookup" href="#/players/' + encodeURIComponent(q) + '" data-help="Open the full player profile for the typed name or UUID.">👤 Open player profile “' + esc(q) + '”</a>' : '') +
         '</div>' +
         '<div id="gsBody" class="spinner">Searching…</div>' +
       '</div>';
@@ -2377,28 +2521,36 @@
       const p = new URLSearchParams();
       const v = $('#gsearchInput').value.trim();
       if (v) p.set('q', v);
-      if ($('#gsPlayer').value.trim()) p.set('player', $('#gsPlayer').value.trim());
-      if ($('#gsTier').value) p.set('tier', $('#gsTier').value);
-      if ($('#gsMinEnch').value) p.set('min_ench', $('#gsMinEnch').value);
-      if ($('#gsMaxEnch').value) p.set('max_ench', $('#gsMaxEnch').value);
-      if ($('#gsMinTokens').value) p.set('min_tokens', $('#gsMinTokens').value);
-      if ($('#gsMaxTokens').value) p.set('max_tokens', $('#gsMaxTokens').value);
-      if ($('#gsType').value) p.set('type', $('#gsType').value);
-      if ($('#gsRare').value) p.set('rare', '1');
+      if (curMode !== 'all') p.set('mode', curMode);
+      const gv = (id) => { const el = $('#' + id); return el ? el.value : ''; };
+      if (gv('gsPlayer').trim()) p.set('player', gv('gsPlayer').trim());
+      if (gv('gsTier')) p.set('tier', gv('gsTier'));
+      if (gv('gsMinEnch')) p.set('min_ench', gv('gsMinEnch'));
+      if (gv('gsMaxEnch')) p.set('max_ench', gv('gsMaxEnch'));
+      if (gv('gsMinTokens')) p.set('min_tokens', gv('gsMinTokens'));
+      if (gv('gsMaxTokens')) p.set('max_tokens', gv('gsMaxTokens'));
+      if (gv('gsType')) p.set('type', gv('gsType'));
+      if (gv('gsRare')) p.set('rare', '1');
       const s = p.toString();
       location.hash = '#/search' + (s ? '?' + s : '');
     };
     $('#gsearchForm').onsubmit = (e) => { e.preventDefault(); apply(); };
-    $('#gsApply').onclick = apply;
-    $('#gsClear').onclick = () => { location.hash = '#/search'; };
+    const gsApplyBtn = $('#gsApply');
+    if (gsApplyBtn) gsApplyBtn.onclick = apply;
+    $('#gsClear').onclick = () => { location.hash = '#/search' + (curMode !== 'all' ? '?mode=' + curMode : ''); };
     ['gsPlayer', 'gsTier', 'gsMinEnch', 'gsMaxEnch', 'gsMinTokens', 'gsMaxTokens', 'gsType', 'gsRare'].forEach((id) => {
       const el = $('#' + id);
       if (el) el.onchange = apply;
     });
 
     let res;
+    let lookup = null;
     try {
-      res = await api('/api/search/global?' + qs);
+      const jobs = [api('/api/search/global?' + qs)];
+      if (curMode === 'players' && q) jobs.push(api('/api/player/' + encodeURIComponent(q)).catch((e) => ({ success: false, error: String(e) })));
+      const out = await Promise.all(jobs);
+      res = out[0];
+      lookup = out[1] || null;
     } catch (err) {
       res = { success: false, error: String(err) };
     }
@@ -2417,10 +2569,34 @@
     if (parsed.minEnch) chips.push('<span class="chip">' + parsed.minEnch + '+ enchants</span>');
     if (chips.length) html += '<div class="chips big" style="margin:10px 0">' + chips.join('') + '</div>';
 
-    if ((res.players || []).length) {
-      html += '<div class="sim-section"><h3>Players matching “' + esc(q) + '”</h3><div class="player-grid">' + res.players.map(playerCard).join('') + '</div></div>';
+    // ---- Player search mode: live lookup card first ----
+    if (curMode === 'players' && q) {
+      html += '<div class="sim-section"><h3>Player lookup: “' + esc(q) + '”</h3>';
+      if (lookup && lookup.success && lookup.data) {
+        const p = lookup.data;
+        const nm = state.displayMode === 'names' ? mcText(p.formattedName || p.name) : esc(stripMcText(p.name || ''));
+        html += '<div class="search-player-hit"><a class="player-card" href="#/players/' + encodeURIComponent(p.uuid) + '">' +
+          (state.displayMode === 'names' ? avatarHtml(p.uuid, 'sm', false, 64) : '<div class="avatar sm demo">👤</div>') +
+          '<div class="pc-body"><div class="pc-name">' + nm + '</div>' +
+          '<div class="pc-meta">' + mcText(p.formattedLevel || '') + ' · ' + fmtGold(p.gold) + ' · ' + fmtPlaytime(p.playtime) + '</div></div></a></div>' +
+          '<div class="tool-actions"><a class="search-big-link" href="#/players/' + encodeURIComponent(p.uuid) + '" data-help="Open the full profile: stats, inventories, item history, sessions, skin history.">Open full profile of ' + esc(stripMcText(p.name || q)) + ' →</a></div>';
+      } else {
+        html += '<div class="error">' + esc((lookup && lookup.error) || 'Player not found.') + '</div>' +
+          '<div class="muted small">Check the spelling, pick a suggestion below, or try opening the profile anyway.</div>' +
+          '<div class="tool-actions"><a class="search-big-link" href="#/players/' + encodeURIComponent(q) + '">Try opening profile “' + esc(q) + '” anyway →</a></div>';
+      }
+      html += '</div>';
     }
-    if ((res.prices || []).length) {
+    const showPlayers = modeOn('players');
+    const showPrices = modeOn('prices');
+    const showEnch = modeOn('enchants');
+    const showItems = modeOn('items') || curMode === 'enchants';
+    const showPages = modeOn('pages');
+    if (showPlayers && (res.players || []).length) {
+      html += '<div class="sim-section"><h3>' + (curMode === 'players' ? 'Other players matching' : 'Players matching') + ' “' + esc(q) + '” <span class="muted small">(click to open profile)</span></h3><div class="player-grid">' + res.players.map(searchPlayerCard).join('') + '</div></div>';
+    }
+    if (!showPlayers && curMode === 'players') { /* nothing else in players mode */ }
+    if (showPrices && (res.prices || []).length) {
       html += '<div class="sim-section"><h3>💰 Price guide matches <span class="muted small">(community prices with sources, speakers, dates &amp; links)</span></h3><div class="price-grid">' +
         res.prices.map((p) =>
           '<div class="price-card price-item">' +
@@ -2436,13 +2612,13 @@
             '</div>' +
           '</div>').join('') + '</div></div>';
     }
-    if ((res.glossary || []).length) {
+    if (showPrices && (res.glossary || []).length) {
       html += '<div class="sim-section"><h3>📖 Pit slang glossary matches</h3><div class="glossary">' +
         res.glossary.map((g) => '<div class="gloss-row"><div class="gloss-term">' + esc(g.term) + '</div><div class="gloss-body"><b>' + esc(g.meaning) + '</b>' +
           (g.note ? '<div class="muted small">' + esc(g.note) + '</div>' : '') + '</div></div>').join('') +
         '<div class="tool-actions"><a class="btn ghost sm" href="#/prices?q=' + encodeURIComponent(q) + '">Open Price Check &amp; glossary →</a></div></div></div>';
     }
-    if ((res.currencies || []).length) {
+    if (showPrices && (res.currencies || []).length) {
       html += '<div class="sim-section"><h3>💱 Currency values matching</h3><div class="table-wrap"><table class="lb currency-table"><thead><tr>' +
         '<th>Item / currency</th><th>Gold</th><th>Vile</th><th>Fresh pants</th><th>PB</th><th>Water (USD)</th></tr></thead><tbody>' +
         res.currencies.map((c) =>
@@ -2450,28 +2626,37 @@
           '<td>' + esc(c.gold || '—') + '</td><td>' + esc(c.vile || '—') + '</td><td>' + esc(c.fresh || '—') + '</td><td>' + esc(c.pb || '—') + '</td><td>' + esc(c.water || '—') + '</td></tr>').join('') +
         '</tbody></table></div><div class="tool-actions"><a class="btn ghost sm" href="#/prices?q=' + encodeURIComponent(q) + '">Full currency comparison table →</a></div></div>';
     }
-    if ((res.enchantSuggestions || []).length) {
+    if (modeOn('enchants') && (res.enchantSuggestions || []).length) {
       html += '<div class="sim-section"><h3>Enchantments matching</h3><div class="chips big">' + res.enchantSuggestions.map((e) =>
         '<a class="chip" style="text-decoration:none" href="#/search?q=' + encodeURIComponent(e.name) + (parsed.tier ? '&tier=' + parsed.tier : '') + '">' + esc(e.name) + (e.rare ? ' · RARE!' : '') + '</a>').join('') + '</div></div>';
     }
-    if ((res.stats || []).length) {
+    if (modeOn('all') && (res.stats || []).length) {
       html += '<div class="sim-section"><h3>Leaderboards matching</h3><div class="chips big">' + res.stats.map((s) =>
         '<a class="chip" style="text-decoration:none" href="#/leaderboard?stat=' + encodeURIComponent(s.key) + '">' + esc(s.label) + '</a>').join('') + '</div></div>';
     }
-    html += '<div class="sim-section"><h3>Items matching <span class="muted small">(' + res.itemCount + ' found' + (res.itemCount > res.items.length ? ', showing ' + res.items.length : '') + ')</span></h3>';
-    if ((res.items || []).length) {
-      html += '<div class="item-grid">' + res.items.map(similarCard).join('') + '</div>';
-    } else {
-      html += '<div class="empty">No items matched. Try a different word, remove filters, or look up more players so their inventories are indexed.</div>';
+    if (showItems) {
+      html += '<div class="sim-section"><h3>Items matching <span class="muted small">(' + res.itemCount + ' found' + (res.itemCount > res.items.length ? ', showing ' + res.items.length : '') + ')</span></h3>';
+      if ((res.items || []).length) {
+        html += '<div class="item-grid">' + res.items.map(similarCard).join('') + '</div>';
+      } else {
+        html += '<div class="empty">No items matched. Try a different word, remove filters, or look up more players so their inventories are indexed.</div>';
+      }
+      html += '</div>';
     }
-    html += '</div>';
-    if ((res.pages || []).length) {
+    if (showPages && (res.pages || []).length) {
       html += '<div class="sim-section"><h3>Pages &amp; tools</h3><div class="tool-grid">' + res.pages.map((p) =>
         '<div class="tool-card"><div class="tool-name">' + esc(p.title) + '</div><div class="tool-desc">' + esc(p.desc) + '</div><div class="tool-actions"><a class="btn ghost sm" href="' + p.href + '" data-help="Open ' + esc(p.title) + '.">Open ↗</a></div></div>').join('') + '</div></div>';
     }
-    if (!chips.length && !res.players.length && !res.items.length && !res.pages.length &&
-        !(res.prices || []).length && !(res.glossary || []).length && !(res.enchantSuggestions || []).length) {
-      html = '<div class="empty">Type something above to search players, items, enchants, prices, leaderboards and pages.</div>';
+    const anyShown = chips.length || (lookup && lookup.success) ||
+      (showPlayers && (res.players || []).length) ||
+      (showPrices && ((res.prices || []).length || (res.glossary || []).length || (res.currencies || []).length)) ||
+      (showEnch && (res.enchantSuggestions || []).length) ||
+      (showItems && (res.items || []).length) ||
+      (showPages && (res.pages || []).length);
+    if (!anyShown) {
+      html = '<div class="empty">' + (curMode === 'players'
+        ? (q ? 'No player matched “' + esc(q) + '”. Check the spelling or pick a suggestion above.' : 'Type a player name or UUID above and press Search.')
+        : 'Type something above to search ' + (curMode === 'all' ? 'players, items, enchants, prices, leaderboards and pages' : curMode) + '.') + '</div>';
     }
     body.innerHTML = html;
   }
@@ -4341,7 +4526,7 @@
     const show = () => {
       if (!items.length) { hide(); return; }
       list.innerHTML = items.map((p, i) =>
-        '<div class="ac-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' + mcText(p.formattedName || p.name) + '</div>').join('');
+        '<div class="ac-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' + mcText(p.formattedName || p.name) + (p.levelText ? ' <span class="muted small">' + mcText(p.levelText) + '</span>' : '') + '</div>').join('');
       list.style.display = 'block';
       $$('.ac-item', list).forEach((el) => {
         el.onmousedown = (e) => {
@@ -4358,12 +4543,18 @@
       const q = input.value.trim();
       if (!q) { hide(); return; }
       timer = setTimeout(async () => {
+        let found = [];
+        // PitPal autocomplete finds ANY Pit player (even ones never looked up here) — falls back to local cache.
         try {
-          const r = await api('/api/search?q=' + encodeURIComponent(q));
-          items = r.players || [];
-          active = -1;
-          show();
-        } catch (err) { hide(); }
+          const r = await api('/api/pitpal/autocomplete?q=' + encodeURIComponent(q) + '&limit=8');
+          if (r && r.success) found = (r.players || []).map((p) => ({ uuid: p.uuid, name: p.ign || stripMcText(p.name), formattedName: p.name || p.ign, levelText: p.level || '' }));
+        } catch (err) { /* fall through */ }
+        if (!found.length) {
+          try { const r2 = await api('/api/search?q=' + encodeURIComponent(q)); found = r2.players || []; } catch (err2) { found = []; }
+        }
+        items = found;
+        active = -1;
+        show();
       }, 140);
     });
     input.addEventListener('keydown', (e) => {
@@ -4387,8 +4578,19 @@
       form.onsubmit = (e) => {
         e.preventDefault();
         const q = $('#searchInput').value.trim();
-        if (q) location.hash = '#/search?q=' + encodeURIComponent(q);
+        const modeEl = $('#searchMode');
+        const mode = (modeEl && modeEl.value) || 'all';
+        if (!q) return;
+        location.hash = '#/search?q=' + encodeURIComponent(q) + (mode !== 'all' ? '&mode=' + encodeURIComponent(mode) : '');
       };
+    }
+    const sm = $('#searchMode');
+    if (sm) {
+      try {
+        const saved = prefGet('pt_search_mode', 'all');
+        if (saved && Array.from(sm.options).some((o) => o.value === saved)) sm.value = saved;
+      } catch (e) { /* ignore */ }
+      sm.addEventListener('change', () => prefSet('pt_search_mode', sm.value));
     }
     const ms = $('#modeSwitch');
     if (ms) {

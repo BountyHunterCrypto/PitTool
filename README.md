@@ -240,6 +240,30 @@ Blocked / not usable automatically: NameMC (Cloudflare challenge), Plancke (403)
 
 ---
 
+## Zero-API-key setup (no tokens at all — OAuth + Blueprint only)
+
+You do **not** need any API key/token for a full deployment:
+
+| Piece | Key needed? | Keyless method |
+|---|---|---|
+| Copy of this repo | No | **Use this template** / Fork on GitHub |
+| Static site (GitHub Pages) | No | Settings → Pages → branch `main`, folder `/docs` |
+| Full backend + DB (Cloudflare Worker + D1) | **No — zero secrets** | `npx wrangler login` (browser OAuth) → `python build_worker_site.py` → `node worker/deploy.mjs` (creates D1 `pittool-db`, applies schema, deploys) |
+| Render Python backend (optional) | No | Blueprint button: `https://render.com/deploy?repo=https://github.com/<you>/<repo>` → **Deploy Blueprint** (rename the `name:` in `render.yaml` first so the globally-unique onrender.com name doesn't collide; Render generates `PITTOOL_ADMIN_TOKEN` itself via `generateValue: true`) |
+| Keep Render awake (optional) | No | `keepalive/` Worker with a Cron Trigger: `cd keepalive && npx wrangler deploy` (same OAuth session) — or the cron-job.org dashboard |
+| Hypixel live data (optional) | No | Worker backend uses PitPanda's public API; add a free key only for the Python/Render path |
+
+**One command (after `git clone` + `npm ci`, needs Node 22+, Python 3.12+, free Cloudflare account):**
+
+```powershell
+# Windows
+powershell -ExecutionPolicy Bypass -File .\setup-keyless.ps1 [worker-name]
+# macOS / Linux
+bash setup-keyless.sh [worker-name]
+```
+
+It runs `npm ci` → `python build_worker_site.py` → `npx wrangler login` (if needed) → sets your Worker name in `wrangler.toml` → `node worker/deploy.mjs` and prints your `https://<name>.<subdomain>.workers.dev` URL. No env vars, no tokens. CI auto-deploy can stay keyless too via Cloudflare's Git integration (Workers & Pages → Create → Connect to Git, build `npm ci && npx wrangler deploy` — commit `site/` + `worker/data/` first, or use the `CLOUDFLARE_API_TOKEN` secret from `wrangler login` if you prefer GitHub Actions).
+
 ## Hosting target 1 — GitHub Pages (static)
 
 - Output folder: `docs/` — built by `python build_pages.py` (copies `static/` → `docs/static/`, writes `docs/static/prices.json` + `docs/static/enchants.json`, injects `window.PITTOOL_STATIC = true` + `static/static-api.js` into `docs/index.html`, adds `.nojekyll`).

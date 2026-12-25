@@ -673,9 +673,17 @@ def process_player(player: dict, status: dict | None, pitmaster: dict, now_ms: i
         "renown": renown,
         "online": bool(session.get("online")),
         "gameType": session.get("gameType"),
+        "firstLogin": player.get("firstLogin"),
         "lastLogin": player.get("lastLogin"),
         "lastLogout": player.get("lastLogout"),
         "lastSave": profile.get("last_save"),
+        "achievements": {
+            "points": player.get("achievementPoints"),
+            "oneTime": [str(x) for x in (player.get("achievementsOneTime") or []) if x],
+            "tiered": player.get("achievements") if isinstance(player.get("achievements"), dict) else {},
+            "tracking": [str(x) for x in (player.get("achievementTracking") or []) if x],
+            "source": "hypixel",
+        },
         "discord": ((player.get("socialMedia") or {}).get("links") or {}).get("DISCORD"),
         "stats": stats,
         "inventories": inventories,
@@ -1439,6 +1447,9 @@ def pitpanda_doc_to_player(doc: dict, pitmaster: dict, now_ms: int | None = None
         "renown": renown, "bounties": [],
         "online": False, "gameType": None,
         "lastLogin": None, "lastLogout": None, "lastSave": parse_iso_ms(doc.get("lastsave")),
+        "lastInPit": parse_iso_ms(doc.get("lastinpit")),
+        "prestigeTimes": [parse_iso_ms(t) for t in (doc.get("prestigeTimes") or []) if parse_iso_ms(t)],
+        "pitSupporter": bool(doc.get("pitSupporter")),
         "discord": doc.get("discord"),
         "flag": flag,
         "allegiance": doc.get("allegiance"),
@@ -3772,6 +3783,27 @@ def api_global_search(q: str, player: str = "", tier: int = 0, min_ench: int = 0
             "uuid": r["uuid"], "name": r["name"], "formattedName": d.get("formattedName"),
             "level": d.get("level"), "prestige": d.get("prestige"), "isDemo": bool(d.get("isDemo")),
         })
+    # Also ask PitPal's autocomplete so ANY Pit player name is found, even ones never looked up here.
+    if q and len(players_out) < 10:
+        try:
+            ac = _pitpal_get("/api/ign/autocomplete?q=" + urllib.parse.quote(q) + "&limit=8&searchBy=player", timeout=8)
+            seen = {p["uuid"] for p in players_out}
+            for p in ac.get("data") or []:
+                if not isinstance(p, dict):
+                    continue
+                u = dash_uuid(str(p.get("uuid") or ""))
+                if not u or u in seen:
+                    continue
+                seen.add(u)
+                players_out.append({
+                    "uuid": u, "name": p.get("ign") or strip_mc(p.get("name") or ""),
+                    "formattedName": p.get("name") or p.get("ign"), "level": None, "prestige": None,
+                    "isDemo": False, "source": "pitpal.rocks", "levelText": p.get("level") or "",
+                })
+                if len(players_out) >= 10:
+                    break
+        except Exception:
+            pass
 
     enchant_suggestions = []
     seen_keys = set()
@@ -4485,6 +4517,61 @@ def api_prices_full(q: str = "") -> dict:
 # ---------------------------------------------------------------------------
 # HTTP API
 # ---------------------------------------------------------------------------
+
+_PIT_ACH_CACHE = {"ts": 0, "data": None}
+
+
+def _transform_pit_achievements(resp: dict) -> dict:
+    games = resp.get("achievements") or {}
+    pit = games.get("pit") or {}
+    one = []
+    for key, a in (pit.get("one_time") or {}).items():
+        if not isinstance(a, dict):
+            continue
+        one.append({
+            "key": key, "name": a.get("name") or key.replace("_", " ").title(),
+            "description": a.get("description") or "", "points": int(a.get("points") or 0),
+            "gamePercentUnlocked": a.get("gamePercentUnlocked"), "globalPercentUnlocked": a.get("globalPercentUnlocked"),
+        })
+    tiered = []
+    for key, a in (pit.get("tiered") or {}).items():
+        if not isinstance(a, dict):
+            continue
+        tiers = sorted(
+            [{"tier": int(t.get("tier") or 0), "points": int(t.get("points") or 0), "amount": t.get("amount")}
+             for t in (a.get("tiers") or []) if isinstance(t, dict)],
+            key=lambda x: x["tier"],
+        )
+        tiered.append({
+            "key": key, "name": a.get("name") or key.replace("_", " ").title(),
+            "description": a.get("description") or "", "tiers": tiers,
+            "maxPoints": sum(t["points"] for t in tiers),
+        })
+    one.sort(key=lambda x: (-x["points"], x["name"] or ""))
+    tiered.sort(key=lambda x: x["name"] or "")
+    return {
+        "success": True, "source": "api.hypixel.net /v2/resources/achievements",
+        "lastUpdated": resp.get("lastUpdated"),
+        "oneTime": one, "tiered": tiered,
+        "totalPoints": sum(a["points"] for a in one) + sum(t["maxPoints"] for t in tiered),
+    }
+
+
+def api_achievements_catalogue() -> dict:
+    """Pit achievement definitions from Hypixel's public keyless resources endpoint (cached 12h)."""
+    now = int(time.time() * 1000)
+    if _PIT_ACH_CACHE["data"] and now - _PIT_ACH_CACHE["ts"] < 12 * 3600 * 1000:
+        return _PIT_ACH_CACHE["data"]
+    try:
+        resp = _http_json("https://api.hypixel.net/v2/resources/achievements", timeout=20)
+        out = _transform_pit_achievements(resp)
+        _PIT_ACH_CACHE.update({"ts": now, "data": out})
+        return out
+    except Exception as exc:
+        if _PIT_ACH_CACHE["data"]:
+            return _PIT_ACH_CACHE["data"]
+        return {"success": False, "error": str(exc)}
+
 
 def api_info() -> dict:
     with db_connect() as conn:
@@ -5232,6 +5319,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, api_prices_full(qs.get("q", [""])[0]))
             elif path == "/api/enchants":
                 self._json(200, api_enchants())
+            elif path == "/api/achievements":
+                self._json(200, api_achievements_catalogue())
             elif path.startswith("/api/skinhistory/"):
                 ident = urllib.parse.unquote(path[len("/api/skinhistory/"):]).strip()
                 refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")

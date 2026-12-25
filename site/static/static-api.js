@@ -530,6 +530,25 @@
     try {
       if (path === '/api/info') return { success: true, hasKey: false, demo: false, cachedPlayers: 0, itemCount: 0, static: true, sources: { hypixel: false, pitpanda: true, mojang: true, skins: false }, avatarProviders: [], skinProviders: [] };
       if (path === '/api/enchants') return await staticJson('enchants.json');
+      if (path === '/api/achievements') {
+        // Hypixel's public achievements resource allows CORS (*) and needs no API key.
+        try {
+          const raw = await getJSON('https://api.hypixel.net/v2/resources/achievements');
+          const pit = (raw && raw.achievements && raw.achievements.pit) || {};
+          const oneTime = Object.keys(pit.one_time || {}).map((key) => {
+            const a = pit.one_time[key] || {};
+            return { key: key, name: a.name || key.replace(/_/g, ' '), description: a.description || '', points: Number(a.points) || 0, gamePercentUnlocked: a.gamePercentUnlocked, globalPercentUnlocked: a.globalPercentUnlocked };
+          }).sort((a, b) => (b.points - a.points) || String(a.name).localeCompare(String(b.name)));
+          const tiered = Object.keys(pit.tiered || {}).map((key) => {
+            const a = pit.tiered[key] || {};
+            const tiers = (a.tiers || []).filter((t) => t && typeof t === 'object').map((t) => ({ tier: Number(t.tier) || 0, points: Number(t.points) || 0, amount: t.amount })).sort((x, y) => x.tier - y.tier);
+            return { key: key, name: a.name || key.replace(/_/g, ' '), description: a.description || '', tiers: tiers, maxPoints: tiers.reduce((s, t) => s + t.points, 0) };
+          }).sort((a, b) => String(a.name).localeCompare(String(b.name)));
+          return { success: true, source: 'api.hypixel.net /v2/resources/achievements', lastUpdated: raw && raw.lastUpdated, oneTime: oneTime, tiered: tiered, totalPoints: oneTime.reduce((s, a) => s + a.points, 0) + tiered.reduce((s, t) => s + t.maxPoints, 0) };
+        } catch (e) {
+          return { success: false, error: 'Could not load Hypixel achievements: ' + (e && e.message ? e.message : e) };
+        }
+      }
       if (path === '/api/prices') return await staticPrices(params);
       if (path === '/api/leaderboard/player') return await staticLeaderboardPlayer(params);
       if (path === '/api/leaderboard') return await staticLeaderboard(params);
