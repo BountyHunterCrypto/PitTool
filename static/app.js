@@ -2723,6 +2723,155 @@
   }
 
   /* ---------------- Price check & Pit slang ---------------- */
+  /* ---------------- Price calculator + quick conversions ---------------- */
+  function fmtCalcNum(n) {
+    if (n === null || n === undefined || !isFinite(n)) return '—';
+    const a = Math.abs(n);
+    if (a === 0) return '0';
+    if (a >= 1000) return Math.round(n).toLocaleString('en-US');
+    if (a >= 100) return (Math.round(n * 10) / 10).toLocaleString('en-US');
+    if (a >= 1) return (Math.round(n * 100) / 100).toLocaleString('en-US');
+    if (a >= 0.01) return String(Math.round(n * 1000) / 1000);
+    return String(Number(n.toPrecision(2)));
+  }
+
+  function calcConvert(amount, from, to) {
+    const low = (amount * from.vileLow) / to.vileHigh;
+    const high = (amount * from.vileHigh) / to.vileLow;
+    const fMid = from.vileMid != null ? from.vileMid : (from.vileLow + from.vileHigh) / 2;
+    const tMid = to.vileMid != null ? to.vileMid : (to.vileLow + to.vileHigh) / 2;
+    return { low, high, mid: (amount * fMid) / tMid };
+  }
+
+  function calcRangeText(r, suffix) {
+    const lo = fmtCalcNum(r.low), hi = fmtCalcNum(r.high);
+    const body = lo === hi ? lo : lo + '–' + hi;
+    return body + (suffix ? ' ' + suffix : '');
+  }
+
+  function priceUnitsFrom(data) {
+    return (data && data.units) || (PRICE_DATA && PRICE_DATA.units) || [];
+  }
+
+  const CALC_MAIN = ['gold', 'water', 'fresh', 'vile', 'pb', 'stack'];
+  const CALC_EXTRA = ['rage', 'dark', 'aqua', 'sewer', 'sword', 'bow', 'cactus', 'feathers', 'gems', 'ghelm'];
+
+  function priceCalcHtml(units) {
+    if (!units || !units.length) return '';
+    const opts = units.map((u) => '<option value="' + esc(u.id) + '"' + (u.id === 'vile' ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
+    const presets = [
+      ['14 vile', 14, 'vile'], ['1 fresh pants', 1, 'fresh'], ['$1', 1, 'water'], ['1 PB', 1, 'pb'],
+      ['1 stack', 1, 'stack'], ['1 rage pants', 1, 'rage'], ['1 dark pants', 1, 'dark'], ['10k gold', 10000, 'gold'],
+    ];
+    return '<h3>🧮 Price calculator <span class="muted small">— convert any amount into gold, water (USD), pure/fresh pants, vile, PB and more</span></h3>' +
+      '<p class="muted small">Pick an amount and a unit. Results show a typical value and the community range (low–high) with the math shown. Rates include <b>rage pants</b> (17 vile craft floor), <b>dark pants</b> (4–5 vile), aqua/sewer pants and their bundles.</p>' +
+      '<div class="calc-box">' +
+        '<div class="calc-inputs">' +
+          '<input id="calcAmount" type="number" min="0" step="any" value="14" inputmode="decimal" data-help="Amount of the selected unit you want to convert (e.g. 14 vile, 1 fresh pants, 1 PB, $1 water, 10000 gold).">' +
+          '<select id="calcUnit" data-help="Unit of the amount: vile, fresh pants (pure), PB, stack, gold, water ($1 USD), rage/dark/aqua/sewer pants, sword, bow, cactus, feathers, gems, ghelm and more.">' + opts + '</select>' +
+          '<button class="btn" id="calcGo" type="button" data-help="Convert the amount using the community rates.">Convert</button>' +
+        '</div>' +
+        '<div class="calc-presets">' + presets.map((p) => '<button type="button" class="btn ghost sm calc-preset" data-amt="' + p[1] + '" data-unit="' + p[2] + '">' + esc(p[0]) + '</button>').join('') + '</div>' +
+        '<div id="calcOut"></div>' +
+      '</div>';
+  }
+
+  function renderCalcResult(units) {
+    const out = $('#calcOut');
+    if (!out) return;
+    const amount = parseFloat($('#calcAmount').value);
+    const from = units.find((u) => u.id === $('#calcUnit').value) || units[0];
+    if (!from || !isFinite(amount) || amount < 0) { out.innerHTML = '<div class="error">Enter a valid amount (0 or more).</div>'; return; }
+    const byId = {};
+    units.forEach((u) => { byId[u.id] = u; });
+    const card = (id) => {
+      const to = byId[id];
+      if (!to) return '';
+      const r = calcConvert(amount, from, to);
+      const isWater = id === 'water';
+      return '<div class="calc-card"><div class="calc-card-label">' + esc(to.name) + '</div>' +
+        '<div class="calc-card-val">' + (isWater ? '$' : '') + esc(fmtCalcNum(r.mid)) + '</div>' +
+        '<div class="calc-card-range">range ' + (isWater ? '$' : '') + esc(fmtCalcNum(r.low)) + (fmtCalcNum(r.low) === fmtCalcNum(r.high) ? '' : '–' + (isWater ? '$' : '') + esc(fmtCalcNum(r.high))) + '</div></div>';
+    };
+    const amountLabel = fmtCalcNum(amount) + ' ' + from.name;
+    let html = '<div class="calc-summary">' + esc(amountLabel) + ' is worth…</div>';
+    html += '<div class="calc-grid">' + CALC_MAIN.map(card).join('') + '</div>';
+    html += '<div class="calc-grid" style="margin-top:8px">' + CALC_EXTRA.map(card).join('') + '</div>';
+    const math = [];
+    const g = calcConvert(amount, from, byId.gold);
+    math.push('Gold: <b>' + esc(fmtCalcNum(g.mid)) + 'g</b> typical (range ' + esc(calcRangeText(g)) + 'g) — rate: 1 vile = 3,000–7,000 gold (typical 5,000)');
+    const w = calcConvert(amount, from, byId.water);
+    math.push('Water (USD): <b>$' + esc(fmtCalcNum(w.mid)) + '</b> typical (range $' + esc(fmtCalcNum(w.low)) + '–$' + esc(fmtCalcNum(w.high)) + ') — rate: $1 = 11–16 vile (1 stack of 64 vile ≈ $4–6)');
+    const f = calcConvert(amount, from, byId.fresh);
+    math.push('Pure (fresh pants): <b>' + esc(fmtCalcNum(f.mid)) + '</b> typical (range ' + esc(calcRangeText(f)) + ') — rate: 1 fresh pants = 2–4 vile');
+    const p = calcConvert(amount, from, byId.pb);
+    math.push('PB: <b>' + esc(fmtCalcNum(p.mid)) + '</b> typical (range ' + esc(calcRangeText(p)) + ') — rate: 1 PB = 18–20 vile');
+    const rg = calcConvert(amount, from, byId.rage);
+    math.push('Rage pants: <b>' + esc(fmtCalcNum(rg.mid)) + '</b> typical (range ' + esc(calcRangeText(rg)) + ') — rate: 1 rage pants = 17 vile (craft cost floor)');
+    const dk = calcConvert(amount, from, byId.dark);
+    math.push('Dark pants: <b>' + esc(fmtCalcNum(dk.mid)) + '</b> typical (range ' + esc(calcRangeText(dk)) + ') — rate: 1 dark pants = 4–5 vile');
+    html += '<div class="calc-math">' + math.map((m) => '<div>• ' + m + '</div>').join('') + '</div>';
+    html += '<details class="sbs-table-wrap" style="margin-top:8px"><summary>All units — ' + esc(amountLabel) + ' converted into everything (' + units.length + ' units)</summary>' +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Unit</th><th>Typical</th><th>Range</th></tr></thead><tbody>' +
+      units.map((u) => { const r = calcConvert(amount, from, u); return '<tr><td><b>' + esc(u.name) + '</b> <span class="chip">' + esc(u.kind || '') + '</span></td><td>' + (u.id === 'water' ? '$' : '') + esc(fmtCalcNum(r.mid)) + '</td><td>' + (u.id === 'water' ? '$' : '') + esc(fmtCalcNum(r.low)) + (fmtCalcNum(r.low) === fmtCalcNum(r.high) ? '' : '–' + (u.id === 'water' ? '$' : '') + esc(fmtCalcNum(r.high))) + '</td></tr>'; }).join('') +
+      '</tbody></table></div></details>';
+    html += '<div class="muted small" style="margin-top:6px">Rates are community estimates from the currency table below — they change over time; open the sources in the table to verify. IRL trading ("water") is against Hypixel rules and bannable.</div>';
+    out.innerHTML = html;
+  }
+
+  function initPriceCalc(units) {
+    const amt = $('#calcAmount'), unitSel = $('#calcUnit'), go = $('#calcGo');
+    if (!amt || !unitSel || !units || !units.length) return;
+    const run = () => renderCalcResult(units);
+    go.onclick = run;
+    amt.oninput = run;
+    amt.onchange = run;
+    unitSel.onchange = run;
+    $$('.calc-preset').forEach((b) => { b.onclick = () => { amt.value = b.dataset.amt; unitSel.value = b.dataset.unit; run(); }; });
+    run();
+  }
+
+  function quickConversionsHtml(units) {
+    if (!units || !units.length) return '';
+    const byId = {};
+    units.forEach((u) => { byId[u.id] = u; });
+    const ids = ['fresh', 'vile', 'pb', 'water', 'rage', 'dark', 'aqua', 'sewer', 'stack', 'sword', 'bow', 'gems', 'cactus', 'feathers', 'ghelm'];
+    const line = (from, amt, toId, label) => {
+      const to = byId[toId];
+      if (!to) return '';
+      const r = calcConvert(amt, from, to);
+      const isWater = toId === 'water';
+      const lo = fmtCalcNum(r.low), hi = fmtCalcNum(r.high);
+      const val = (isWater ? '$' : '') + lo + (lo === hi ? '' : '–' + (isWater ? '$' : '') + hi) + (isWater ? '' : ' ' + label);
+      return '<div class="conv-line"><span>' + (isWater ? 'Water (USD)' : esc(label)) + '</span><b>' + esc(val) + '</b></div>';
+    };
+    const cards = ids.map((id) => {
+      const u = byId[id];
+      if (!u) return '';
+      const title = id === 'water' ? '$1 (1 water)' : '1 ' + u.name;
+      let lines = '';
+      lines += line(u, 1, 'vile', 'vile');
+      lines += line(u, 1, 'gold', 'gold');
+      if (id !== 'fresh') lines += line(u, 1, 'fresh', 'fresh pants (pure)');
+      lines += line(u, 1, 'pb', 'PB');
+      if (id !== 'water') lines += line(u, 1, 'water', 'water (USD)');
+      if (id === 'fresh') {
+        const inv = calcConvert(1, byId.vile, byId.fresh);
+        lines += '<div class="conv-line"><span>1 vile buys</span><b>' + esc(calcRangeText(inv)) + ' fresh pants</b></div>';
+      }
+      if (id === 'vile') {
+        const inv = calcConvert(1, byId.fresh, byId.vile);
+        lines += '<div class="conv-line"><span>1 fresh pants costs</span><b>' + esc(calcRangeText(inv)) + ' vile</b></div>';
+      }
+      if (id === 'water') {
+        lines += '<div class="conv-line"><span>What $1 buys</span><b>' + esc(calcRangeText(calcConvert(1, u, byId.vile))) + ' vile</b></div>';
+      }
+      return '<div class="conv-card"><div class="conv-name">' + esc(title) + '</div>' + lines + '</div>';
+    }).join('');
+    return '<div class="conv-grid">' + cards + '</div>' +
+      '<div class="muted small" style="margin-top:6px">Auto-calculated from the rates in the calculator above (vile-based). Ranges = community low–high across the sources in the currency table.</div>';
+  }
+
   async function renderPrices(app, query) {
     const q = query.get('q') || '';
     app.innerHTML =
@@ -2751,6 +2900,8 @@
     body.classList.remove('spinner');
     if (!res.success) { body.innerHTML = '<div class="error">' + esc(res.error || 'Could not load prices') + '</div>'; return; }
     let html = '';
+    const units = priceUnitsFrom(res);
+    if (units.length) html += '<div class="sim-section">' + priceCalcHtml(units) + '</div>';
     html += '<div class="sim-section"><h3>Price entries <span class="muted small">(' + res.itemCount + ' items · ' + res.quoteCount + ' quotes cross-referenced from ' + res.sources.length + ' sources)</span></h3>' +
       '<p class="muted small">Every quote for an item is grouped in one card — newest first, with who said it, the source, the date and a link. The newest quote is tagged “latest”.</p>';
     if (res.items.length) {
@@ -2790,6 +2941,9 @@
             '</div></td>' +
           '</tr>').join('') +
         '</tbody></table></div></div>';
+    }
+    if (units.length) {
+      html += '<div class="sim-section"><h3>🔁 Quick conversions — what 1 of each thing costs in everything else</h3>' + quickConversionsHtml(units) + '</div>';
     }
     if (res.fixed) {
       const fx = res.fixed;
@@ -2838,6 +2992,7 @@
         '<div class="gloss-body muted small">' + esc(s.what) + '</div></div>').join('') + '</div></div>';
     html += '<p class="muted small">' + esc(res.disclaimer) + '</p>';
     body.innerHTML = html;
+    initPriceCalc(units);
   }
 
   /* ---------------- Seed tools (Chunkbase launcher, backups, local slime finder) ---------------- */

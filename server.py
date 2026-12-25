@@ -4369,6 +4369,42 @@ CURRENCY_ROWS = [
 ]
 
 
+# Numeric rates for the price calculator + auto-generated "quick conversions".
+# Every unit is expressed as a range of Chunk of Vile (vileLow..vileHigh) + a typical midpoint
+# (vileMid), so any amount can be converted to any other unit with the math shown.
+# gold: 1 vile = 5,000 gold (range 3,000–7,000) -> 1 gold = 1/7,000..1/3,000 vile, mid 1/5,000.
+# water: 1 water ($1 USD) = 11–16 vile (NamuWiki: 1 stack of 64 vile ≈ $4–6).
+CURRENCY_UNITS = [
+    {"id": "vile", "name": "Vile (Chunk of Vile)", "kind": "Currency", "vileLow": 1, "vileHigh": 1, "vileMid": 1, "aliases": ["vile", "viles", "chunk of vile"]},
+    {"id": "fresh", "name": "Fresh pants (pure)", "kind": "Pure", "vileLow": 2, "vileHigh": 4, "vileMid": 3, "aliases": ["fresh", "fresh pants", "pure", "fresh mystic pants"]},
+    {"id": "pb", "name": "Pants Bundle (PB) — 10 fresh pants", "kind": "Currency", "vileLow": 18, "vileHigh": 20, "vileMid": 19, "aliases": ["pb", "pants bundle", "bundle"]},
+    {"id": "stack", "name": "Stack (64 vile)", "kind": "Currency", "vileLow": 64, "vileHigh": 64, "vileMid": 64, "aliases": ["stack", "stacks"]},
+    {"id": "gold", "name": "Gold (g)", "kind": "Currency", "vileLow": 1 / 7000, "vileHigh": 1 / 3000, "vileMid": 1 / 5000, "aliases": ["gold", "g", "coins"]},
+    {"id": "water", "name": "Water ($1 USD)", "kind": "Currency", "vileLow": 11, "vileHigh": 16, "vileMid": 13.5, "aliases": ["water", "usd", "dollar", "$"]},
+    {"id": "sword", "name": "Fresh sword", "kind": "Pure", "vileLow": 6, "vileHigh": 8, "vileMid": 7, "aliases": ["fresh sword", "sword"]},
+    {"id": "bow", "name": "Fresh bow", "kind": "Pure", "vileLow": 3, "vileHigh": 4, "vileMid": 3.5, "aliases": ["fresh bow", "bow"]},
+    {"id": "sewer", "name": "Fresh sewer pants", "kind": "Pure", "vileLow": 4, "vileHigh": 9, "vileMid": 6.5, "aliases": ["sewer", "sewer pants", "fresh sewer"]},
+    {"id": "aqua", "name": "Fresh aqua pants", "kind": "Pure", "vileLow": 0.3, "vileHigh": 0.8, "vileMid": 0.5, "aliases": ["aqua", "aqua pants", "fresh aqua"]},
+    {"id": "dark", "name": "Fresh dark pants", "kind": "Pure", "vileLow": 4, "vileHigh": 5, "vileMid": 4.5, "aliases": ["dark", "dark pants", "fresh dark"]},
+    {"id": "rage", "name": "Fresh rage pants", "kind": "Pure", "vileLow": 17, "vileHigh": 17, "vileMid": 17, "aliases": ["rage", "rage pants", "fresh rage"]},
+    {"id": "aqua_pb", "name": "Aqua Pants Bundle (Aqua PB) — 10 aqua pants", "kind": "Derived bundle", "vileLow": 3, "vileHigh": 4, "vileMid": 3.5, "aliases": ["aqua pb", "aqua bundle"]},
+    {"id": "dark_pb", "name": "Dark Pants Bundle (Dark PB) — 10 dark pants", "kind": "Derived bundle", "vileLow": 40, "vileHigh": 50, "vileMid": 45, "aliases": ["dark pb", "dark bundle"]},
+    {"id": "rage_pb", "name": "Rage Pants Bundle (Rage PB) — 10 rage pants", "kind": "Derived bundle", "vileLow": 170, "vileHigh": 170, "vileMid": 170, "aliases": ["rage pb", "rage bundle"]},
+    {"id": "feathers", "name": "Feathers", "kind": "Pure", "vileLow": 10, "vileHigh": 10, "vileMid": 10, "aliases": ["feather", "feathers", "fedur"]},
+    {"id": "funky", "name": "Funky Feather", "kind": "Items", "vileLow": 40, "vileHigh": 40, "vileMid": 40, "aliases": ["funky feather"]},
+    {"id": "gems", "name": "Gems (Totally Legit Gem)", "kind": "Pure", "vileLow": 45, "vileHigh": 60, "vileMid": 52.5, "aliases": ["gem", "gems", "totally legit gem"]},
+    {"id": "cactus", "name": "Philosopher's Cactus (cac)", "kind": "Pure", "vileLow": 2.5, "vileHigh": 3, "vileMid": 2.75, "aliases": ["cactus", "cac", "cacti"]},
+    {"id": "ghelm", "name": "Golden Helmet (ghelm)", "kind": "Items", "vileLow": 27, "vileHigh": 32, "vileMid": 29.5, "aliases": ["ghelm", "golden helmet"]},
+    {"id": "cake", "name": "Mini Cake", "kind": "Items", "vileLow": 4, "vileHigh": 6, "vileMid": 5, "aliases": ["mini cake", "minicake"]},
+    {"id": "hj_pants", "name": "Hidden Jewel Pants", "kind": "Items", "vileLow": 13, "vileHigh": 17, "vileMid": 15, "aliases": ["hidden jewel pants", "hj pants"]},
+    {"id": "hj_sword", "name": "Hidden Jewel Sword", "kind": "Items", "vileLow": 60, "vileHigh": 75, "vileMid": 67.5, "aliases": ["hidden jewel sword", "hj sword"]},
+    {"id": "archangel", "name": "Archangel Chestplate", "kind": "Items", "vileLow": 62, "vileHigh": 64, "vileMid": 63, "aliases": ["archangel", "archangel chestplate"]},
+    {"id": "armageddon", "name": "Armageddon Boots", "kind": "Items", "vileLow": 64, "vileHigh": 64, "vileMid": 64, "aliases": ["armageddon", "armageddon boots", "arma boots"]},
+    {"id": "bread", "name": "Bread (stack of 64)", "kind": "Items", "vileLow": 1, "vileHigh": 1, "vileMid": 1, "aliases": ["bread", "stack of bread"]},
+    {"id": "rubbish", "name": "Sewer Rubbish", "kind": "Items", "vileLow": 0.1, "vileHigh": 0.2, "vileMid": 0.15, "aliases": ["sewer rubbish"]},
+]
+
+
 def api_fixed_prices() -> dict:
     pm = load_pitmaster()
     perks = []
@@ -4393,6 +4429,13 @@ def api_fixed_prices() -> dict:
 def api_prices_full(q: str = "") -> dict:
     data = api_prices(q)
     data["currencies"] = CURRENCY_ROWS
+    data["units"] = CURRENCY_UNITS
+    data["calc"] = {
+        "base": "vile",
+        "goldPerVile": {"low": 3000, "mid": 5000, "high": 7000},
+        "waterVile": {"low": 11, "mid": 13.5, "high": 16},
+        "note": "All calculator rates are expressed in Chunk of Vile: low/high are the community range, mid is the typical value used for the single-number estimate. Gold: 1 vile = 3,000–7,000 gold (typical 5,000). Water: $1 = 11–16 vile (1 stack of 64 vile ≈ $4–6, NamuWiki).",
+    }
     data["fixed"] = api_fixed_prices()
     data["mechanics"] = {
         "mysticWell": [
