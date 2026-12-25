@@ -32,7 +32,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -1049,16 +1049,26 @@ def player_item_history(conn, data: dict) -> dict:
             (key,),
         ).fetchall()
         owners = []
-        seen_owners = set()
+        owner_map = {}
+        latest_uuid = rows[-1]["uuid"] if rows else None
         for r in rows:
-            if r["uuid"] not in seen_owners:
-                seen_owners.add(r["uuid"])
-                owners.append({"uuid": r["uuid"], "name": r["player_name"]})
+            u = r["uuid"]
+            if u not in owner_map:
+                owner_map[u] = {"uuid": u, "name": r["player_name"], "firstSeen": r["ts"],
+                                "lastSeen": r["last_seen_ts"] or r["ts"], "events": 0}
+                owners.append(owner_map[u])
+            o = owner_map[u]
+            o["events"] += 1
+            o["lastSeen"] = max(o["lastSeen"], r["last_seen_ts"] or r["ts"])
+            o["name"] = r["player_name"] or o["name"]
+        for o in owners:
+            o["current"] = (o["uuid"] == latest_uuid)
         out[key] = {
             "plain": key.startswith("p:"),
             "firstSeen": rows[0]["ts"] if rows else None,
             "lastSeen": max((r["last_seen_ts"] or r["ts"]) for r in rows) if rows else None,
             "owners": owners,
+            "ownerHistory": owners,
             "ownersCount": len(owners),
             "events": len(rows),
             "traded": any(r["event"] == "owner_change" for r in rows),
@@ -2946,6 +2956,215 @@ def refresh_skin_history(conn, uuid: str, refresh: bool = False) -> dict:
     return {"refreshed": True, "used": used, "failed": failed}
 
 
+def _hist_crafty(uuid):
+    req = urllib.request.Request("https://api.crafty.gg/api/v2/players/" + uuid,
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        cj = json.loads(resp.read().decode("utf-8", "replace"))
+    cd = cj.get("data") if isinstance(cj, dict) else None
+    if not isinstance(cd, dict):
+        raise RuntimeError("no data")
+    out = {"skins": [], "names": []}
+    for sk in cd.get("skins") or []:
+        tex = sk.get("texture")
+        if not tex:
+            continue
+        try:
+            png = base64.b64decode(tex)
+            if not _valid_skin_png(png):
+                continue
+        except Exception:
+            continue
+        out["skins"].append({
+            "png": png, "texture_id": sk.get("hash"), "model": "slim" if sk.get("slim") else "classic",
+            "first_seen": parse_iso_ms(sk.get("created_at")), "changed_at": parse_iso_ms(sk.get("changed_at")),
+            "last_seen": None,
+        })
+    for nm in cd.get("usernames") or []:
+        out["names"].append({"name": nm.get("username"), "changed_at": parse_iso_ms(nm.get("changed_at"))})
+    return out
+
+
+def _hist_mineskin(und):
+    req = urllib.request.Request("https://mineskin.eu/history/" + und + ".json",
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    out = {"skins": [], "names": []}
+    for sk in data.get("skins") or []:
+        url = sk.get("url")
+        if not url:
+            continue
+        try:
+            png = _download_skin_bytes(url)
+        except Exception:
+            continue
+        out["skins"].append({
+            "png": png, "texture_id": sk.get("texture"), "model": "slim" if sk.get("slim") else "classic",
+            "first_seen": parse_iso_ms(sk.get("first_seen")), "changed_at": None,
+            "last_seen": parse_iso_ms(sk.get("last_seen")),
+        })
+    for nm in data.get("names") or []:
+        out["names"].append({"name": nm.get("name"), "changed_at": parse_iso_ms(nm.get("changed_at"))})
+    return out
+
+
+def _hist_minecraftapi(uuid):
+    req = urllib.request.Request("https://api.minecraftapi.net/v3/profile/" + uuid,
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    out = {"skins": [], "names": []}
+    for sk in data.get("skin_history") or []:
+        url = sk.get("url")
+        if not url:
+            continue
+        try:
+            png = _download_skin_bytes(url)
+        except Exception:
+            continue
+        out["skins"].append({
+            "png": png, "texture_id": None, "model": sk.get("model"),
+            "first_seen": parse_iso_ms(sk.get("first_seen_at")), "changed_at": parse_iso_ms(sk.get("changed_at")),
+            "last_seen": int(time.time() * 1000) if sk.get("active") else None,
+        })
+    for nm in data.get("name_history") or []:
+        out["names"].append({"name": nm.get("name"), "changed_at": parse_iso_ms(nm.get("changed_at"))})
+    return out
+
+
+def _hist_mcprofiles(uuid):
+    req = urllib.request.Request("https://mcprofiles.me/api/player/" + uuid,
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        data = (json.loads(resp.read().decode("utf-8", "replace")) or {}).get("data") or {}
+    out = {"skins": [], "names": []}
+    for sk in data.get("skinHistory") or []:
+        url = sk.get("skinTextureUrl")
+        if not url:
+            continue
+        try:
+            png = _download_skin_bytes(url)
+        except Exception:
+            continue
+        out["skins"].append({
+            "png": png, "texture_id": _texture_id_from_url(url), "model": sk.get("modelType"),
+            "first_seen": parse_iso_ms(sk.get("observedAt")), "changed_at": None, "last_seen": None,
+        })
+    for nm in data.get("usernameHistory") or []:
+        out["names"].append({"name": nm.get("username"), "changed_at": parse_iso_ms(nm.get("observedAt"))})
+    return out
+
+
+def _hist_amplitudes(uuid):
+    req = urllib.request.Request("https://names.amplitudes.me/api/history/" + uuid,
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        aj = json.loads(resp.read().decode("utf-8", "replace"))
+    out = {"skins": [], "names": []}
+    for sk in aj.get("skin_history") or []:
+        tid = sk.get("hash")
+        if not tid:
+            continue
+        try:
+            png = _download_skin_bytes("https://textures.minecraft.net/texture/" + tid)
+        except Exception:
+            continue
+        out["skins"].append({
+            "png": png, "texture_id": tid, "model": "slim" if sk.get("slim") else "classic",
+            "first_seen": None, "changed_at": parse_iso_ms(sk.get("changed_at")), "last_seen": None,
+        })
+    for nm in aj.get("username_history") or []:
+        out["names"].append({"name": nm.get("username"), "changed_at": parse_iso_ms(nm.get("changed_at"))})
+    return out
+
+
+def _hist_pitpal(uuid):
+    req = urllib.request.Request("https://pitpal.rocks/api/ign/name-history/" + uuid,
+                                 headers={"User-Agent": USER_AGENT, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        pj = json.loads(resp.read().decode("utf-8", "replace"))
+    out = {"skins": [], "names": []}
+    for nm in pj.get("data") or []:
+        if isinstance(nm, str):
+            out["names"].append({"name": nm, "changed_at": None})
+    return out
+
+
+def _hist_namemc(uuid):
+    req = urllib.request.Request("https://namemc.com/profile/" + uuid, headers={
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml", "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=6) as resp:
+        html = resp.read().decode("utf-8", "replace")
+    if "Just a moment" in html or "challenge" in html[:2000].lower():
+        raise RuntimeError("Cloudflare challenge")
+    out = {"skins": [], "names": []}
+    for tid in dict.fromkeys(re.findall(r"/texture/([0-9a-fA-F]{20,64})", html)):
+        try:
+            png = _download_skin_bytes("https://textures.minecraft.net/texture/" + tid)
+        except Exception:
+            continue
+        out["skins"].append({"png": png, "texture_id": tid, "model": None, "first_seen": None, "changed_at": None, "last_seen": None})
+    return out
+
+
+def refresh_skin_history(conn, uuid: str, refresh: bool = False) -> dict:
+    """Aggregate skin/name history from all sources in parallel, then merge into SQLite."""
+    uuid = dash_uuid(uuid)
+    now = int(time.time() * 1000)
+    last = _HISTORY_LAST_REFRESH.get(uuid, 0)
+    if not refresh and now - last < HISTORY_TTL_MS:
+        return {"refreshed": False, "used": [], "failed": []}
+
+    used, failed = [], []
+    try:
+        current_png, prov = fetch_skin(uuid)
+        record_own_skin(conn, uuid, current_png, source=f"local:{prov}")
+        used.append("local")
+    except Exception as exc:
+        failed.append(f"local: {type(exc).__name__}")
+
+    und = uuid.replace("-", "")
+    tasks = [
+        ("crafty.gg", lambda: _hist_crafty(uuid)),
+        ("mineskin.eu", lambda: _hist_mineskin(und)),
+        ("minecraftapi.net", lambda: _hist_minecraftapi(uuid)),
+        ("mcprofiles.me", lambda: _hist_mcprofiles(uuid)),
+        ("names.amplitudes.me", lambda: _hist_amplitudes(uuid)),
+        ("pitpal.rocks", lambda: _hist_pitpal(uuid)),
+        ("namemc.com", lambda: _hist_namemc(uuid)),
+    ]
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        futures = {pool.submit(fn): name for name, fn in tasks}
+        for fut in as_completed(futures):
+            name = futures[fut]
+            try:
+                res = fut.result()
+            except Exception as exc:
+                failed.append(f"{name}: {type(exc).__name__}")
+                continue
+            try:
+                for sk in res.get("skins") or []:
+                    h = _store_history_skin(sk["png"])
+                    upsert_skin_history(
+                        conn, uuid, h, texture_id=sk.get("texture_id"), model=sk.get("model"),
+                        first_seen=sk.get("first_seen"), last_seen=sk.get("last_seen"),
+                        changed_at=sk.get("changed_at"), source=name,
+                    )
+                for nm in res.get("names") or []:
+                    if nm.get("name"):
+                        upsert_name_history(conn, uuid, nm["name"], nm.get("changed_at"), name)
+                used.append(name)
+            except Exception as exc:
+                failed.append(f"{name}: {type(exc).__name__}")
+
+    conn.commit()
+    _HISTORY_LAST_REFRESH[uuid] = now
+    return {"refreshed": True, "used": used, "failed": failed}
+
+
 def api_skin_history(ident: str, refresh: bool = False) -> dict:
     ident = (ident or "").strip()
     if not ident:
@@ -3719,6 +3938,270 @@ def api_prices(q: str = "") -> dict:
 
 
 # ---------------------------------------------------------------------------
+# Consolidated price items: every quote from every source in ONE place
+# ---------------------------------------------------------------------------
+
+_U_PURE2023 = "https://hypixel.net/threads/pure-price-check-guide-22-11-2023.5542883/"
+_U_NAMU = "https://en.namu.wiki/w/%ED%95%98%EC%9D%B4%ED%94%BD%EC%84%80/The%20Pit"
+_U_CURRENT2025 = "https://hypixel.net/threads/current-prices-for-items.5968113/"
+_U_FAIR2026 = "https://hypixel.net/threads/fair-prices-for-mystic-items.6082775/"
+_U_MYSTIC2026 = "https://hypixel.net/threads/prices-on-mystic-items.6088227/"
+_U_EGHT2021 = "https://hypixel.net/threads/the-official-hypixel-pit-price-check-full-guide-by-eght-pre-1-0-5-tryhard-patch-read-desc.4561793/"
+_U_FAQ2020 = "https://hypixel.net/threads/guide-pit-faqs-anything-and-everything-you-need-to-know-about-the-pit.2601370/"
+_U_MYSTICPRICES2021 = "https://hypixel.net/threads/guide-mystic-prices.3847319/"
+_U_ALMYSTICS2020 = "https://hypixel.net/threads/guide-the-prices-of-all-mystics.2926609/"
+_U_FRESH2024 = "https://hypixel.net/threads/how-much-do-fresh-pants-sell-for-are-they-all-worth-the-same.5601049/"
+_U_ECON2021 = "https://hypixel.net/threads/guide-hypixel-the-pit-economy-guide.4128297/"
+_U_PITWIKI_VILE = "https://pit.wiki/Chunk_of_Vile"
+_U_PITWIKI_WELL = "https://pit.wiki/Mystic_Well"
+_U_PITWIKI_GEM = "https://pit.wiki/Totally_Legit_Gem"
+_U_CATALOGS = "https://hypixel.net/threads/guide-pit-catalogs.3595205/"
+_U_SLANG = "https://hypixel.net/threads/pit-slang.4325777/"
+_U_WATERPURE = "https://hypixel.net/threads/what-is-water-and-pure.3817361/"
+
+
+def _q(price, source, speaker, url, date, note=""):
+    return {"price": price, "source": source, "speaker": speaker, "url": url, "date": date, "note": note}
+
+
+PRICE_ITEMS = [
+    {"name": "Chunk of Vile", "aliases": ["vile", "viles", "chunk of vile"], "category": "Pure", "quotes": [
+        _q("~5,000 gold each (1 fresh bow in some trades)", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("5k gold", "Current prices for items? (Aug 2025)", "Hypixel Forums user -JeffTheDuck-", _U_CURRENT2025, "2025-08-08"),
+        _q("Vile = 5k gold", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums user MasterlyA", _U_FRESH2024, "2024-02-18"),
+        _q("1 stack = 64 vile ≈ 4–6 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Vile usually goes for 7k to 5k gold", "Hypixel Pit economy guide (Apr 2021)", "Hypixel Forums guide", _U_ECON2021, "2021-04-16"),
+        _q("Used as trade currency because of gold trade limits", "The Hypixel Pit Wiki — Chunk of Vile", "pit.wiki", _U_PITWIKI_VILE, "reference"),
+    ]},
+    {"name": "Fresh Pants (regular colours)", "aliases": ["fresh", "fresh pants", "regular fresh", "fresh mystic pants"], "category": "Pure", "quotes": [
+        _q("15,000 gold / 2 viles", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("10,000–25,000 gold / 3–4 vile", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("12–15k gold for regular colours, or 2–3 vile each", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums reply", _U_FRESH2024, "2024-02-18"),
+        _q("10k for all regular pants", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums user Flower3699", _U_FRESH2024, "2024-02-21"),
+        _q("Fresh mystic pants = 8–10k gold", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+        _q("One fresh is usually equal to 15k gold", "Hypixel Pit economy guide (Apr 2021)", "Hypixel Forums guide", _U_ECON2021, "2021-04-16"),
+    ]},
+    {"name": "Pants Bundle (PB) — 10 fresh pants", "aliases": ["pb", "pants bundle", "bundle"], "category": "Pure", "quotes": [
+        _q("18 viles", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("PB 18–20 vile", "Prices on Mystic Items (Apr 2026)", "Hypixel Forums user TacoChime", _U_MYSTIC2026, "2026-04-18"),
+        _q("1 PB = 38–46 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("PB usually equal to 150k gold", "Hypixel Pit economy guide (Apr 2021)", "Hypixel Forums guide", _U_ECON2021, "2021-04-16"),
+    ]},
+    {"name": "Fresh Sword", "aliases": ["fresh sword", "fresh swords"], "category": "Pure", "quotes": [
+        _q("7–8K gold / 1–2 viles", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("6–7 vile", "Fair prices for mystic items? (Apr 2026)", "Hypixel Forums user Saucers", _U_FAIR2026, "2026-04-04"),
+        _q("Fresh sword 7–8 vile", "Fair prices for mystic items? (Apr 2026)", "Hypixel Forums user TheRegalEagle", _U_FAIR2026, "2026-04-04"),
+        _q("Fresh sword is 7 vile", "Current prices for items? (Aug 2025)", "Hypixel Forums user -JeffTheDuck-", _U_CURRENT2025, "2025-08-08"),
+        _q("Fresh mystic sword = 5–6k gold", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Fresh Bow", "aliases": ["fresh bow", "fresh bows"], "category": "Pure", "quotes": [
+        _q("4–5K gold / 1 vile", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("3–4 vile", "Fair prices for mystic items? (Apr 2026)", "Hypixel Forums users Saucers / TheRegalEagle", _U_FAIR2026, "2026-04-04"),
+        _q("Fresh bow is 3 vile, seen going for 4", "Current prices for items? (Aug 2025)", "Hypixel Forums user -JeffTheDuck-", _U_CURRENT2025, "2025-08-08"),
+        _q("Fresh mystic bow = 1.5–2k gold", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Fresh Sewer Pants", "aliases": ["sewer", "fresh sewer", "sewers", "sewer pants"], "category": "Pure", "quotes": [
+        _q("2–3 fresh pants", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("20k–30k gold (depends)", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums user Flower3699", _U_FRESH2024, "2024-02-21"),
+        _q("Fresh sewers = 3 normal fresh pants (6 vile)", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums user MasterlyA", _U_FRESH2024, "2024-02-18"),
+        _q("Sewer pants = 15k gold or 2 fresh", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Fresh Aqua Pants", "aliases": ["aqua", "aquas", "aqua pants"], "category": "Pure", "quotes": [
+        _q("~2,000 gold", "Current prices for items? (Aug 2025)", "Hypixel Forums user -JeffTheDuck-", _U_CURRENT2025, "2025-08-08"),
+        _q("2k for an aqua pant", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums user Flower3699", _U_FRESH2024, "2024-02-21"),
+        _q("Aqua fresh: under 1 vile per", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+        _q("Aquas = 4–5k gold", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Fresh Dark Pants", "aliases": ["dark", "fresh dark", "darks", "dark pants"], "category": "Pure", "quotes": [
+        _q("~2× regular fresh (~4–5 vile); 5 vile, 4 in bulk", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums replies (MasterlyA et al.)", _U_FRESH2024, "2024-02-18"),
+        _q("Fresh dark pants ≈ 2 fresh pants of regular colours", "How much do fresh pants sell for? (Feb 2024)", "Hypixel Forums reply", _U_FRESH2024, "2024-02-18"),
+    ]},
+    {"name": "Fresh Rage Pants", "aliases": ["rage", "fresh rage", "rage pants"], "category": "Pure", "quotes": [
+        _q("~17 vile to craft (cost floor); 9 PB per rage PB", "How much do fresh pants sell for? (Feb 2024) + Eght guide", "Hypixel Forums users MasterlyA / Eght", _U_FRESH2024, "2024-02-18"),
+        _q("Rage fresh: 1 PB per (or 9 PB per rage PB)", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+    ]},
+    {"name": "Feathers", "aliases": ["feather", "feathers", "fedur"], "category": "Pure", "quotes": [
+        _q("~10 viles", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("1 PB per", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+        _q("Feather = around 18–20 fresh", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Gems (Totally Legit Gem)", "aliases": ["gem", "gems", "totally legit gem"], "category": "Pure", "quotes": [
+        _q("~50 viles", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("45–60 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Gems: 4–5 fresh/cac per (3–4 in stacks)", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+        _q("Adds +1 tier to one non-RARE! enchant, once per item", "The Hypixel Pit Wiki — Totally Legit Gem", "pit.wiki", _U_PITWIKI_GEM, "reference"),
+    ]},
+    {"name": "Philosopher's Cactus", "aliases": ["cactus", "cac", "cacti"], "category": "Pure", "quotes": [
+        _q("2.5 viles each", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("3 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("1 PB ≈ 9 cac in most trades", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+    ]},
+    {"name": "Golden Helmet", "aliases": ["ghelm", "golden helmet"], "category": "Items", "quotes": [
+        _q("27–32 vile (full 50/50 lives)", "Prices on Mystic Items (Apr 2026)", "Hypixel Forums user TacoChime", _U_MYSTIC2026, "2026-04-18"),
+        _q("~1–1.5 PB", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("30 viles (full lives)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("1 vile per life (5/5 = 5 viles)", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+        _q("Ghelm = 25k gold", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Mini Cake", "aliases": ["mini cake", "minicake"], "category": "Items", "quotes": [
+        _q("40,000 gold / 4–6 vile", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("Depends on when you sell: 7 vile first day, 8 last, 6 middle", "Current prices for items? (Aug 2025)", "Hypixel Forums user -JeffTheDuck-", _U_CURRENT2025, "2025-08-08"),
+        _q("Mini cake: 1–3 fresh", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+    ]},
+    {"name": "Armageddon Boots", "aliases": ["armageddon boots", "arma boots"], "category": "Items", "quotes": [
+        _q("1.5 PB", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("1 stack (64 vile)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Archangel Chestplate", "aliases": ["archangel chestplate", "archangel"], "category": "Items", "quotes": [
+        _q("1.5–2 PB", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("62–64 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Hidden Jewel Pants", "aliases": ["hidden jewel", "hj pants"], "category": "Items", "quotes": [
+        _q("7 fresh", "Pure Price Check guide (22/11/2023)", "Hypixel Forums guide", _U_PURE2023, "2023-11-22"),
+        _q("13–17 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Hidden jewel pants: 7–9 fresh", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+    ]},
+    {"name": "Funky Feather", "aliases": ["funky feather"], "category": "Items", "quotes": [
+        _q("~40 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Bread (stack of 64)", "aliases": ["bread", "stack of bread"], "category": "Items", "quotes": [
+        _q("~1 vile–1 fresh per stack", "Eght price check guide (Sep 2021)", "Hypixel Forums guide", _U_EGHT2021, "2021-09-22"),
+        _q("Stack of bread (64x) = 20k gold or 2 fresh", "Pit FAQs guide (Feb 2020)", "Hypixel Forums guide", _U_FAQ2020, "2020-02-13"),
+    ]},
+    {"name": "Executioner III (plain)", "aliases": ["exe 3", "executioner 3", "exe3", "exe"], "category": "Enchants", "quotes": [
+        _q("~6–6.5 PB", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+        _q("Plain Exe 3: 6–6.5 PB; Exe 2: 1.5–2 PB; Exe 1: 1–2 fresh", "The Prices of all Mystics (May 2020)", "Hypixel Forums guide", _U_ALMYSTICS2020, "2020-05-23"),
+    ]},
+    {"name": "Perun's Wrath III (plain)", "aliases": ["perun 3", "perun's wrath 3", "perun"], "category": "Enchants", "quotes": [
+        _q("~5.5–6 PB", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+        _q("Plain Perun 3: 5.5–6 PB; Perun 2: 1.5–2 PB; Perun 1: 5–7 fresh", "The Prices of all Mystics (May 2020)", "Hypixel Forums guide", _U_ALMYSTICS2020, "2020-05-23"),
+    ]},
+    {"name": "Critically Funky III (plain)", "aliases": ["cf 3", "critically funky 3", "cf3", "cf"], "category": "Enchants", "quotes": [
+        _q("~15 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Plain CF: 8 fresh", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+        _q("Plain Critically Funky 3: 1 PB", "The Prices of all Mystics (May 2020)", "Hypixel Forums guide", _U_ALMYSTICS2020, "2020-05-23"),
+    ]},
+    {"name": "Solitude III (plain)", "aliases": ["solitude 3", "sol 3", "solitude"], "category": "Enchants", "quotes": [
+        _q("40–50 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Plain Solitude 3: 1.5–2 PB", "The Prices of all Mystics (May 2020)", "Hypixel Forums guide", _U_ALMYSTICS2020, "2020-05-23"),
+    ]},
+    {"name": "Sweaty III (plain)", "aliases": ["sweaty 3", "sweaty3", "sweaty"], "category": "Enchants", "quotes": [
+        _q("~1 vile per life", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Plain Sweaty: 3–4 fresh", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+    ]},
+    {"name": "Sweaty III + Critically Funky III", "aliases": ["sweaty 3 cf 3", "sweaty cf"], "category": "Enchants", "quotes": [
+        _q("30–50 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("CF 3 Sweaty 3: 13–14 PB (old scale)", "The Prices of all Mystics (May 2020)", "Hypixel Forums guide", _U_ALMYSTICS2020, "2020-05-23"),
+    ]},
+    {"name": "Moctezuma III + Gold Boost III", "aliases": ["moct 3 gboost 3", "moct gboost"], "category": "Enchants", "quotes": [
+        _q("50–100 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Plain Moct 3: 3–4 fresh", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+    ]},
+    {"name": "Moctezuma III + Gold Bump III", "aliases": ["moct 3 gbump 3", "moct gbump"], "category": "Enchants", "quotes": [
+        _q("25–30 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Solitude III", "aliases": ["reg 3 sol 3", "regularity solitude"], "category": "Enchants", "quotes": [
+        _q("~250 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Escape Pod III", "aliases": ["reg 3 epod 3", "regularity escape pod"], "category": "Enchants", "quotes": [
+        _q("~180 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Critically Funky III", "aliases": ["reg 3 cf 3"], "category": "Enchants", "quotes": [
+        _q("4–6 stacks (1 stack = 64 vile)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Peroxide III", "aliases": ["reg 3 pero 3"], "category": "Enchants", "quotes": [
+        _q("8–15 stacks", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Boo-boo III", "aliases": ["reg 3 booboo 3"], "category": "Enchants", "quotes": [
+        _q("2–3 stacks", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Regularity III + Mirror", "aliases": ["reg 3 mirror", "regularity mirror"], "category": "Enchants", "quotes": [
+        _q("~30 water (USD)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "New Deal + Mirror", "aliases": ["new deal mirror", "nd mirror"], "category": "Enchants", "quotes": [
+        _q("30–50 viles", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Escape Pod III", "aliases": ["escape pod 3", "epod 3"], "category": "Enchants", "quotes": [
+        _q("3+ stacks (1 stack = 64 vile)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+    ]},
+    {"name": "Retro-Gravity Microcosm III", "aliases": ["rgm 3", "rgm3", "rgm"], "category": "Enchants", "quotes": [
+        _q("~15 viles (RGM II ~10 viles)", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Plain RGM 3: 4–5 PB; Plain RGM 2: 3–4 PB", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+    ]},
+    {"name": "Gamble III (plain)", "aliases": ["gamble 3", "gam 3", "gamble"], "category": "Enchants", "quotes": [
+        _q("~a stack (64 vile)", "Fair prices for mystic items? (Apr 2026)", "Hypixel Forums user TheRegalEagle", _U_FAIR2026, "2026-04-04"),
+        _q("Plain Gamble 1: 5 fresh", "Guide: Mystic Prices (Feb 2021)", "Hypixel Forums guide", _U_MYSTICPRICES2021, "2021-02-04"),
+    ]},
+    {"name": "Water (USD)", "aliases": ["water", "usd", "dollar"], "category": "Currency", "quotes": [
+        _q("1 water = $1 USD; 1 stack (64 vile) ≈ 4–6 water", "NamuWiki item value table", "NamuWiki contributors", _U_NAMU, "accessed 2026-12-25"),
+        _q("Water = IRL money such as PayPal, BTC, ETH, gift cards", "What is water and pure (Jan 2021)", "Hypixel Forums users Woolio / goforfun101", _U_WATERPURE, "2021-01-28"),
+        _q("Water = U.S. $", "Pit slang (Jun 2021)", "Hypixel Forums user", _U_SLANG, "2021-06-15"),
+        _q("Water = IRL money; IRL-to-in-game trading is BANNABLE", "Pit Catalogs guide (Dec 2020)", "Hypixel Forums guide", _U_CATALOGS, "2020-12-01"),
+    ]},
+]
+
+
+def _price_date_key(date_str: str) -> str:
+    dates = re.findall(r"\d{4}-\d{2}-\d{2}", date_str or "")
+    return max(dates) if dates else "0000-00-00"
+
+
+def api_prices(q: str = "") -> dict:
+    q = (q or "").strip().lower()
+    price_tokens = [t for t in q.split() if len(t) >= 3 and t not in ("the", "and", "for", "with", "stack", "price", "prices")]
+    items = PRICE_ITEMS
+    glossary = GLOSSARY
+    if q:
+        def match_item(it):
+            hay = (it["name"] + " " + " ".join(it.get("aliases") or []) + " " + it.get("category", "")).lower()
+            if q in hay or any(tok in hay for tok in price_tokens):
+                return True
+            for qt in it.get("quotes", []):
+                qh = (qt.get("price", "") + " " + qt.get("source", "") + " " + qt.get("speaker", "") + " " + qt.get("note", "")).lower()
+                if q in qh or any(tok in qh for tok in price_tokens):
+                    return True
+            return False
+        items = [it for it in items if match_item(it)]
+        glossary = [g for g in glossary if q in (g["term"] + " " + g["meaning"] + " " + g.get("note", "")).lower()
+                    or any(tok in (g["term"] + " " + g["meaning"]).lower() for tok in price_tokens)]
+
+    out_items = []
+    total_quotes = 0
+    for it in items:
+        quotes = []
+        for qt in it.get("quotes", []):
+            item = dict(qt)
+            item["dateKey"] = _price_date_key(qt.get("date", ""))
+            quotes.append(item)
+        quotes.sort(key=lambda x: x["dateKey"], reverse=True)
+        for i, qt in enumerate(quotes):
+            qt["latest"] = (i == 0)
+        total_quotes += len(quotes)
+        out_items.append({
+            "name": it["name"], "aliases": it.get("aliases") or [], "category": it.get("category", ""),
+            "quotes": quotes, "quoteCount": len(quotes),
+            "latestDate": quotes[0]["dateKey"] if quotes else None,
+        })
+
+    listings = fetch_pitpal_listings(40)
+    if q:
+        listings = [l for l in listings if q in " ".join(
+            [(it.get("name") or "") + " " + " ".join((e.get("key") or "") for e in it.get("enchants") or []) for it in l["has"]]
+        ).lower() or q in (l.get("description") or "").lower() or q in (l.get("user") or "").lower()]
+    return {
+        "success": True,
+        "query": q,
+        "items": out_items,
+        "itemCount": len(out_items),
+        "quoteCount": total_quotes,
+        "glossary": glossary,
+        "sources": PRICE_SOURCES,
+        "listings": listings[:20],
+        "disclaimer": "Community-sourced estimates that change over time — every quote shows who said it, the source, the date and a link. Always open the source and check its date. IRL trading ('water') is against Hypixel rules and bannable — never send real money or items to someone you don't trust.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # HTTP API
 # ---------------------------------------------------------------------------
 
@@ -3921,12 +4404,20 @@ def api_item_history(nonce: str) -> dict:
         return {"success": False, "error": f"No item history recorded for {nonce}. Look up a player holding it first."}
     events = [_event_row_to_dict(r) for r in rows]
     owners = []
-    seen = set()
-    for ev in events:
-        if ev["uuid"] not in seen:
-            seen.add(ev["uuid"])
-            owners.append({"uuid": ev["uuid"], "name": ev["playerName"]})
+    owner_map = {}
     latest = events[-1]
+    for ev in events:
+        u = ev["uuid"]
+        if u not in owner_map:
+            owner_map[u] = {"uuid": u, "name": ev["playerName"], "firstSeen": ev["ts"],
+                            "lastSeen": ev["lastSeenTs"], "events": 0}
+            owners.append(owner_map[u])
+        o = owner_map[u]
+        o["events"] += 1
+        o["lastSeen"] = max(o["lastSeen"], ev["lastSeenTs"])
+        o["name"] = ev["playerName"] or o["name"]
+    for o in owners:
+        o["current"] = (o["uuid"] == latest["uuid"])
     return {
         "success": True,
         "nonce": nonce,

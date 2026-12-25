@@ -1061,3 +1061,72 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
 @media (max-width: 640px) {
   .gloss-row { grid-template-columns: 1fr; gap: 2px; }
 }
+
+/* ---------- Owner chain dropdown + plain-English change notes + home leaderboard picker ---------- */
+.owners-dd { margin-top: 8px; }
+.owners-dd summary { cursor: pointer; color: var(--accent); font-size: 12.5px; font-weight: 600; }
+.owner-chain { margin: 8px 0 6px; padding-left: 22px; display: flex; flex-direction: column; gap: 6px; }
+.owner-step { font-size: 13px; line-height: 1.4; }
+.owner-step a { font-weight: 700; }
+.owner-step.current a { color: var(--gold); }
+.owner-step .chip { font-size: 10.5px; margin-left: 4px; }
+.owner-step::marker { color: var(--muted); font-weight: 700; }
+
+.sbs-sub { color: var(--muted); font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.6px; margin: 4px 0 4px; }
+.chg-list { margin: 0 0 8px; padding-left: 18px; display: flex; flex-direction: column; gap: 5px; font-size: 13px; line-height: 1.5; }
+.chg-badge {
+  display: inline-block;
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  border-radius: 999px;
+  padding: 1px 8px;
+  margin-right: 4px;
+  background: rgba(124, 196, 255, 0.12);
+  color: #9fd4ff;
+  border: 1px solid rgba(124, 196, 255, 0.32);
+}
+.chg-badge.ok { background: rgba(111, 224, 125, 0.12); color: var(--accent); border-color: rgba(111, 224, 125, 0.35); }
+.chg-badge.warn { background: rgba(255, 170, 60, 0.12); color: #ffbf66; border-color: rgba(255, 170, 60, 0.4); }
+.sbs-table-wrap { margin-top: 4px; }
+.sbs-table-wrap summary { cursor: pointer; color: var(--muted); font-size: 12.5px; margin-bottom: 4px; }
+.sbs-table-wrap summary:hover { color: var(--text); }
+.chg-help { margin-top: 8px; line-height: 1.5; border-top: 1px solid rgba(38, 56, 44, 0.55); padding-top: 6px; }
+
+.home-lb-pick { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.home-lb-pick select {
+  background: #0b130d;
+  border: 1px solid var(--border2);
+  color: var(--text);
+  border-radius: 8px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+  max-width: 200px;
+}
+.lb-title-link { color: inherit; text-decoration: none; }
+.lb-title-link:hover { text-decoration: none; }
+.lb-title-link:hover h3 { color: var(--accent); }
+.lb-title-link h3 { margin: 0; }
+.mini-lb-row { align-items: center; }
+.mini-lb-row .ml-name { color: var(--accent); font-weight: 600; }
+.mini-lb-row:hover .ml-name { text-decoration: underline; }
+.mini-lb-row .ml-go { color: var(--muted); font-size: 11px; margin-left: 4px; }
+.mini-lb-row:hover .ml-go { color: var(--accent); }
+
+/* ---------- Consolidated price items (all quotes in one card) ---------- */
+.price-item { gap: 6px; }
+.quote-list { display: flex; flex-direction: column; gap: 8px; margin-top: 4px; }
+.quote {
+  background: #0b120d;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.quote.latest { border-color: var(--accent2); box-shadow: 0 0 0 1px rgba(111, 224, 125, 0.18); }
+.quote-price { color: var(--gold); font-weight: 700; font-size: 14px; line-height: 1.4; }
+.quote-meta { line-height: 1.45; }
+.quote .tool-actions { margin-top: 2px; }
