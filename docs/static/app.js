@@ -2760,18 +2760,22 @@
     if (!units || !units.length) return '';
     const opts = units.map((u) => '<option value="' + esc(u.id) + '"' + (u.id === 'vile' ? ' selected' : '') + '>' + esc(u.name) + '</option>').join('');
     const presets = [
-      ['14 vile', 14, 'vile'], ['1 fresh pants', 1, 'fresh'], ['$1', 1, 'water'], ['1 PB', 1, 'pb'],
-      ['1 stack', 1, 'stack'], ['1 rage pants', 1, 'rage'], ['1 dark pants', 1, 'dark'], ['10k gold', 10000, 'gold'],
+      ['1 fresh pants', 1, 'fresh'], ['$1', 1, 'water'], ['1 PB', 1, 'pb'], ['1 stack', 1, 'stack'],
+      ['1 rage pants', 1, 'rage'], ['1 dark pants', 1, 'dark'], ['14 vile', 14, 'vile'], ['10k gold', 10000, 'gold'],
     ];
     return '<h3>🧮 Price calculator <span class="muted small">— convert any amount into gold, water (USD), pure/fresh pants, vile, PB and more</span></h3>' +
-      '<p class="muted small">Pick an amount and a unit. Results show a typical value and the community range (low–high) with the math shown. Rates include <b>rage pants</b> (17 vile craft floor), <b>dark pants</b> (4–5 vile), aqua/sewer pants and their bundles.</p>' +
+      '<p class="muted small">Type <b>any amount</b> in the <b>Amount</b> box and choose its <b>Unit</b> — the results update as you type (or press Convert). Default is <b>1 vile</b>; try <code>14</code> vile, <code>1</code> fresh pants, <code>1</code> PB, <code>1</code> water, <code>10000</code> gold, <code>1</code> rage pants, <code>1</code> dark pants… Results show a typical value and the community range (low–high) with the math shown. Rates include <b>rage pants</b> (17 vile craft floor), <b>dark pants</b> (4–5 vile), aqua/sewer pants and their bundles.</p>' +
       '<div class="calc-box">' +
         '<div class="calc-inputs">' +
-          '<input id="calcAmount" type="number" min="0" step="any" value="14" inputmode="decimal" data-help="Amount of the selected unit you want to convert (e.g. 14 vile, 1 fresh pants, 1 PB, $1 water, 10000 gold).">' +
-          '<select id="calcUnit" data-help="Unit of the amount: vile, fresh pants (pure), PB, stack, gold, water ($1 USD), rage/dark/aqua/sewer pants, sword, bow, cactus, feathers, gems, ghelm and more.">' + opts + '</select>' +
-          '<button class="btn" id="calcGo" type="button" data-help="Convert the amount using the community rates.">Convert</button>' +
+          '<label class="calc-field calc-field-amt"><span>Amount <em>(type any number)</em></span>' +
+            '<input id="calcAmount" type="number" min="0" step="any" value="1" placeholder="e.g. 14" inputmode="decimal" aria-label="Amount to convert" data-help="Type the amount you want to convert — any number, e.g. 1, 14, 0.5, 10000. This box is editable; results update as you type.">' +
+          '</label>' +
+          '<label class="calc-field calc-field-unit"><span>Unit</span>' +
+            '<select id="calcUnit" aria-label="Unit of the amount" data-help="Unit of the amount: vile, fresh pants (pure), PB, stack, gold, water ($1 USD), rage/dark/aqua/sewer pants, sword, bow, cactus, feathers, gems, ghelm and more.">' + opts + '</select>' +
+          '</label>' +
+          '<button class="btn calc-go" id="calcGo" type="button" data-help="Convert the amount using the community rates.">Convert</button>' +
         '</div>' +
-        '<div class="calc-presets">' + presets.map((p) => '<button type="button" class="btn ghost sm calc-preset" data-amt="' + p[1] + '" data-unit="' + p[2] + '">' + esc(p[0]) + '</button>').join('') + '</div>' +
+        '<div class="calc-presets"><span class="calc-presets-label">Quick examples:</span>' + presets.map((p) => '<button type="button" class="btn ghost sm calc-preset" data-amt="' + p[1] + '" data-unit="' + p[2] + '" data-help="Fill the Amount and Unit boxes with ' + esc(p[0]) + ' and convert.">' + esc(p[0]) + '</button>').join('') + '</div>' +
         '<div id="calcOut"></div>' +
       '</div>';
   }
