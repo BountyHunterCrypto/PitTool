@@ -802,6 +802,7 @@ SCHEMA_SQL = """
                 lore TEXT,
                 enchants TEXT,
                 nonce TEXT,
+                item_key TEXT,
                 updated_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_items_uuid ON items(uuid);
@@ -878,7 +879,41 @@ def db_init():
         cols = [r["name"] for r in conn.execute("PRAGMA table_info(items)").fetchall()]
         if "meta" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN meta TEXT")
+        if "item_key" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN item_key TEXT")
+        conn.execute("UPDATE items SET item_key = nonce WHERE item_key IS NULL AND nonce IS NOT NULL")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_key ON items(item_key)")
         conn.commit()
+
+
+def _all_inventory_items(data: dict) -> list:
+    out = []
+    for items in (data.get("inventories") or {}).values():
+        for it in items or []:
+            if it:
+                out.append(it)
+    if not out:
+        for it in data.get("mystics") or []:
+            if it:
+                out.append(it)
+    return out
+
+
+def item_key_for(it: dict) -> str:
+    """Unique key: the nonce for mystic items, or a type key for regular items."""
+    nonce = it.get("nonce")
+    if nonce is not None and str(nonce) != "":
+        return str(nonce)
+    name = strip_mc(it.get("name") or "").strip().lower()
+    meta = it.get("damage")
+    if meta is None:
+        meta = it.get("meta")
+    if meta is None:
+        meta = 0
+    item_id = it.get("id")
+    if item_id is None:
+        item_id = it.get("itemId")
+    return f"p:{item_id}:{meta}:{name}"
 
 
 def save_player(conn, data: dict, is_demo: bool = False):
@@ -892,16 +927,21 @@ def save_player(conn, data: dict, is_demo: bool = False):
         (data["uuid"], data["name"], data["name"].lower(), json.dumps(data, ensure_ascii=False), now, 1 if is_demo else 0),
     )
     conn.execute("DELETE FROM items WHERE uuid = ?", (data["uuid"],))
-    for it in data.get("mystics") or []:
+    seen = set()
+    for it in _all_inventory_items(data):
+        key = item_key_for(it)
+        if key in seen:
+            continue
+        seen.add(key)
         conn.execute(
-            """INSERT INTO items (uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO items (uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, item_key, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 data["uuid"], data["name"], it.get("location"), it.get("id"),
                 str(it.get("damage")) if it.get("damage") is not None else None, it.get("name"),
                 "\n".join(it.get("lore") or []),
                 json.dumps(it.get("enchants") or [], ensure_ascii=False),
-                str(it.get("nonce")) if it.get("nonce") is not None else None, now,
+                str(it.get("nonce")) if it.get("nonce") is not None else None, key, now,
             ),
         )
     log_item_events(conn, data)
@@ -930,68 +970,92 @@ def item_state_hash(it: dict) -> str:
 
 
 def log_item_events(conn, data: dict):
-    """Record first sightings, ownership changes, and item-state changes per nonce."""
+    """Record history for every item: mystics per nonce (ownership + changes), regular items per player."""
     now = int(data.get("updatedAt") or time.time() * 1000)
     uuid = data.get("uuid")
     name = data.get("name")
-    for it in data.get("mystics") or []:
-        nonce = it.get("nonce")
-        if nonce is None:
+    seen = set()
+    for it in _all_inventory_items(data):
+        key = item_key_for(it)
+        if key in seen:
             continue
-        nonce_s = str(nonce)
+        seen.add(key)
+        plain = key.startswith("p:")
         state = item_state(it)
         shash = item_state_hash(it)
-        prev = conn.execute(
-            "SELECT * FROM item_events WHERE nonce = ? ORDER BY id DESC LIMIT 1", (nonce_s,)
-        ).fetchone()
         state_json = json.dumps(state, ensure_ascii=False)
-        if prev is None:
-            conn.execute(
-                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
-                   VALUES (?, ?, ?, 'first_seen', ?, ?, NULL, NULL, ?, NULL, ?)""",
-                (nonce_s, now, now, uuid, name, state_json, shash),
-            )
-        elif prev["uuid"] != uuid:
-            conn.execute(
-                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
-                   VALUES (?, ?, ?, 'owner_change', ?, ?, ?, ?, ?, ?, ?)""",
-                (nonce_s, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
-            )
-        elif prev["state_hash"] != shash:
-            conn.execute(
-                """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
-                   VALUES (?, ?, ?, 'state_change', ?, ?, ?, ?, ?, ?, ?)""",
-                (nonce_s, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
-            )
+        if plain:
+            prev = conn.execute(
+                "SELECT * FROM item_events WHERE nonce = ? AND uuid = ? ORDER BY id DESC LIMIT 1", (key, uuid)
+            ).fetchone()
+            if prev is None:
+                conn.execute(
+                    """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                       VALUES (?, ?, ?, 'first_seen', ?, ?, NULL, NULL, ?, NULL, ?)""",
+                    (key, now, now, uuid, name, state_json, shash),
+                )
+            elif prev["state_hash"] != shash:
+                conn.execute(
+                    """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                       VALUES (?, ?, ?, 'state_change', ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
+                )
+            else:
+                conn.execute("UPDATE item_events SET last_seen_ts = ? WHERE id = ?", (now, prev["id"]))
+                continue
         else:
-            conn.execute("UPDATE item_events SET last_seen_ts = ? WHERE id = ?", (now, prev["id"]))
-            continue
+            prev = conn.execute(
+                "SELECT * FROM item_events WHERE nonce = ? ORDER BY id DESC LIMIT 1", (key,)
+            ).fetchone()
+            if prev is None:
+                conn.execute(
+                    """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                       VALUES (?, ?, ?, 'first_seen', ?, ?, NULL, NULL, ?, NULL, ?)""",
+                    (key, now, now, uuid, name, state_json, shash),
+                )
+            elif prev["uuid"] != uuid:
+                conn.execute(
+                    """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                       VALUES (?, ?, ?, 'owner_change', ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
+                )
+            elif prev["state_hash"] != shash:
+                conn.execute(
+                    """INSERT INTO item_events (nonce, ts, last_seen_ts, event, uuid, player_name, prev_uuid, prev_player_name, state, prev_state, state_hash)
+                       VALUES (?, ?, ?, 'state_change', ?, ?, ?, ?, ?, ?, ?)""",
+                    (key, now, now, uuid, name, prev["uuid"], prev["player_name"], state_json, prev["state"], shash),
+                )
+            else:
+                conn.execute("UPDATE item_events SET last_seen_ts = ? WHERE id = ?", (now, prev["id"]))
+                continue
         conn.execute(
             """DELETE FROM item_events WHERE nonce = ? AND id NOT IN (
                    SELECT id FROM item_events WHERE nonce = ? ORDER BY id DESC LIMIT 100)""",
-            (nonce_s, nonce_s),
+            (key, key),
         )
 
 
 def player_item_history(conn, data: dict) -> dict:
-    """Summarise tracked history for each mystic currently held by this player."""
+    """Summarise tracked history for every item currently held by this player."""
     out = {}
-    for it in data.get("mystics") or []:
-        nonce = it.get("nonce")
-        if nonce is None:
+    seen = set()
+    for it in _all_inventory_items(data):
+        key = item_key_for(it)
+        if key in seen:
             continue
-        nonce_s = str(nonce)
+        seen.add(key)
         rows = conn.execute(
             "SELECT event, uuid, player_name, ts, last_seen_ts FROM item_events WHERE nonce = ? ORDER BY id ASC",
-            (nonce_s,),
+            (key,),
         ).fetchall()
         owners = []
-        seen = set()
+        seen_owners = set()
         for r in rows:
-            if r["uuid"] not in seen:
-                seen.add(r["uuid"])
+            if r["uuid"] not in seen_owners:
+                seen_owners.add(r["uuid"])
                 owners.append({"uuid": r["uuid"], "name": r["player_name"]})
-        out[nonce_s] = {
+        out[key] = {
+            "plain": key.startswith("p:"),
             "firstSeen": rows[0]["ts"] if rows else None,
             "lastSeen": max((r["last_seen_ts"] or r["ts"]) for r in rows) if rows else None,
             "owners": owners,
@@ -1341,7 +1405,7 @@ def pitpanda_doc_to_player(doc: dict, pitmaster: dict, now_ms: int | None = None
         "globalPositions": {},
         "source": "pitpanda",
         "sources": ["pitpanda"],
-        "providerVersion": 4,
+        "providerVersion": 5,
         "updatedAt": now_ms,
     }
 
@@ -1644,7 +1708,7 @@ def lookup_player(ident: str, refresh: bool = False) -> dict:
             fresh = (now - int(row["updated_at"])) < CACHE_TTL_MS
             # a lean PitPanda fallback row should be upgraded once a Hypixel key exists
             # or once the richer PitPanda aggregation (v2) is available
-            if fresh and not (cached.get("source") == "pitpanda" and (api_key or cached.get("providerVersion", 0) < 4)):
+            if fresh and not (cached.get("source") == "pitpanda" and (api_key or cached.get("providerVersion", 0) < 5)):
                 return cached
 
         errors = []
@@ -3137,6 +3201,10 @@ def _item_row_to_dict(r) -> dict:
         meta = r["meta"]
     except Exception:
         meta = None
+    try:
+        ikey = r["item_key"]
+    except Exception:
+        ikey = None
     return {
         "uuid": r["uuid"],
         "player": r["player_name"],
@@ -3147,6 +3215,7 @@ def _item_row_to_dict(r) -> dict:
         "lore": (r["lore"] or "").split("\n") if r["lore"] else [],
         "enchants": ench,
         "nonce": r["nonce"],
+        "key": ikey or (str(r["nonce"]) if r["nonce"] is not None else None),
         "updatedAt": r["updated_at"],
         "source": "local",
     }
@@ -3213,6 +3282,7 @@ def api_similar(enchants_param: str, exclude_nonce: str = "", limit: int = 40) -
                 "lore": lore,
                 "enchants": ench or target,
                 "nonce": nonce,
+                "key": nonce,
                 "lastSeen": int(last_seen) * 1000 if isinstance(last_seen, (int, float)) else None,
                 "source": "pitpanda",
             })
@@ -3342,7 +3412,7 @@ def api_items(q: str, limit: int = 60, item_type: str = "", tier: int = 0) -> di
     like = f"%{q}%"
     with db_connect() as conn:
         rows = conn.execute(
-            """SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, updated_at
+            """SELECT uuid, player_name, location, item_id, meta, name, lore, enchants, nonce, item_key, updated_at
                FROM items
                WHERE ? = '' OR name LIKE ? OR lore LIKE ? OR enchants LIKE ? OR player_name LIKE ? OR nonce LIKE ?
                ORDER BY updated_at DESC""",
@@ -3373,6 +3443,7 @@ def api_items(q: str, limit: int = 60, item_type: str = "", tier: int = 0) -> di
             "lore": (r["lore"] or "").split("\n") if r["lore"] else [],
             "enchants": ench,
             "nonce": r["nonce"],
+            "key": r["item_key"] if "item_key" in r.keys() else (str(r["nonce"]) if r["nonce"] is not None else None),
             "updatedAt": r["updated_at"],
         })
         if len(out) >= limit:
@@ -3434,10 +3505,10 @@ def api_item_history(nonce: str) -> dict:
     with db_connect() as conn:
         rows = conn.execute("SELECT * FROM item_events WHERE nonce = ? ORDER BY id ASC", (nonce,)).fetchall()
         holders = conn.execute(
-            "SELECT DISTINCT uuid, player_name FROM items WHERE nonce = ?", (nonce,)
+            "SELECT DISTINCT uuid, player_name FROM items WHERE item_key = ? OR nonce = ?", (nonce, nonce)
         ).fetchall()
     if not rows:
-        return {"success": False, "error": f"No item history recorded for nonce {nonce}. Look up a player holding it first."}
+        return {"success": False, "error": f"No item history recorded for {nonce}. Look up a player holding it first."}
     events = [_event_row_to_dict(r) for r in rows]
     owners = []
     seen = set()
@@ -3449,6 +3520,7 @@ def api_item_history(nonce: str) -> dict:
     return {
         "success": True,
         "nonce": nonce,
+        "kind": "plain" if str(nonce).startswith("p:") else "mystic",
         "firstSeen": events[0]["ts"],
         "lastSeen": max(ev["lastSeenTs"] for ev in events),
         "current": latest,
@@ -3932,6 +4004,26 @@ def run_tests() -> int:
     eq(hist["777"]["traded"], True)
     eq(hist["777"]["changed"], True)
     eq([o["name"] for o in hist["777"]["previousOwners"]], ["Alice"])
+
+    # regular (non-mystic) items also get tracked, keyed by type + meta + name per player
+    helmet = {"id": 306, "count": 1, "damage": 0, "name": "Iron Helmet", "lore": [], "enchants": [], "location": "armor"}
+    eq(item_key_for(helmet), "p:306:0:iron helmet")
+    eq(item_key_for(item), "777")
+    pa_plain = {"uuid": p_a["uuid"], "name": "Alice", "updatedAt": 5000, "inventories": {"armor": [helmet], "main": []}}
+    log_item_events(conn, pa_plain)
+    prows = conn.execute("SELECT * FROM item_events WHERE nonce = 'p:306:0:iron helmet'").fetchall()
+    eq(len(prows), 1)
+    eq(prows[0]["event"], "first_seen")
+    eq(prows[0]["uuid"], p_a["uuid"])
+    pb_plain = {"uuid": p_b["uuid"], "name": "Bob", "updatedAt": 6000, "inventories": {"armor": [helmet], "main": []}}
+    log_item_events(conn, pb_plain)
+    prows = conn.execute("SELECT * FROM item_events WHERE nonce = 'p:306:0:iron helmet' ORDER BY id").fetchall()
+    eq(len(prows), 2)
+    eq(prows[1]["uuid"], p_b["uuid"])
+    phist = player_item_history(conn, pb_plain)
+    eq(phist["p:306:0:iron helmet"]["plain"], True)
+    eq(phist["p:306:0:iron helmet"]["ownersCount"], 2)
+    eq([o["name"] for o in phist["p:306:0:iron helmet"]["previousOwners"]], ["Alice"])
     conn.close()
 
     # PNG codec + skin rendering on a synthetic 64x64 skin

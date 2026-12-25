@@ -58,6 +58,29 @@
     if (mode === 'obf') return 'nonce ' + obfBlocks(6);
     return 'nonce ' + esc(nonce);
   }
+  function stripMcText(s) {
+    return String(s || '').replace(/\u00a7./g, '').trim().toLowerCase();
+  }
+  function itemKey(it) {
+    it = it || {};
+    if (it.nonce !== null && it.nonce !== undefined && it.nonce !== '') return String(it.nonce);
+    if (it.key) return String(it.key);
+    const id = (it.id !== undefined && it.id !== null) ? it.id : ((it.itemId !== undefined && it.itemId !== null) ? it.itemId : 0);
+    const meta = (it.damage !== undefined && it.damage !== null) ? it.damage : ((it.meta !== undefined && it.meta !== null) ? it.meta : 0);
+    return 'p:' + id + ':' + meta + ':' + stripMcText(it.name);
+  }
+  const MODE_DESCRIPTIONS = {
+    names: 'player names, skin faces and nonce codes are visible (default).',
+    tags: 'player names are replaced by short #uuid tags; skin faces, skins and nonce codes are hidden.',
+    obf: 'player names, skin faces, skins and nonce codes are covered with blocks.'
+  };
+  function updateModeBar() {
+    const bar = $('#modeBar');
+    if (!bar) return;
+    const m = state.displayMode;
+    bar.innerHTML = '<span class="mode-bar-label">👁 Display mode:</span> <b>' + esc(MODE_LABELS[m]) + '</b> — ' + esc(MODE_DESCRIPTIONS[m]) +
+      ' <span class="muted">Change the whole page with the top-right switch, or click a card\'s own 👁 button to change just that item.</span>';
+  }
   function modeButtonHtml(key) {
     return '<button class="mode-btn card-mode" data-mode-key="' + esc(key) + '" title="Cycle display for this item: names → tags → obscure">👁 ' + esc(MODE_LABELS[modeFor(key)]) + '</button>';
   }
@@ -485,21 +508,21 @@
     const lore = (it.lore || []).map((l) => '<div>' + mcText(l) + '</div>').join('');
     const q = (it.enchants && it.enchants.length) ? it.enchants[0].key : it.name;
     const nonce = it.nonce;
+    const key = itemKey(it);
+    const isPlain = (nonce === null || nonce === undefined || nonce === '');
     let histHtml = '';
     let actions = '';
-    if (nonce != null) {
-      const h = (state.itemHistory || {})[String(nonce)];
-      if (h) {
-        const prev = (h.previousOwners || []).map((o) => esc(o.name)).join(', ');
-        histHtml = '<div class="modal-track">' +
-          '<div class="kv"><span>First seen</span><b>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</b></div>' +
-          '<div class="kv"><span>Owners tracked</span><b>' + (h.ownersCount || 1) + '</b></div>' +
-          (prev ? '<div class="kv"><span>Previously held by</span><b class="gold">' + prev + '</b></div>' : '') +
-          '<div class="kv"><span>Events recorded</span><b>' + (h.events || 0) + '</b></div>' +
-        '</div>';
-      }
-      actions += '<button class="btn ghost sm" id="openPassport">📜 Item history</button>';
+    const h = (state.itemHistory || {})[key];
+    if (h) {
+      const prev = (h.previousOwners || []).map((o) => esc(o.name)).join(', ');
+      histHtml = '<div class="modal-track">' +
+        '<div class="kv"><span>First seen</span><b>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</b></div>' +
+        '<div class="kv"><span>' + (isPlain ? 'Players seen with it' : 'Owners tracked') + '</span><b>' + (h.ownersCount || 1) + '</b></div>' +
+        (prev ? '<div class="kv"><span>' + (isPlain ? 'Also seen on' : 'Previously held by') + '</span><b class="gold">' + prev + '</b></div>' : '') +
+        '<div class="kv"><span>Events recorded</span><b>' + (h.events || 0) + '</b></div>' +
+      '</div>';
     }
+    actions += '<button class="btn ghost sm" id="openPassport" data-help="Open the item passport: first/last seen, ownership or state changes, and every player seen with this item.">📜 Item history</button>';
     const hasEnchants = !!(it.enchants && it.enchants.length);
     actions += '<button class="btn ghost sm" id="findSimilar">' + (hasEnchants ? '🔍 Find similar items' : '🔍 Search items by name') + '</button>';
     openModal(
@@ -516,7 +539,7 @@
         '</div>' +
         histHtml +
         '<div class="modal-meta muted small">' + esc(LOC_LABELS[it.location] || it.location || '') +
-          (it.nonce != null ? ' · ' + nonceText(it.nonce, modeFor('n' + it.nonce)) : '') + '</div>' +
+          (it.nonce != null ? ' · ' + nonceText(it.nonce, modeFor(key)) : ' · regular item (tracked by type)') + '</div>' +
         '<div class="modal-actions">' + actions + '</div>' +
       '</div>'
     );
@@ -531,7 +554,7 @@
       }
     };
     const passportBtn = document.getElementById('openPassport');
-    if (passportBtn) passportBtn.onclick = () => { closeModal(); location.hash = '#/item/' + encodeURIComponent(nonce); };
+    if (passportBtn) passportBtn.onclick = () => { closeModal(); location.hash = '#/item/' + encodeURIComponent(key); };
   }
 
   function openCardModal(p) {
@@ -1301,24 +1324,38 @@
 
   function renderItemHistoryTab(p) {
     const hist = state.itemHistory || {};
-    const mystics = (p.mystics || []).filter((m) => m.nonce != null);
-    if (!mystics.length) return '<div class="empty">No mystic items with a nonce in this player\'s inventories.</div>';
-    return '<p class="muted small">Every mystic with a nonce is tracked. Click an item to open its passport — owners, modifications, first/last seen.</p>' +
-      '<div class="table-wrap"><table class="lb"><thead><tr><th>Item</th><th>Nonce</th><th>Owners</th><th>Flags</th><th>First seen</th></tr></thead><tbody>' +
-      mystics.map((m) => {
-        const h = hist[String(m.nonce)] || {};
-        const mode = modeFor('n' + m.nonce);
+    const inv = p.inventories || {};
+    const items = [];
+    const seenKeys = new Set();
+    Object.keys(inv).forEach((loc) => (inv[loc] || []).forEach((it) => {
+      if (!it) return;
+      const k = itemKey(it);
+      if (seenKeys.has(k)) return;
+      seenKeys.add(k);
+      items.push(it);
+    }));
+    if (!items.length) return '<div class="empty">No items in this player\'s inventories.</div>';
+    items.sort((a, b) => ((b.nonce != null) ? 1 : 0) - ((a.nonce != null) ? 1 : 0));
+    return '<p class="muted small">Every item is tracked: <b>mystic items</b> by their unique nonce (ownership changes + modifications), <b>regular items</b> by item type per player (first/last seen + count/lore changes). Click any item to open its history passport.</p>' +
+      '<div class="table-wrap"><table class="lb"><thead><tr><th>Item</th><th>Key</th><th>Owners</th><th>Flags</th><th>First seen</th></tr></thead><tbody>' +
+      items.map((m) => {
+        const key = itemKey(m);
+        const h = hist[key] || {};
+        const mode = modeFor(key);
+        const plain = (m.nonce === null || m.nonce === undefined || m.nonce === '');
         const flags = [];
         if (h.traded) flags.push('<span class="chip warn">traded</span>');
         if (h.changed) flags.push('<span class="chip">modified</span>');
         if (h.previousOwners && h.previousOwners.length) {
-          flags.push('<span class="chip warn">previously: ' + h.previousOwners.map((o) => playerNameHtml(o.uuid, o.name, mode)).join(', ') + '</span>');
+          flags.push('<span class="chip warn">' + (plain ? 'also seen on ' : 'previously: ') + h.previousOwners.map((o) => playerNameHtml(o.uuid, o.name, mode)).join(', ') + '</span>');
         }
+        const keyCell = mode === 'obf' ? obfBlocks(6)
+          : (plain ? '<span class="owner-tag">' + esc(key) + '</span>' : '<code>' + esc(key) + '</code>');
         return '<tr>' +
-          '<td><a href="#/item/' + encodeURIComponent(m.nonce) + '">' + mcText(m.name) + '</a> <span class="muted small">' + esc(LOC_LABELS[m.location] || '') + '</span></td>' +
-          '<td>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(m.nonce) + '</code>') + '</td>' +
+          '<td><a href="#/item/' + encodeURIComponent(key) + '">' + mcText(m.name) + '</a> <span class="muted small">' + esc(LOC_LABELS[m.location] || '') + (plain ? ' · regular item' : '') + '</span></td>' +
+          '<td>' + keyCell + '</td>' +
           '<td>' + esc(h.ownersCount || 1) + '</td>' +
-          '<td>' + (flags.join(' ') || '<span class="muted small">clean</span>') + ' ' + modeButtonHtml('n' + m.nonce) + '</td>' +
+          '<td>' + (flags.join(' ') || '<span class="muted small">clean</span>') + ' ' + modeButtonHtml(key) + '</td>' +
           '<td>' + (h.firstSeen ? timeAgo(h.firstSeen) + ' ago' : '—') + '</td>' +
         '</tr>';
       }).join('') + '</tbody></table></div>';
@@ -1507,7 +1544,7 @@
         '<span>' + meta.join(' · ') + '</span>' +
       '</div>' +
       '<div class="ic-actions">' +
-        (it.nonce != null ? '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.nonce) + '">📜 Item history</a>' : '') +
+        '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.key || itemKey(it)) + '" data-help="Open this item\'s history passport: first/last seen, ownership or state changes, and every player seen with it.">📜 Item history</a>' +
         modeButtonHtml(key) +
       '</div>' +
     '</div>';
@@ -1664,6 +1701,7 @@
     }
     const cur = res.current;
     const st = cur.state || {};
+    const isPlain = res.kind === 'plain' || String(res.nonce || '').startsWith('p:');
     const mode = modeFor('n' + res.nonce);
     const chips = (st.enchants || []).map((e) =>
       '<span class="chip">' + esc(String(e.key || '').replace(/_/g, ' ')) + (e.tier ? ' ' + roman(e.tier) : '') + '</span>').join('');
@@ -1700,15 +1738,15 @@
             '<div class="modal-item-name">' + mcText(st.name || 'Unknown item') + '</div>' +
             (chips ? '<div class="chips">' + chips + '</div>' : '') +
             '<div class="modal-lore">' + loreHtml + '</div>' +
-            '<div class="kv"><span>Nonce</span><b>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(res.nonce) + '</code>') + '</b></div>' +
-            '<div class="kv"><span>Current holder</span><b>' + (cur.uuid ? ownerLinkHtml(cur.uuid, cur.playerName, mode, true) : '—') + '</b></div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Item key' : 'Nonce') + '</span><b>' + (mode === 'obf' ? obfBlocks(6) : '<code>' + esc(res.nonce) + '</code>') + '</b></div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Latest seen on' : 'Current holder') + '</span><b>' + (cur.uuid ? ownerLinkHtml(cur.uuid, cur.playerName, mode, true) : '—') + '</b></div>' +
             '<div style="margin-top:8px">' + modeButtonHtml('n' + res.nonce) + '</div>' +
             '<div class="kv"><span>First seen</span><b>' + fmtDate(res.firstSeen) + ' (' + timeAgo(res.firstSeen) + ' ago)</b></div>' +
             '<div class="kv"><span>Last seen</span><b>' + timeAgo(res.lastSeen) + ' ago</b></div>' +
-            '<div class="kv"><span>Owners tracked</span><b>' + res.owners.length + '</b></div>' +
+            '<div class="kv"><span>' + (isPlain ? 'Players seen with it' : 'Owners tracked') + '</span><b>' + res.owners.length + '</b></div>' +
           '</div>' +
           '<div class="card">' +
-            '<h3>Known Owners</h3>' +
+            '<h3>' + (isPlain ? 'Seen in inventories of' : 'Known Owners') + '</h3>' +
             '<div class="chips big">' + res.owners.map((o) =>
               mode === 'names'
                 ? '<a class="chip" href="#/players/' + encodeURIComponent(o.uuid) + '" style="text-decoration:none">' + esc(o.name) + '</a>'
@@ -1716,8 +1754,9 @@
             (multi ? '<div class="warn-box">⚠ This nonce currently appears in the inventories of ' + holders.length + ' cached players: ' +
               holders.map((h) => ownerLinkHtml(h.uuid, h.name, mode, false)).join(', ') +
               '. One of them may be holding a copy — check carefully.</div>' : '') +
-            '<div class="muted small" style="margin-top:10px">Ownership changes are detected when the item is seen in another player\'s inventory between lookups. ' +
-            'The Hypixel API does not expose trade logs, so exact trade contents cannot be recovered automatically — treat this as evidence, not proof.</div>' +
+            '<div class="muted small" style="margin-top:10px">' + (isPlain
+              ? 'This is a regular (non-mystic) item, so it has no unique nonce. Its history is tracked by item type + name for each cached player: when it was first/last seen, in which inventory slot, and any count or lore changes. The same item type can exist in many players\' inventories at once.'
+              : 'Ownership changes are detected when the item is seen in another player\'s inventory between lookups. The Hypixel API does not expose trade logs, so exact trade contents cannot be recovered automatically — treat this as evidence, not proof.') + '</div>' +
           '</div>' +
         '</aside>' +
         '<main class="main">' +
@@ -1759,7 +1798,7 @@
         '<span>' + metaBits.join(' · ') + '</span>' +
       '</div>' +
       '<div class="ic-actions">' +
-        (it.nonce ? '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.nonce) + '">📜 Item history</a>' : '') +
+        '<a class="btn ghost sm" href="#/item/' + encodeURIComponent(it.key || itemKey(it)) + '" data-help="Open this item\'s history passport: first/last seen, ownership or state changes, and every player seen with it.">📜 Item history</a>' +
         modeButtonHtml(key) +
       '</div>' +
     '</div>';
@@ -2147,6 +2186,7 @@
     state.avatarChains = {};
     state.avatarSeq = 0;
     updateNav(path);
+    updateModeBar();
     window.scrollTo(0, 0);
 
     if (path === '/' || path === '') {

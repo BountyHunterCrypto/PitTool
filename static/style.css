@@ -944,3 +944,18 @@ select:focus, .inline-form input:focus { border-color: var(--accent); }
   border-radius: 8px;
   white-space: normal;
 }
+
+/* ---------- Display mode explainer bar ---------- */
+.mode-label { color: var(--muted); font-size: 12px; font-weight: 700; letter-spacing: 0.3px; }
+.mode-bar {
+  background: #101a13;
+  border-bottom: 1px solid var(--border);
+  color: #c9d8cd;
+  font-size: 12.5px;
+  padding: 7px 18px;
+  text-align: center;
+  line-height: 1.5;
+}
+.mode-bar-label { color: var(--accent); font-weight: 700; }
+.mode-bar b { color: var(--text); }
+.mode-bar .muted { color: var(--muted); }

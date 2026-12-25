@@ -20,10 +20,11 @@
         <a href="#/tools" data-nav="/tools" data-help="Seed Tools: launch every Chunkbase app with your seed, backup seed tools, and an offline slime chunk finder.">Seed Tools</a>
         <a href="#/settings" data-nav="/settings" data-help="Settings: save your Hypixel API key and see which data sources are active.">Settings</a>
       </nav>
+      <span class="mode-label" data-help="Display mode controls how player names, skins/faces and nonce codes are shown across the page.">Display:</span>
       <div class="mode-switch" id="modeSwitch">
-        <button type="button" data-mode="names" data-help="Page display mode: show player names, skin faces and nonces (default).">Names</button>
-        <button type="button" data-mode="tags" data-help="Page display mode: show short UUID tags (#xxxxxxxx) instead of names; hides faces, skins and nonces.">Tags</button>
-        <button type="button" data-mode="obf" data-help="Page display mode: cover names, skins, faces and nonce codes with blocks.">Obscure</button>
+        <button type="button" data-mode="names" data-help="Show player names, skin faces and nonce codes (default).">Names</button>
+        <button type="button" data-mode="tags" data-help="Show short UUID tags (#xxxxxxxx) instead of names; hides faces, skins and nonces.">Tags</button>
+        <button type="button" data-mode="obf" data-help="Cover player names, skins, faces and nonce codes with blocks.">Obscure</button>
       </div>
       <form id="searchForm" class="topsearch" autocomplete="off">
         <input id="searchInput" type="text" placeholder="Search a player…  ( / )" aria-label="Search a player by username or UUID" data-help="Type a Minecraft username or UUID to look up a player. Press / to focus this box.">
@@ -32,6 +33,7 @@
       </form>
     </div>
   </header>
+  <div id="modeBar" class="mode-bar"></div>
   <main id="app" class="container">
     <div class="spinner">Loading…</div>
   </main>
