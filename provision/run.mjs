@@ -1,10 +1,21 @@
-import { CREDS, OUT, shot } from './lib.mjs';
+import { CREDS, OUT, validateMailConfig, mailMode } from './lib.mjs';
 import fs from 'node:fs/promises';
 
 const only = process.argv.find((a) => a.startsWith('--only='));
 const want = (only || '--only=cloudflare,render,cronjob').split('=')[1].split(',').map((s) => s.trim()).filter(Boolean);
 const FORCE = process.argv.includes('--force');
 const MOD = { cloudflare: './cloudflare.mjs', render: './render.mjs', cronjob: './cronjob.mjs' };
+
+const needsBrowser = want.some((n) => n in MOD);
+try {
+  const mode = validateMailConfig();
+  if (needsBrowser) {
+    console.log('· mail mode: ' + mode + (mode === 'throwaway' ? ' (mail.tm → mail.gw → Guerrilla Mail)' : '') + ' · STEALTH=' + (process.env.STEALTH === '0' ? '0' : '1'));
+  }
+} catch (e) {
+  console.error('✗ ' + e.message);
+  process.exit(1);
+}
 
 try { await fs.access(CREDS); }
 catch { await fs.writeFile(CREDS, '# provisioned accounts — KEEP PRIVATE, then move into your password manager\n'); }
@@ -28,4 +39,4 @@ for (const name of want) {
     process.exitCode = 1;
   }
 }
-console.log(`\nArtifacts: ${OUT} · credentials: ${CREDS}`);
+console.log(`\nArtifacts: ${OUT} · credentials: ${CREDS} · mail: ${(() => { try { return mailMode(); } catch { return 'invalid'; } })()}`);

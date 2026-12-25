@@ -1,5 +1,9 @@
 # provision/ — auto-create the Cloudflare, Render and cron-job.org accounts, capture their keys
 
+A **local developer tool** (never run in CI). It opens a real headed Chromium window, signs up
+for the free accounts, captures their API keys, verifies them against each provider's API and
+writes them into `../provisioned.json` — which `deploy.sh` / `deploy.ps1` then use.
+
 ## Install (once)
 
     cd provision
@@ -9,37 +13,51 @@
 
 Node ≥ 20, Python 3, `gh` logged in, visible desktop (CAPTCHA windows are real).
 
-## Email
+## Configuration — `provision/.env` or environment variables
 
-Leave `IMAP_*` unset and the scripts create a throwaway inbox automatically — no credentials
-(mail.tm → mail.gw → Guerrilla Mail fallback; if every provider is down the email field is left
-blank and you type your own email in the browser window). Throwaway inboxes expire in ~7 days
-and a few sites reject them; if one does, use Gmail + an app password instead
-(https://myaccount.google.com/apppasswords) and set `IMAP_USER` / `IMAP_HOST=imap.gmail.com` /
-`IMAP_PASS`.
+Copy `.env.example` → `.env` (loaded automatically; real environment variables win).
+
+| Variable | Values | Meaning |
+|---|---|---|
+| `MAIL` | unset / `throwaway` | Throwaway inbox chain: **mail.tm → mail.gw → Guerrilla Mail**. No credentials. If every provider is down the email field is left blank and you type your own (manual fallback). |
+| `MAIL` | `imap` | Use your own mailbox — requires `IMAP_USER`, `IMAP_HOST`, `IMAP_PASS` (e.g. Gmail + an app password from https://myaccount.google.com/apppasswords). Verification links are read over IMAP automatically. |
+| `MAIL` | `manual` | No email automation at all: the email field is left blank, you type your own address in the browser window, click the verification link yourself, then re-run `--only=<site>` (the saved profile resumes). |
+| `STEALTH` | `0` | Launches Chromium **without** the anti-detection flags (`--disable-blink-features=AutomationControlled` + `navigator.webdriver` override). Default: on. |
+| `WORKERS_SUBDOMAIN` | optional | Preferred `*.workers.dev` subdomain. |
+| `RENDER_SERVICE_NAME` | optional | Reserved for custom naming. |
+
+Throwaway inboxes expire in ~7 days and a few sites reject them; if one does, switch to
+`MAIL=imap` (Gmail + app password) or `MAIL=manual`.
 
 ## Run (from the repo root)
 
     node provision/run.mjs --only=cloudflare
     bash deploy.sh          # or: pwsh -File deploy.ps1
     node provision/run.mjs --only=render,cronjob
-    bash deploy.sh          # pushes the two remaining CI secrets
+    bash deploy.sh          # pushes the remaining CI secrets
+
+- `--only=<site>[,<site>…]` — `cloudflare`, `render`, `cronjob`, `hypixel` (default: cloudflare,render,cronjob).
+- `--force` — redo a site that was already captured into `provisioned.json` (otherwise it is skipped).
+- `node provision/run.mjs --only=hypixel` prints the manual steps and exits 0 (Hypixel keys need 2FA, so they are never automated).
+- Unknown module names exit non-zero with a clear message.
 
 Solve the CAPTCHA if a window stalls (Turnstile / hCaptcha / reCAPTCHA). The script waits
-180 s, then tells you to re-run; the profile keeps cookies so it resumes.
-
-Optional: `--force` redoes a site that was already captured into `provisioned.json`.
-Optional: `STEALTH=0` launches Chromium without the anti-detection flags (they are on by default).
+180 s, then tells you to re-run; the profile keeps cookies so `--only=<site>` resumes.
 
 ## Output
 
-`../provisioned.json`: `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `WORKERS_SUBDOMAIN`,
-`RENDER_API_KEY`, `CRONJOB_API_KEY` (+ optional manual `HYPIXEL_API_KEY`).
+`../provisioned.json` (repo root, gitignored): `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`,
+`WORKERS_SUBDOMAIN`, `RENDER_API_KEY`, `CRONJOB_API_KEY` (+ optional manual `HYPIXEL_API_KEY`).
 Passwords and account details: `credentials.local.md` (gitignored). Both are verified against
-each provider's API before being written.
+each provider's API before being written (`/user/tokens/verify`, D1 list, `/v1/owners`, `/jobs`).
 
-## If a step throws
+## If a step throws (recovery)
 
-`provision/fail-<site>-<ts>.png` is written automatically. Re-run `--only=<site>`. If only the
-final capture failed, do it by hand and paste the value into `provisioned.json` — `deploy.sh`
-only reads that file.
+- `provision/fail-<site>-<ts>.png` is written automatically on failures that capture the page.
+- Re-run `node provision/run.mjs --only=<site>` — the saved browser profile resumes the session.
+- **If a selector breaks or only the final key capture failed:** open the dashboard yourself,
+  copy the value, and **paste it by hand into `provisioned.json`** (repo root) under the matching
+  key name. `deploy.sh` only reads that file — no other step needs to be re-run.
+- If the browser profile is stuck, delete `provision/.profiles/<site>/` and run `--only=<site> --force`.
+- If signup says "check your email" and you used the throwaway chain, set `MAIL=imap` (or
+  `MAIL=manual`) and re-run `--only=<site>`.

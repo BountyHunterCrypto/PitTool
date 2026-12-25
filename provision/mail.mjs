@@ -1,5 +1,9 @@
-/* Keyless throwaway inbox (mail.tm primary, mail.gw same API, Guerrilla Mail fallback) used when no
- * IMAP credentials are set. No API key: these services are public and account creation is a plain request. */
+/* Keyless throwaway inbox chain used when MAIL is unset (or MAIL=throwaway):
+ *   1. mail.tm        (public Hydra API)
+ *   2. mail.gw        (same API, different host)
+ *   3. Guerrilla Mail (api.guerrillamail.com)
+ * No API keys: these services are public and creating an inbox is a plain request.
+ * The chosen inbox is stored in provision/.inbox.json so re-runs reuse the same address. */
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +27,6 @@ async function callAt(base, pathname, opts = {}) {
   if (!res.ok) throw new Error(`${new URL(base).host} ${pathname} → HTTP ${res.status}: ${text.slice(0, 200)}`);
   return data;
 }
-const call = (pathname, opts = {}) => callAt(API, pathname, opts);
 
 const rnd = (n) => Array.from({ length: n }, () => 'abcdefghijkmnopqrstuvwxyz0123456789'[Math.floor(Math.random() * 35)]).join('');
 
@@ -31,7 +34,7 @@ export async function readInbox() {
   try { return JSON.parse(await fs.readFile(INBOX, 'utf8')); } catch { return null; }
 }
 
-async function createMailtmLike(base, provider) {
+async function createHydraInbox(base, provider) {
   const domains = await callAt(base, '/domains?page=1');
   const domain = (domains['hydra:member'] || []).find((d) => d.isActive && !d.isPrivate)?.domain;
   if (!domain) throw new Error(provider + ' offered no public domain');
@@ -42,7 +45,7 @@ async function createMailtmLike(base, provider) {
   return { provider, base, address, password, token: tok.token };
 }
 
-async function createGuerrilla() {
+async function createGuerrillaInbox() {
   const r = await fetch(`${GUERRILLA}?f=get_email_address&lang=en&site=guerrillamail.com`, { headers: { Accept: 'application/json' } });
   if (!r.ok) throw new Error('guerrillamail HTTP ' + r.status);
   const j = await r.json();
@@ -50,11 +53,22 @@ async function createGuerrilla() {
   return { provider: 'guerrilla', address: j.email_addr, token: j.sid_token };
 }
 
+/** Creates a throwaway inbox, trying every provider in order. Throws only if all of them fail. */
 export async function createInbox() {
   let box = null;
   let lastErr = null;
-  for (const attempt of [() => createMailtmLike(API, 'mail.tm'), () => createMailtmLike(API_GW, 'mail.gw'), createGuerrilla]) {
-    try { box = await attempt(); if (box) break; } catch (e) { lastErr = e; }
+  const attempts = [
+    () => createHydraInbox(API, 'mail.tm'),
+    () => createHydraInbox(API_GW, 'mail.gw'),
+    createGuerrillaInbox,
+  ];
+  for (const attempt of attempts) {
+    try {
+      box = await attempt();
+      if (box) break;
+    } catch (e) {
+      lastErr = e;
+    }
   }
   if (!box) throw new Error('no throwaway inbox service available (' + (lastErr && lastErr.message) + ')');
   await fs.writeFile(INBOX, JSON.stringify(box, null, 2));
@@ -85,16 +99,13 @@ async function waitGuerrillaLink(box, { fromRe, linkRe, timeoutMs }) {
         const m = body.match(linkRe);
         if (m) { seen.add(id); return m[1] ?? m[0]; }
       }
-    } catch { /* retry */ }
+    } catch { /* transient — retry */ }
     await sleep(5000);
   }
   throw new Error('verification email never arrived (throwaway inbox) — check the address in provision/.inbox.json');
 }
 
-export async function waitMailtmLink({ fromRe, linkRe, timeoutMs = 300_000 }) {
-  let box = await readInbox();
-  if (!box?.address) box = await createInbox();
-  if (box.provider === 'guerrilla') return waitGuerrillaLink(box, { fromRe, linkRe, timeoutMs });
+async function waitHydraLink(box, { fromRe, linkRe, timeoutMs }) {
   const base = box.base || API;
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -116,3 +127,14 @@ export async function waitMailtmLink({ fromRe, linkRe, timeoutMs = 300_000 }) {
   }
   throw new Error('verification email never arrived (throwaway inbox) — check the address in provision/.inbox.json');
 }
+
+/** Waits for a verification link in the throwaway inbox (mail.tm / mail.gw / Guerrilla Mail). */
+export async function waitInboxLink({ fromRe, linkRe, timeoutMs = 300_000 }) {
+  let box = await readInbox();
+  if (!box?.address) box = await createInbox();
+  if (box.provider === 'guerrilla') return waitGuerrillaLink(box, { fromRe, linkRe, timeoutMs });
+  return waitHydraLink(box, { fromRe, linkRe, timeoutMs });
+}
+
+/* Backwards-compatible alias. */
+export const waitMailtmLink = waitInboxLink;

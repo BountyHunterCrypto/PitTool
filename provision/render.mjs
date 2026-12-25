@@ -1,4 +1,7 @@
-import { open, anyOf, genPw, signupOutcome, waitForLink, dismissNags, save, note, inboxAddress, shot, verifyRender } from './lib.mjs';
+import {
+  open, anyOf, genPw, signupOutcome, waitForLink, dismissNags, dismissCookies, fillEmail,
+  save, note, inboxAddress, shot, verifyRender,
+} from './lib.mjs';
 
 export default async function render() {
   const EMAIL = await inboxAddress();
@@ -6,15 +9,15 @@ export default async function render() {
   const { ctx, page } = await open('render');
 
   await page.goto('https://dashboard.render.com/register', { waitUntil: 'domcontentloaded' });
-  for (const n of [/accept (all )?cookies/i, /reject all/i]) {
-    const b = page.getByRole('button', { name: n }).first();
-    if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await page.waitForTimeout(500); break; }
-  }
-  if (EMAIL) await anyOf(page, 'input[type=email]', 'input[name=email]', 'input[autocomplete=email]').first().fill(EMAIL);
-  else console.log('· type your own email in the browser window (it is left blank on purpose)');
+  await dismissCookies(page);
+  await fillEmail(page, EMAIL, 'input[type=email]', 'input[name=email]', 'input[autocomplete=email]');
   await anyOf(page, 'input[type=password]', 'input[name=password]').first().fill(PASSWORD);
-  await note(`\n## Render\n- email: ${EMAIL || '(typed manually in the browser)'}${process.env.IMAP_USER || !EMAIL ? '' : ' (throwaway, expires ~7 days)'}\n- password: ${PASSWORD}`);
-  await page.getByRole('button', { name: /sign up|create/i }).first().click();
+  await note(`\n## Render\n- email: ${EMAIL || '(typed manually in the browser)'}${EMAIL && !process.env.IMAP_USER ? ' (throwaway, expires ~7 days)' : ''}\n- password: ${PASSWORD}`);
+  try {
+    await page.getByRole('button', { name: /sign up|create/i }).first().click({ timeout: 8000 });
+  } catch {
+    console.log('· the Sign up button is waiting on the human check (CAPTCHA) — solve it in the window and click Sign up if needed; waiting up to 180 s…');
+  }
   if ((await signupOutcome(page, /verify|confirm|dashboard/, 'render signup')) === 'email') {
     const link = await waitForLink({ fromRe: /render\.com$/i, linkRe: /(https:\/\/[^\s"'<>]*render\.com[^\s"'<>]*(confirm|verify)[^\s"'<>]*)/ });
     await page.goto(link);

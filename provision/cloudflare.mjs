@@ -1,5 +1,5 @@
 import {
-  open, anyOf, genPw, slug, signupOutcome, waitForLink, dismissNags,
+  open, anyOf, genPw, slug, signupOutcome, waitForLink, dismissNags, dismissCookies, fillEmail,
   save, note, inboxAddress, shot, verifyCfToken, verifyCfD1,
 } from './lib.mjs';
 
@@ -40,15 +40,10 @@ export default async function cloudflare() {
   if (DONE.test(page.url())) {
     console.log('· already signed in — skipping signup');
   } else {
-    // cookie banner (if shown) can cover the form
-    for (const n of [/accept cookies/i, /reject all/i]) {
-      const b = page.getByRole('button', { name: n }).first();
-      if (await b.isVisible().catch(() => false)) { await b.click().catch(() => {}); await page.waitForTimeout(500); break; }
-    }
-    if (EMAIL) await anyOf(page, 'input[name=email]', 'input[type=email]', '#email', 'input[autocomplete=email]').first().fill(EMAIL);
-    else console.log('· type your own email in the browser window (it is left blank on purpose)');
+    await dismissCookies(page);
+    await fillEmail(page, EMAIL, 'input[name=email]', 'input[type=email]', '#email', 'input[autocomplete=email]');
     await anyOf(page, 'input[name=password]', 'input[type=password]', '#password').first().fill(PASSWORD);
-    await note(`\n## Cloudflare\n- email: ${EMAIL || '(typed manually in the browser)'}${process.env.IMAP_USER || !EMAIL ? '' : ' (throwaway, expires ~7 days)'}\n- password: ${PASSWORD}\n- subdomain: ${SUB}`);
+    await note(`\n## Cloudflare\n- email: ${EMAIL || '(typed manually in the browser)'}${EMAIL && !process.env.IMAP_USER ? ' (throwaway, expires ~7 days)' : ''}\n- password: ${PASSWORD}\n- subdomain: ${SUB}`);
     try {
       await page.getByRole('button', { name: /sign up|create account/i }).first().click({ timeout: 8000 });
     } catch {
